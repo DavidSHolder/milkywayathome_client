@@ -28,13 +28,33 @@ const double rate_n[] = {1.0,53,23,14,10,7.8,6.3,5.3,4.5,3.9,3.4,3.1,2.8,2.5,2.3
 const double p_n[] = {1.0,0.3,0.3,1.0,0.3,0.15,0.12,0.6,0.23,0.41,0.25,0.19,0.17,0.11,0.09,0.09,0.09,0.09,0.09,0.09,0.09};
 
 #define ONE_THIRD ((double)1.0/(double)3.0)
-#define c1 (double complex) 1.0
-#define c2 (double complex) 2.0
-#define c3 (double complex) 3.0
-#define c4 (double complex) 4.0
-#define c12 (double complex) 12.0
-#define c05 (double complex) 0.5
-#define II (double complex) 1.0*I
+#ifdef __cplusplus
+  typedef std::complex<double> mw_dcomplex;
+  #define c1 mw_dcomplex(1.0, 0.0)
+  #define c2 mw_dcomplex(2.0, 0.0)
+  #define c3 mw_dcomplex(3.0, 0.0)
+  #define c4 mw_dcomplex(4.0, 0.0)
+  #define c12 mw_dcomplex(12.0, 0.0)
+  #define c05 mw_dcomplex(0.5, 0.0)
+  #define II mw_dcomplex(0.0, 1.0)
+  #define creal(z) std::real(z)
+  #define cimag(z) std::imag(z)
+  #define cabs(z) std::abs(z)
+  #define csqrt(z) std::sqrt(z)
+  #define cpow(z, p) std::pow((z), (p))
+  #ifdef _MSC_VER
+    #define __attribute__(x)
+  #endif
+#else
+  typedef double complex mw_dcomplex;
+  #define c1 (double complex) 1.0
+  #define c2 (double complex) 2.0
+  #define c3 (double complex) 3.0
+  #define c4 (double complex) 4.0
+  #define c12 (double complex) 12.0
+  #define c05 (double complex) 0.5
+  #define II (double complex) 1.0*I
+#endif
 #define TOLERANCE ((double)0.00001)
 #define TOLERANCE2 ((double)0.001)
 
@@ -63,89 +83,89 @@ static void gfield_far(double rho, double z, int n, double *rfield, double *zfie
 
 
 /* now let's compute the values of T at which the various poles cross the real axis */
-static inline double complex f1(double complex x)
+static inline mw_dcomplex f1(mw_dcomplex x)
 {
     return (2.0+4.0*x)/3.0;
 }
 
-static inline double complex f2(double complex x, double complex z)
+static inline mw_dcomplex f2(mw_dcomplex x, mw_dcomplex z)
 {
     return 4.0*((1.0-x)*(1.0-x)-3.0*z*z);
 } 
 
-static inline double complex f3(double complex x, double complex z)
+static inline mw_dcomplex f3(mw_dcomplex x, mw_dcomplex z)
 {
     return -128.0*cpow(x-1.0,3.0)-1728.0*z*z-1152.0*(x-1.0)*z*z;
 }
 
 /* for convenience define f4, which appears frequently in the roots */
-static double complex f4(double complex x, double complex z)
+static mw_dcomplex f4(mw_dcomplex x, mw_dcomplex z)
 {
     return cpow( (f3(x,z)+csqrt(-256.0*f2(x,z)*f2(x,z)*f2(x,z)+f3(x,z)*f3(x,z)))/2.0, ONE_THIRD );
 }
 
-static inline double complex T1(double complex x, double complex z)
+static inline mw_dcomplex T1(mw_dcomplex x, mw_dcomplex z)
 {
   
     if(creal(x) >= -0.125 && cabs(f4(x,z))<TOLERANCE2)
     {
-        double complex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
+        mw_dcomplex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
         return c05*(c1 - csqrt(f1(x)/2.0 + temp) - csqrt(f1(x) - temp - c2*x/csqrt(f1(x)/2.0+temp) ));
     }
     else
     {
-        double complex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
+        mw_dcomplex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
         return c05*(c1 - temp - csqrt(f1(x) - f2(x,z)/(c3*f4(x,z)) - f4(x,z)/c12 - c2*x/temp ));
     }
 }
 
-static inline double complex T2(double complex x, double complex z)
+static inline mw_dcomplex T2(mw_dcomplex x, mw_dcomplex z)
 {
   
     if(creal(x) >= -0.125 && cabs(f4(x,z))<TOLERANCE2)
     {
-        double complex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
-        return c05*(c1 - csqrt(f1(x)/2.0 + temp) + csqrt(f1(x) - temp - c2*x/sqrt(f1(x)/2.0+temp) ));
+        mw_dcomplex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
+        return c05*(c1 - csqrt(f1(x)/2.0 + temp) + csqrt(f1(x) - temp - c2*x/csqrt(f1(x)/2.0+temp) ));
     }
     else
     {
-        double complex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
+        mw_dcomplex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
         return c05*(c1 - temp + csqrt(f1(x) - f2(x,z)/(c3*f4(x,z)) - f4(x,z)/c12 - c2*x/temp ));
     }
 }
 
-static inline double complex T3(double complex x, double complex z)
+static inline mw_dcomplex T3(mw_dcomplex x, mw_dcomplex z)
 {
   
     if(creal(x) >= -0.125 && cabs(f4(x,z))<TOLERANCE2)
     {
-        double complex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
+        mw_dcomplex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
         return c05*(c1 + csqrt(f1(x)/2.0 + temp) - csqrt(f1(x) - temp + c2*x/csqrt(f1(x)/2.0+temp) ));
     }
     else
     {
-        double complex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
+        mw_dcomplex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
         return c05*(c1 + temp - csqrt(f1(x) - f2(x,z)/(c3*f4(x,z)) - f4(x,z)/c12 + c2*x/temp ));
     }
 }
 
-static inline double complex T4(double complex x, double complex z)
+static inline mw_dcomplex T4(mw_dcomplex x, mw_dcomplex z)
 {
   
     if(creal(x) >= -0.125 && cabs(f4(x,z))<TOLERANCE2)
     {
-        double complex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
+        mw_dcomplex temp = cpow((-1.0-6.0*x+15.0*x*x-8.0*x*x*x),ONE_THIRD)/3.0;
         return c05*(c1 + csqrt(f1(x)/2.0 + temp) + csqrt(f1(x) - temp + c2*x/csqrt(f1(x)/2.0+temp) ));
     }
     else
     {
-        double complex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
+        mw_dcomplex temp = csqrt(f1(x)/2.0 + f2(x,z)/(c3*f4(x,z)) + f4(x,z)/c12);
         return c05*(c1 + temp + csqrt(f1(x) - f2(x,z)/(c3*f4(x,z)) - f4(x,z)/c12 + c2*x/temp ));
     }
 }
 
 /* f6 my suspicion is that the gravitational field in r and z constitute the real and complex components of the individual terms in f5; so let's do a test to see if this is right */
-static inline double complex f5(double complex x, double complex z, double complex T)
+static inline mw_dcomplex f5(mw_dcomplex x, mw_dcomplex z, mw_dcomplex T)
 {
   return (csqrt(c2*T - c1 + x - II*z))/c2;
 }
@@ -153,16 +173,15 @@ static inline double complex f5(double complex x, double complex z, double compl
 static void gfield_close(double rho, double z, int n, double *rfield, double *zfield)
 {
 
-    z = z/p_n[n];
-    z = (double complex)z;
-    double complex x = ((double complex)rho-(double complex)a_n[n])/(double complex)p_n[n];
+    mw_dcomplex zc = (mw_dcomplex)(z/p_n[n]);
+    mw_dcomplex x = ((mw_dcomplex)rho-(mw_dcomplex)a_n[n])/(mw_dcomplex)p_n[n];
 
     //two cases; within the caustic, all four roots are real, so we use T1 for d4 and T2,3,4 for d3
     //outside the caustic there should be two real roots and two complex roots
     //the vector intlimits hold the limits of integration; for the first case, intlimits is of length four; second, length two
 
-    double im[4] = {fabs(cimag(T1(x,z))), fabs(cimag(T2(x,z))), fabs(cimag(T3(x,z))), fabs(cimag(T4(x,z)))};
-    double re[4] = {creal(T1(x,z)), creal(T2(x,z)), creal(T3(x,z)), creal(T4(x,z))};
+    double im[4] = {fabs(cimag(T1(x,zc))), fabs(cimag(T2(x,zc))), fabs(cimag(T3(x,zc))), fabs(cimag(T4(x,zc)))};
+    double re[4] = {creal(T1(x,zc)), creal(T2(x,zc)), creal(T3(x,zc)), creal(T4(x,zc))};
 
     int count=0, i=0, j=0;
     double temp=0.0;
@@ -230,9 +249,9 @@ static void gfield_close(double rho, double z, int n, double *rfield, double *zf
     {
         /*cout << "At (X,Z)=(" << X << "," << Z << "), you are outside the caustic." << endl; */
 
-        *rfield += factor*(creal(f5(x,z,re2[1]))-creal(f5(x,z,re2[0]))-0.5); 
+        *rfield += factor*(creal(f5(x,zc,re2[1]))-creal(f5(x,zc,re2[0]))-0.5); 
 
-        *zfield += factor*(cimag(f5(x,z,re2[1]))-cimag(f5(x,z,re2[0])));
+        *zfield += factor*(cimag(f5(x,zc,re2[1]))-cimag(f5(x,zc,re2[0])));
 
     }
     else
@@ -240,10 +259,10 @@ static void gfield_close(double rho, double z, int n, double *rfield, double *zf
         /*there are four elements, so we are in the caustic
         * it seems that the answer is just off by 0.5, so we subtract it by hand*/
 
-        *rfield += factor*(creal(f5(x,z,re[3]))-creal(f5(x,z,re[2])) + creal(f5(x,z,re[1]))-creal(f5(x,z,re[0]))-0.5);
+        *rfield += factor*(creal(f5(x,zc,re[3]))-creal(f5(x,zc,re[2])) + creal(f5(x,zc,re[1]))-creal(f5(x,zc,re[0]))-0.5);
 
 
-        *zfield += factor*(cimag(f5(x,z,re[3]))-cimag(f5(x,z,re[2])) + cimag(f5(x,z,re[1]))-cimag(f5(x,z,re[0])));
+        *zfield += factor*(cimag(f5(x,zc,re[3]))-cimag(f5(x,zc,re[2])) + cimag(f5(x,zc,re[1]))-cimag(f5(x,zc,re[0])));
     }  
 }
  

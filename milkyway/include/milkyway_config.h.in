@@ -67,7 +67,9 @@
 #ifdef _MSC_VER
   #define RESTRICT __restrict
   #define FUNC_NAME __FUNCTION__
-  #define inline __inline
+  #ifndef __cplusplus
+    #define inline __inline
+  #endif
 #else
   #ifdef __cplusplus
     #define RESTRICT __restrict__

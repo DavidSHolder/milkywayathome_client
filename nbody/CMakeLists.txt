@@ -309,6 +309,9 @@ endif()
 
 
 add_library(nbody STATIC ${nbody_lib_src} ${nbody_lib_headers})
+if(MSVC)
+  set_source_files_properties(${NBODY_SRC_DIR}/nbody_caustic.c PROPERTIES LANGUAGE CXX)
+endif()
 if(SYSTEM_IS_X86)
   enable_sse2(nbody)
 endif()

@@ -950,7 +950,8 @@ double pow_rn(double x, double y) {
 
          return NaN and raise invalid exception
       */
-      return 0.0/0.0;
+      volatile double z = 0.0;
+      return 0.0/z;
     }
     /* Here y is integer
 

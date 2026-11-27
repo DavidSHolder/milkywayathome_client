@@ -54,7 +54,9 @@ typedef char mwbool;
   #define isfinite _finite
   #define copysign _copysign
   #define access _access
-  #define snprintf _snprintf
+  #if _MSC_VER < 1900
+    #define snprintf _snprintf
+  #endif
   #define getcwd _getcwd
   #define strncasecmp(a, b, n) _strnicmp(a, b, n)
   #define strcasecmp(a, b) _stricmp(a, b)

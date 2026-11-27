@@ -178,14 +178,14 @@ static void nbSpecialSetup()
     crlibm_init();
   #endif
 
-  #ifdef _MSC_VER
+  #if defined(_MSC_VER) && _MSC_VER < 1900
     /* FIXME: Also for mingw, but seems to be missing */
     /* Make windows printing be more consistent. For some reason it
      * defaults to printing 3 digits in the exponent. There are still
      * issues where the rounding of the last digit by printf on
      * windows in a small number of cases. */
     _set_output_format(_TWO_DIGIT_EXPONENT);
-  #endif /* _WIN32 */
+  #endif /* _MSC_VER < 1900 */
 }
 
 /* For automated testing, pass extra arguments on to Lua script */

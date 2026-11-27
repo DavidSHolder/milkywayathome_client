@@ -23,7 +23,11 @@
 #define _NBODY_CAUSTIC_H_
 
 
-#include <complex.h>
+#ifdef __cplusplus
+  #include <complex>
+#else
+  #include <complex.h>
+#endif
 #include "nbody_config.h"
 #include "nbody_types.h"
 #include "nbody_lua.h"
@@ -31,7 +35,15 @@
 #include "milkyway_math.h"
 #include "milkyway_extra.h"
 
+#ifdef __cplusplus
+  extern "C" {
+#endif
+
 mwvector causticHaloAccel(const Halo* h, mwvector pos, real r);
+
+#ifdef __cplusplus
+  }
+#endif
 
 
 #endif

@@ -389,10 +389,10 @@ void nbRemoveOutliers(const NBodyState* st, NBodyHistogram* histogram, real * us
     real bin_sigma, new_count, this_var;
 
     /*Calculate old average and reset counters and sums for each histogram bin*/
-    real bin_ave[histBins];
-    real temp_sum[histBins];
-    real temp_sqr[histBins];
-    real temp_removed[histBins];
+    real* bin_ave = (real*) mwCalloc(histBins, sizeof(real));
+    real* temp_sum = (real*) mwCalloc(histBins, sizeof(real));
+    real* temp_sqr = (real*) mwCalloc(histBins, sizeof(real));
+    real* temp_removed = (real*) mwCalloc(histBins, sizeof(real));
 
     for (int indx1 = 0; indx1 < histBins; ++indx1)
     {
@@ -444,6 +444,10 @@ void nbRemoveOutliers(const NBodyState* st, NBodyHistogram* histogram, real * us
         histData[indx2].outliersRemoved = temp_removed[indx2];
         //mw_printf("Outliers Removed @ Index %d = %.15f\n",indx2,histData[indx2].outliersRemoved);
     }
+    free(bin_ave);
+    free(temp_sum);
+    free(temp_sqr);
+    free(temp_removed);
 }
 
 /*Removes outliers for momentum calculation. Requires a different function as it is not stored in a hist*/

@@ -334,7 +334,7 @@ if(NOT SEPARATION AND NOT NBODY)
 endif()
 
 if(WIN32)
-  set(windows_version 0x0500) # Windows 2000
+  set(windows_version 0x0A00) # Windows 10
   add_definitions(-D_WINDOWS)
   add_definitions(-D_WIN32_WINDOWS=${windows_version})
   add_definitions(-D_WIN32_WINNT=${windows_version})
