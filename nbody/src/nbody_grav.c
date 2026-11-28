@@ -34,7 +34,18 @@
   #include <malloc.h>
 #endif
 
-#if DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#if DOUBLEPREC && defined(__AVX2__)
+  #include <immintrin.h>
+  static inline double nb_sqrt_ieee(double x)
+  {
+      return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+  }
+  #ifdef _MSC_VER
+    #define NB_ALIGN32 __declspec(align(32))
+  #else
+    #define NB_ALIGN32 __attribute__((aligned(32)))
+  #endif
+#elif DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
   #include <emmintrin.h>
   static inline double nb_sqrt_ieee(double x)
   {
@@ -350,6 +361,236 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
     }
 }
 
+#if DOUBLEPREC && defined(__AVX2__)
+static const NB_ALIGN32 uint64_t g_avx2MaskTable[16][4] = {
+    { 0ULL,                0ULL,                0ULL,                0ULL                },
+    { ~0ULL,               0ULL,                0ULL,                0ULL                },
+    { 0ULL,                ~0ULL,               0ULL,                0ULL                },
+    { ~0ULL,               ~0ULL,               0ULL,                0ULL                },
+    { 0ULL,                0ULL,                ~0ULL,               0ULL                },
+    { ~0ULL,               0ULL,                ~0ULL,               0ULL                },
+    { 0ULL,                ~0ULL,               ~0ULL,               0ULL                },
+    { ~0ULL,               ~0ULL,               ~0ULL,               0ULL                },
+    { 0ULL,                0ULL,                0ULL,                ~0ULL               },
+    { ~0ULL,               0ULL,                0ULL,                ~0ULL               },
+    { 0ULL,                ~0ULL,               0ULL,                ~0ULL               },
+    { ~0ULL,               ~0ULL,               0ULL,                ~0ULL               },
+    { 0ULL,                0ULL,                ~0ULL,               ~0ULL               },
+    { ~0ULL,               0ULL,                ~0ULL,               ~0ULL               },
+    { 0ULL,                ~0ULL,               ~0ULL,               ~0ULL               },
+    { ~0ULL,               ~0ULL,               ~0ULL,               ~0ULL               }
+};
+
+/*
+ * Gather-free 4-bodies-vs-1-node AVX2 packet walk over the flattened DFS tree.
+ * Uses only portable non-FMA AVX2 intrinsics and exact original scalar operation
+ * & division grouping so every lane is bit-identical to scalar nbGravity.
+ */
+static inline void nbGravity4(const NBodyCtx* ctx,
+                              NBodyState* st,
+                              const Body* p0,
+                              const Body* p1,
+                              const Body* p2,
+                              const Body* p3,
+                              int32_t i0,
+                              int32_t i1,
+                              int32_t i2,
+                              int32_t i3,
+                              mwvector outAcc[4])
+{
+    const __m256d vpx = _mm256_set_pd(X(Pos(p3)), X(Pos(p2)), X(Pos(p1)), X(Pos(p0)));
+    const __m256d vpy = _mm256_set_pd(Y(Pos(p3)), Y(Pos(p2)), Y(Pos(p1)), Y(Pos(p0)));
+    const __m256d vpz = _mm256_set_pd(Z(Pos(p3)), Z(Pos(p2)), Z(Pos(p1)), Z(Pos(p0)));
+
+    __m256d vax = _mm256_setzero_pd();
+    __m256d vay = _mm256_setzero_pd();
+    __m256d vaz = _mm256_setzero_pd();
+
+    const double eps0 = ctx->eps2[0];
+    const double eps1 = ctx->eps2[1];
+    const double eps2 = ctx->eps2[2];
+    const int pt0 = (int) p0->bodynode.type;
+    const int pt1 = (int) p1->bodynode.type;
+    const int pt2 = (int) p2->bodynode.type;
+    const int pt3 = (int) p3->bodynode.type;
+
+    const __m256d vepsCell = _mm256_set1_pd(eps1);
+    const __m256d vepsBaryon = _mm256_set_pd(
+        (pt3 == 1) ? eps0 : eps1,
+        (pt2 == 1) ? eps0 : eps1,
+        (pt1 == 1) ? eps0 : eps1,
+        (pt0 == 1) ? eps0 : eps1);
+    const __m256d vepsDM = _mm256_set_pd(
+        (pt3 == -1) ? eps2 : eps1,
+        (pt2 == -1) ? eps2 : eps1,
+        (pt1 == -1) ? eps2 : eps1,
+        (pt0 == -1) ? eps2 : eps1);
+
+    const __m256d vone = _mm256_set1_pd(1.0);
+    const __m256d v2p5 = _mm256_set1_pd(2.5);
+    const mwbool useQuad = ctx->useQuad;
+
+    const FlatNode* RESTRICT nodes = g_flatTree.nodes;
+    const FlatQuad* RESTRICT quads = g_flatTree.quads;
+    const int32_t nNodes = g_flatTree.nNodes;
+
+    int32_t stackSkip[128];
+    int stackMask[128];
+    int top = 0;
+
+    int32_t idx = 0;
+    int activeMask = 0xF;
+    int skipSelfMask = 0;
+
+    while (idx < nNodes)
+    {
+        while (top > 0 && idx >= stackSkip[top - 1])
+        {
+            activeMask = stackMask[--top];
+        }
+
+        const FlatNode* q = &nodes[idx];
+        const __m256d vdx = _mm256_sub_pd(_mm256_broadcast_sd(&q->x), vpx);
+        const __m256d vdy = _mm256_sub_pd(_mm256_broadcast_sd(&q->y), vpy);
+        const __m256d vdz = _mm256_sub_pd(_mm256_broadcast_sd(&q->z), vpz);
+        const __m256d vdrSq = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vdx, vdx), _mm256_mul_pd(vdy, vdy)),
+            _mm256_mul_pd(vdz, vdz));
+
+        if (q->type != 0) /* leaf body */
+        {
+            const int32_t bIdx = q->bodyIdx;
+            int selfMask = 0;
+            if (mw_unlikely(bIdx == i0)) selfMask |= 1;
+            if (mw_unlikely(bIdx == i1)) selfMask |= 2;
+            if (mw_unlikely(bIdx == i2)) selfMask |= 4;
+            if (mw_unlikely(bIdx == i3)) selfMask |= 8;
+
+            skipSelfMask |= (activeMask & selfMask);
+            const int evalMask = activeMask & ~selfMask;
+            if (mw_likely(evalMask != 0))
+            {
+                const __m256d vmask = _mm256_load_pd((const double*) g_avx2MaskTable[evalMask]);
+                const __m256d veps = (q->type > 0) ? vepsBaryon : vepsDM;
+                const __m256d vdrSqSoft = _mm256_blendv_pd(vone, _mm256_add_pd(vdrSq, veps), vmask);
+                const __m256d vdrab = _mm256_sqrt_pd(vdrSqSoft);
+                const __m256d vphii = _mm256_div_pd(_mm256_broadcast_sd(&q->mass), vdrab);
+                const __m256d vmor3 = _mm256_div_pd(vphii, vdrSqSoft);
+
+                vax = _mm256_blendv_pd(vax, _mm256_add_pd(vax, _mm256_mul_pd(vmor3, vdx)), vmask);
+                vay = _mm256_blendv_pd(vay, _mm256_add_pd(vay, _mm256_mul_pd(vmor3, vdy)), vmask);
+                vaz = _mm256_blendv_pd(vaz, _mm256_add_pd(vaz, _mm256_mul_pd(vmor3, vdz)), vmask);
+            }
+
+            ++idx;
+        }
+        else /* internal cell */
+        {
+            const __m256d vrcrit2 = _mm256_broadcast_sd(&q->rcrit2);
+            const int geMask = _mm256_movemask_pd(_mm256_cmp_pd(vdrSq, vrcrit2, _CMP_GE_OQ));
+            const int acceptMask = activeMask & geMask;
+            const int descendMask = activeMask & ~geMask;
+
+            if (acceptMask != 0)
+            {
+                const __m256d vmask = _mm256_load_pd((const double*) g_avx2MaskTable[acceptMask]);
+                const __m256d vdrSqSoft = _mm256_blendv_pd(vone, _mm256_add_pd(vdrSq, vepsCell), vmask);
+                const __m256d vdrab = _mm256_sqrt_pd(vdrSqSoft);
+                const __m256d vphii = _mm256_div_pd(_mm256_broadcast_sd(&q->mass), vdrab);
+                const __m256d vmor3 = _mm256_div_pd(vphii, vdrSqSoft);
+
+                __m256d nax = _mm256_add_pd(vax, _mm256_mul_pd(vmor3, vdx));
+                __m256d nay = _mm256_add_pd(vay, _mm256_mul_pd(vmor3, vdy));
+                __m256d naz = _mm256_add_pd(vaz, _mm256_mul_pd(vmor3, vdz));
+
+                if (useQuad && q->quadIdx >= 0)
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m256d vqxx = _mm256_broadcast_sd(&fq->xx);
+                    const __m256d vqxy = _mm256_broadcast_sd(&fq->xy);
+                    const __m256d vqxz = _mm256_broadcast_sd(&fq->xz);
+                    const __m256d vqyy = _mm256_broadcast_sd(&fq->yy);
+                    const __m256d vqyz = _mm256_broadcast_sd(&fq->yz);
+                    const __m256d vqzz = _mm256_broadcast_sd(&fq->zz);
+
+                    const __m256d vqdrx = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxx, vdx), _mm256_mul_pd(vqxy, vdy)),
+                        _mm256_mul_pd(vqxz, vdz));
+                    const __m256d vqdry = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxy, vdx), _mm256_mul_pd(vqyy, vdy)),
+                        _mm256_mul_pd(vqyz, vdz));
+                    const __m256d vqdrz = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxz, vdx), _mm256_mul_pd(vqyz, vdy)),
+                        _mm256_mul_pd(vqzz, vdz));
+
+                    const __m256d vdrQdr = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqdrx, vdx), _mm256_mul_pd(vqdry, vdy)),
+                        _mm256_mul_pd(vqdrz, vdz));
+
+                    const __m256d vdr5 = _mm256_mul_pd(_mm256_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m256d vdr5inv = _mm256_div_pd(vone, vdr5);
+                    const __m256d vphiQ = _mm256_div_pd(
+                        _mm256_mul_pd(v2p5, _mm256_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm256_add_pd(nax, _mm256_mul_pd(vphiQ, vdx));
+                    nay = _mm256_add_pd(nay, _mm256_mul_pd(vphiQ, vdy));
+                    naz = _mm256_add_pd(naz, _mm256_mul_pd(vphiQ, vdz));
+
+                    nax = _mm256_sub_pd(nax, _mm256_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm256_sub_pd(nay, _mm256_mul_pd(vdr5inv, vqdry));
+                    naz = _mm256_sub_pd(naz, _mm256_mul_pd(vdr5inv, vqdrz));
+                }
+
+                vax = _mm256_blendv_pd(vax, nax, vmask);
+                vay = _mm256_blendv_pd(vay, nay, vmask);
+                vaz = _mm256_blendv_pd(vaz, naz, vmask);
+            }
+
+            if (descendMask == 0)
+            {
+                idx = q->nextIdx;
+            }
+            else if (acceptMask == 0)
+            {
+                ++idx;
+            }
+            else
+            {
+                stackSkip[top] = q->nextIdx;
+                stackMask[top] = activeMask;
+                ++top;
+                activeMask = descendMask;
+                ++idx;
+            }
+        }
+    }
+
+    if (mw_unlikely(skipSelfMask != 0xF))
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            if (!(skipSelfMask & (1 << k)))
+                nbReportTreeIncest(ctx, st);
+        }
+    }
+
+    {
+        NB_ALIGN32 double axOut[4], ayOut[4], azOut[4];
+        _mm256_store_pd(axOut, vax);
+        _mm256_store_pd(ayOut, vay);
+        _mm256_store_pd(azOut, vaz);
+        for (int k = 0; k < 4; ++k)
+        {
+            outAcc[k] = (mwvector) ZERO_VECTOR;
+            outAcc[k].x = axOut[k];
+            outAcc[k].y = ayOut[k];
+            outAcc[k].z = azOut[k];
+        }
+    }
+}
+#endif /* DOUBLEPREC && defined(__AVX2__) */
+
 static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 {
     int i;
@@ -384,6 +625,60 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
     }
 
     const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
+
+#if DOUBLEPREC && defined(__AVX2__) && !defined(_OPENMP)
+    if (dfsOrder != NULL &&
+        (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT ||
+         ctx->potentialType == EXTERNAL_POTENTIAL_NONE))
+    {
+        int k = 0;
+        for (; k + 3 < nbody; k += 4)
+        {
+            const int32_t i0 = dfsOrder[k];
+            const int32_t i1 = dfsOrder[k + 1];
+            const int32_t i2 = dfsOrder[k + 2];
+            const int32_t i3 = dfsOrder[k + 3];
+            const Body* b0 = &bodies[i0];
+            const Body* b1 = &bodies[i1];
+            const Body* b2 = &bodies[i2];
+            const Body* b3 = &bodies[i3];
+            mwvector a4[4];
+
+            nbGravity4(ctx, st, b0, b1, b2, b3, i0, i1, i2, i3, a4);
+
+            if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+            {
+                mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
+                mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
+                mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
+                mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
+                mw_incaddv(a4[0], e0);
+                mw_incaddv(a4[1], e1);
+                mw_incaddv(a4[2], e2);
+                mw_incaddv(a4[3], e3);
+            }
+
+            accels[i0] = a4[0];
+            accels[i1] = a4[1];
+            accels[i2] = a4[2];
+            accels[i3] = a4[3];
+        }
+
+        for (; k < nbody; ++k)
+        {
+            i = dfsOrder[k];
+            b = &bodies[i];
+            a = nbGravity(ctx, st, b);
+            if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+            {
+                externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
+                mw_incaddv(a, externAcc);
+            }
+            accels[i] = a;
+        }
+        return;
+    }
+#endif
 
   #ifdef _OPENMP
     #pragma omp parallel for private(i, b, a, externAcc) shared(bodies, accels) schedule(dynamic, 4096 / sizeof(accels[0]))
