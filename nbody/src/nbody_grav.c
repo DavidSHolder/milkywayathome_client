@@ -41,10 +41,53 @@
       return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
   }
   #ifdef _MSC_VER
+    #include <intrin.h>
     #define NB_ALIGN32 __declspec(align(32))
+    static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
+    {
+        __cpuidex(regs, leaf, subleaf);
+    }
   #else
+    #include <cpuid.h>
     #define NB_ALIGN32 __attribute__((aligned(32)))
+    static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
+    {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count((unsigned int) leaf, (unsigned int) subleaf, eax, ebx, ecx, edx);
+        regs[0] = (int) eax;
+        regs[1] = (int) ebx;
+        regs[2] = (int) ecx;
+        regs[3] = (int) edx;
+    }
   #endif
+
+  static int g_hybridCpuChecked = 0;
+  static int g_isHybridCpu = 0;
+
+  static inline int nbIsRunningOnECore(void)
+  {
+      if (mw_unlikely(!g_hybridCpuChecked))
+      {
+          int regs[4] = { 0, 0, 0, 0 };
+          nb_cpuid(regs, 0, 0);
+          if (regs[0] >= 0x1A)
+          {
+              nb_cpuid(regs, 7, 0);
+              /* CPUID.(EAX=07H, ECX=0):EDX[bit 15] = Hybrid processor */
+              g_isHybridCpu = ((regs[3] & (1 << 15)) != 0);
+          }
+          g_hybridCpuChecked = 1;
+      }
+      if (!g_isHybridCpu)
+          return 0;
+
+      {
+          int regs[4] = { 0, 0, 0, 0 };
+          nb_cpuid(regs, 0x1A, 0);
+          /* Native Model ID / Core Type in EAX[31:24]: 0x20 = Intel Atom (E-core), 0x40 = Intel Core (P-core) */
+          return (((unsigned int) regs[0] >> 24) & 0xFFu) == 0x20u;
+      }
+  }
 #elif DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
   #include <emmintrin.h>
   static inline double nb_sqrt_ieee(double x)
@@ -632,49 +675,74 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
          ctx->potentialType == EXTERNAL_POTENTIAL_NONE))
     {
         int k = 0;
-        for (; k + 3 < nbody; k += 4)
+        while (k < nbody)
         {
-            const int32_t i0 = dfsOrder[k];
-            const int32_t i1 = dfsOrder[k + 1];
-            const int32_t i2 = dfsOrder[k + 2];
-            const int32_t i3 = dfsOrder[k + 3];
-            const Body* b0 = &bodies[i0];
-            const Body* b1 = &bodies[i1];
-            const Body* b2 = &bodies[i2];
-            const Body* b3 = &bodies[i3];
-            mwvector a4[4];
+            int chunkEnd = k + 2048;
+            if (chunkEnd > nbody)
+                chunkEnd = nbody;
 
-            nbGravity4(ctx, st, b0, b1, b2, b3, i0, i1, i2, i3, a4);
-
-            if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+            if (nbIsRunningOnECore())
             {
-                mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
-                mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
-                mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
-                mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
-                mw_incaddv(a4[0], e0);
-                mw_incaddv(a4[1], e1);
-                mw_incaddv(a4[2], e2);
-                mw_incaddv(a4[3], e3);
+                for (; k < chunkEnd; ++k)
+                {
+                    i = dfsOrder[k];
+                    b = &bodies[i];
+                    a = nbGravity(ctx, st, b);
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a, externAcc);
+                    }
+                    accels[i] = a;
+                }
             }
-
-            accels[i0] = a4[0];
-            accels[i1] = a4[1];
-            accels[i2] = a4[2];
-            accels[i3] = a4[3];
-        }
-
-        for (; k < nbody; ++k)
-        {
-            i = dfsOrder[k];
-            b = &bodies[i];
-            a = nbGravity(ctx, st, b);
-            if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+            else
             {
-                externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
-                mw_incaddv(a, externAcc);
+                for (; k + 3 < chunkEnd; k += 4)
+                {
+                    const int32_t i0 = dfsOrder[k];
+                    const int32_t i1 = dfsOrder[k + 1];
+                    const int32_t i2 = dfsOrder[k + 2];
+                    const int32_t i3 = dfsOrder[k + 3];
+                    const Body* b0 = &bodies[i0];
+                    const Body* b1 = &bodies[i1];
+                    const Body* b2 = &bodies[i2];
+                    const Body* b3 = &bodies[i3];
+                    mwvector a4[4];
+
+                    nbGravity4(ctx, st, b0, b1, b2, b3, i0, i1, i2, i3, a4);
+
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a4[0], e0);
+                        mw_incaddv(a4[1], e1);
+                        mw_incaddv(a4[2], e2);
+                        mw_incaddv(a4[3], e3);
+                    }
+
+                    accels[i0] = a4[0];
+                    accels[i1] = a4[1];
+                    accels[i2] = a4[2];
+                    accels[i3] = a4[3];
+                }
+
+                for (; k < chunkEnd; ++k)
+                {
+                    i = dfsOrder[k];
+                    b = &bodies[i];
+                    a = nbGravity(ctx, st, b);
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a, externAcc);
+                    }
+                    accels[i] = a;
+                }
             }
-            accels[i] = a;
         }
         return;
     }
