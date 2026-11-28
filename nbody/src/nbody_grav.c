@@ -76,13 +76,16 @@ typedef struct
 {
     FlatNode* nodes;
     FlatQuad* quads;
+    int32_t* dfsBodyOrder;
     int32_t nNodes;
     int32_t nQuads;
+    int32_t nDfsBodies;
     int32_t capNodes;
     int32_t capQuads;
+    int32_t capDfsBodies;
 } FlatTreeBuf;
 
-static FlatTreeBuf g_flatTree = { NULL, NULL, 0, 0, 0, 0 };
+static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, 0, 0, 0, 0, 0, 0 };
 
 static void* nbAllocAligned64(size_t bytes)
 {
@@ -130,9 +133,17 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
         g_flatTree.quads = (FlatQuad*) nbAllocAligned64((size_t) newCap * sizeof(FlatQuad));
         g_flatTree.capQuads = newCap;
     }
+    if ((int32_t) st->nbody > g_flatTree.capDfsBodies)
+    {
+        int32_t newCap = (int32_t) st->nbody + 64;
+        nbFreeAligned64(g_flatTree.dfsBodyOrder);
+        g_flatTree.dfsBodyOrder = (int32_t*) nbAllocAligned64((size_t) newCap * sizeof(int32_t));
+        g_flatTree.capDfsBodies = newCap;
+    }
 
     FlatNode* nodes = g_flatTree.nodes;
     FlatQuad* quads = g_flatTree.quads;
+    int32_t* dfsBodyOrder = g_flatTree.dfsBodyOrder;
     const Body* bodytab = st->bodytab;
     const mwbool useQuad = ctx->useQuad;
 
@@ -142,6 +153,7 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
 
     int32_t curNode = 0;
     int32_t curQuad = 0;
+    int32_t curBody = 0;
     const NBodyNode* q = (const NBodyNode*) st->tree.root;
 
     while (q != NULL)
@@ -197,10 +209,12 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
         }
         else /* body */
         {
+            const int32_t bIdx = (int32_t) ((const Body*) q - bodytab);
             fn->rcrit2 = (real) -1.0;
             fn->nextIdx = curNode + 1;
             fn->quadIdx = -1;
-            fn->bodyIdx = (int32_t) ((const Body*) q - bodytab);
+            fn->bodyIdx = bIdx;
+            dfsBodyOrder[curBody++] = bIdx;
             ++curNode;
             q = Next(q);
         }
@@ -213,6 +227,7 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
 
     g_flatTree.nNodes = curNode;
     g_flatTree.nQuads = curQuad;
+    g_flatTree.nDfsBodies = curBody;
 }
 
 
@@ -368,11 +383,14 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 	    lmcscale2 = 1.0;
     }
 
+    const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
+
   #ifdef _OPENMP
     #pragma omp parallel for private(i, b, a, externAcc) shared(bodies, accels) schedule(dynamic, 4096 / sizeof(accels[0]))
   #endif
-    for (i = 0; i < nbody; ++i)      /* get force on each body */
+    for (int k = 0; k < nbody; ++k)      /* get force on each body (spatial DFS order when available) */
     {
+        i = dfsOrder ? dfsOrder[k] : k;
         /* Repeat the base hackGrav part in each case or else GCC's
          * -funswitch-loops doesn't happen. Without that this constant
          * gets checked on every body on every step which is dumb.  */
