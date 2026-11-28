@@ -28,6 +28,19 @@
   #include <omp.h>
 #endif /* _OPENMP */
 
+#if DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+  #include <emmintrin.h>
+  static inline double nb_sqrt_ieee(double x)
+  {
+      return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+  }
+#else
+  static inline real nb_sqrt_ieee(real x)
+  {
+      return mw_sqrt(x);
+  }
+#endif
+
 
 /*
  * nbodyGravity: Walk the tree starting at the root to do force
@@ -43,67 +56,80 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
 {
     mwbool skipSelf = FALSE;
 
-    mwvector pos0 = Pos(p);
-    mwvector acc0 = ZERO_VECTOR;
+    const real px = X(Pos(p));
+    const real py = Y(Pos(p));
+    const real pz = Z(Pos(p));
+    real ax = 0.0;
+    real ay = 0.0;
+    real az = 0.0;
+
+    const real eps0 = ctx->eps2[0];
+    const real eps1 = ctx->eps2[1];
+    const real eps2 = ctx->eps2[2];
+    const int ptype = p->bodynode.type;
+    const mwbool useQuad = ctx->useQuad;
 
     const NBodyNode* q = (const NBodyNode*) st->tree.root; /* Start at the root */
 
     while (q != NULL)               /* while not at end of scan */
     {
-        mwvector dr = mw_subv(Pos(q), pos0);   /* Then compute distance */
-        real drSq = mw_sqrv(dr);               /* and distance squared */
+        const real dx = X(Pos(q)) - px;   /* Then compute distance */
+        const real dy = Y(Pos(q)) - py;
+        const real dz = Z(Pos(q)) - pz;
+        real drSq = (dx * dx + dy * dy) + dz * dz;  /* and distance squared */
+        const int qtype = q->type;
 
-        if (isBody(q) || (drSq >= Rcrit2(q)))      /* If is a body or far enough away to approximate */
+        if (qtype != 0 || (drSq >= Rcrit2(q)))      /* If is a body or far enough away to approximate */
         {
             if (mw_likely((const Body*) q != p))   /* self-interaction? */
             {
                 real drab, phii, mor3;
 
                 /* Compute gravity */
-                real eps2_array[3] = {0.0, 0.0, 0.0};
-                eps2_array[0] = ctx->eps2[0];
-                eps2_array[1] = ctx->eps2[1];
-                eps2_array[2] = ctx->eps2[2];
-                int eps2_index = 1;   /* index for the cross softening length */
-                int eps2_val = q->type + p->bodynode.type; /* adds body type of each particle together */
-                if (eps2_val == -2){eps2_index = 2;} /* switches to DM-DM softening if both particles are DM */
-                if (eps2_val == 2){eps2_index = 0;} /* switches to LM-LM softening if both particles are Baryons */
-                drSq += eps2_array[eps2_index];   /* use defined softening */
-                drab = mw_sqrt(drSq);
+                const int eps2_val = qtype + ptype; /* adds body type of each particle together */
+                real eps2_use = eps1;
+                if (eps2_val == -2) { eps2_use = eps2; } /* DM-DM softening */
+                else if (eps2_val == 2) { eps2_use = eps0; } /* Baryon-Baryon softening */
+                drSq += eps2_use;   /* use defined softening */
+                drab = nb_sqrt_ieee(drSq);
                 phii = Mass(q) / drab;
                 mor3 = phii / drSq;
 
-                acc0.x += mor3 * dr.x;
-                acc0.y += mor3 * dr.y;
-                acc0.z += mor3 * dr.z;
+                ax += mor3 * dx;
+                ay += mor3 * dy;
+                az += mor3 * dz;
 
-                if (ctx->useQuad && isCell(q))          /* if cell, add quad term */
+                if (useQuad && qtype == 0)          /* if cell, add quad term */
                 {
                     real dr5inv, drQdr, phiQ;
-                    mwvector Qdr = ZERO_VECTOR;
+                    const real qxx = Quad(q).xx;
+                    const real qxy = Quad(q).xy;
+                    const real qxz = Quad(q).xz;
+                    const real qyy = Quad(q).yy;
+                    const real qyz = Quad(q).yz;
+                    const real qzz = Quad(q).zz;
 
                     /* form Q * dr */
-                    Qdr.x = Quad(q).xx * dr.x + Quad(q).xy * dr.y + Quad(q).xz * dr.z;
-                    Qdr.y = Quad(q).xy * dr.x + Quad(q).yy * dr.y + Quad(q).yz * dr.z;
-                    Qdr.z = Quad(q).xz * dr.x + Quad(q).yz * dr.y + Quad(q).zz * dr.z;
-
+                    const real qdrx = qxx * dx + qxy * dy + qxz * dz;
+                    const real qdry = qxy * dx + qyy * dy + qyz * dz;
+                    const real qdrz = qxz * dx + qyz * dy + qzz * dz;
 
                     /* form dr * Q * dr */
-                    drQdr = Qdr.x * dr.x + Qdr.y * dr.y + Qdr.z * dr.z;
+                    drQdr = qdrx * dx + qdry * dy + qdrz * dz;
 
                     dr5inv = 1.0 / (sqr(drSq) * drab);  /* form dr^-5 */
 
                     /* get quad. part of phi */
                     phiQ = 2.5 * (dr5inv * drQdr) / drSq;
 
-                    acc0.x += phiQ * dr.x;
-                    acc0.y += phiQ * dr.y;
-                    acc0.z += phiQ * dr.z;
+                    ax += phiQ * dx;
+                    ay += phiQ * dy;
+                    az += phiQ * dz;
 
                     /* acceleration */
-                    acc0.x -= dr5inv * Qdr.x;
-                    acc0.y -= dr5inv * Qdr.y;
-                    acc0.z -= dr5inv * Qdr.z;
+                    ax -= dr5inv * qdrx;
+                    ay -= dr5inv * qdry;
+                    az -= dr5inv * qdrz;
                 }
             }
             else
@@ -127,7 +153,13 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
         nbReportTreeIncest(ctx, st);
     }
 
-    return acc0;
+    {
+        mwvector acc0 = ZERO_VECTOR;
+        acc0.x = ax;
+        acc0.y = ay;
+        acc0.z = az;
+        return acc0;
+    }
 }
 
 static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
