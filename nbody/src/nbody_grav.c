@@ -34,7 +34,13 @@
   #include <malloc.h>
 #endif
 
-#if DOUBLEPREC && defined(__AVX2__)
+#if DOUBLEPREC && (defined(__AVX2__) || (defined(__GNUC__) && defined(__x86_64__)))
+  #define NB_HAVE_AVX2_KERNEL 1
+  #if defined(__GNUC__) && !defined(__AVX2__)
+    #define NB_AVX2_FUNC static __attribute__((noinline, target("avx2,no-fma")))
+  #else
+    #define NB_AVX2_FUNC static inline
+  #endif
   #include <immintrin.h>
   static inline double nb_sqrt_ieee(double x)
   {
@@ -99,6 +105,10 @@
   {
       return mw_sqrt(x);
   }
+#endif
+
+#ifndef NB_HAVE_AVX2_KERNEL
+  #define NB_HAVE_AVX2_KERNEL 0
 #endif
 
 /*
@@ -404,7 +414,7 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
     }
 }
 
-#if DOUBLEPREC && defined(__AVX2__)
+#if NB_HAVE_AVX2_KERNEL
 static const NB_ALIGN32 uint64_t g_avx2MaskTable[16][4] = {
     { 0ULL,                0ULL,                0ULL,                0ULL                },
     { ~0ULL,               0ULL,                0ULL,                0ULL                },
@@ -429,7 +439,7 @@ static const NB_ALIGN32 uint64_t g_avx2MaskTable[16][4] = {
  * Uses only portable non-FMA AVX2 intrinsics and exact original scalar operation
  * & division grouping so every lane is bit-identical to scalar nbGravity.
  */
-static inline void nbGravity4(const NBodyCtx* ctx,
+NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
                               NBodyState* st,
                               const Body* p0,
                               const Body* p1,
@@ -625,14 +635,14 @@ static inline void nbGravity4(const NBodyCtx* ctx,
         _mm256_store_pd(azOut, vaz);
         for (int k = 0; k < 4; ++k)
         {
-            outAcc[k] = (mwvector) ZERO_VECTOR;
             outAcc[k].x = axOut[k];
             outAcc[k].y = ayOut[k];
             outAcc[k].z = azOut[k];
+            outAcc[k].w = 0.0;
         }
     }
 }
-#endif /* DOUBLEPREC && defined(__AVX2__) */
+#endif /* NB_HAVE_AVX2_KERNEL */
 
 static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 {
@@ -669,7 +679,7 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 
     const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
 
-#if DOUBLEPREC && defined(__AVX2__) && !defined(_OPENMP)
+#if NB_HAVE_AVX2_KERNEL && !defined(_OPENMP)
     if (dfsOrder != NULL &&
         (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT ||
          ctx->potentialType == EXTERNAL_POTENTIAL_NONE))
