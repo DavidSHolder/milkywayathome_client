@@ -143,6 +143,7 @@ static int nbVerifyCheckpointHeader(const NBodyCheckpointHeader* cpHdr,
                                     const NBodyState* st,
                                     size_t supposedCheckpointSize)
 {
+    (void) st;
     if (strncmp(cpHdr->header, hdr, sizeof(cpHdr->header)))
     {
         mw_printf("Didn't find header for checkpoint file.\n");
@@ -155,7 +156,7 @@ static int nbVerifyCheckpointHeader(const NBodyCheckpointHeader* cpHdr,
         mw_printf("Expected checkpoint file size ("ZU") is incorrect for expected number of bodies "
                   "(%u bodies, real size "ZU")\n",
                   supposedCheckpointSize,
-                  st->nbody,
+                  cpHdr->nbody,
                   (size_t) cp->cpFileSize);
         return 1;
     }
@@ -337,6 +338,7 @@ static int nbOpenCheckpointHandle(const NBodyCtx* ctx,
             mwPerrorW32("Invalid checkpoint file size (%ld) or empty checkpoint file '%s'",
                         cp->cpFileSize, filename);
             CloseHandle(cp->file);
+            cp->file = INVALID_HANDLE_VALUE;
             return TRUE;
         }
     }
@@ -377,16 +379,24 @@ static int nbCloseCheckpointHandle(CheckpointHandle* cp)
 {
     if (cp->file != INVALID_HANDLE_VALUE)
     {
-        if (cp->mptr && !UnmapViewOfFile((LPVOID) cp->mptr))
+        if (cp->mptr)
         {
-            mwPerrorW32("Error unmapping the checkpoint view object");
-            return TRUE;
+            if (!UnmapViewOfFile((LPVOID) cp->mptr))
+            {
+                mwPerrorW32("Error unmapping the checkpoint view object");
+                return TRUE;
+            }
+            cp->mptr = NULL;
         }
 
-        if (cp->mapFile && !CloseHandle(cp->mapFile))
+        if (cp->mapFile && cp->mapFile != INVALID_HANDLE_VALUE)
         {
-            mwPerrorW32("Error closing the checkpoint mapping");
-            return TRUE;
+            if (!CloseHandle(cp->mapFile))
+            {
+                mwPerrorW32("Error closing the checkpoint mapping");
+                return TRUE;
+            }
+            cp->mapFile = NULL;
         }
 
         if (cp->file && !CloseHandle(cp->file))
@@ -394,6 +404,7 @@ static int nbCloseCheckpointHandle(CheckpointHandle* cp)
             mwPerrorW32("Error closing checkpoint file");
             return TRUE;
         }
+        cp->file = INVALID_HANDLE_VALUE;
     }
 
     return FALSE;
@@ -404,43 +415,66 @@ static int nbCloseCheckpointHandle(CheckpointHandle* cp)
 /* Should be given the same context as the dump. Returns nonzero if the state failed to be thawed */
 static int nbThawState(NBodyCtx* ctx, NBodyState* st, CheckpointHandle* cp)
 {
-    size_t bodySize, likelihoodSize, traceSize, ShiftLMCSize, LMCPosVelSize, supposedCheckpointSize;
+    size_t bodySize, likelihoodSize, traceSize, ShiftLMCSize, LMCPosVelSize, eps2Bytes, supposedCheckpointSize;
+    size_t sizeOfData;
     NBodyCheckpointHeader cpHdr;
     char* p = cp->mptr;
+
+    if ((size_t) cp->cpFileSize < sizeof(cpHdr) + sizeof(size_t))
+    {
+        mw_printf("Checkpoint file is truncated ("ZU" bytes)\n", (size_t) cp->cpFileSize);
+        return TRUE;
+    }
 
     memset(&cpHdr, 0, sizeof(cpHdr));
     memcpy(&cpHdr, p, sizeof(cpHdr));
     p += sizeof(cpHdr);
 
-    nbReadCheckpointHeader(&cpHdr, ctx, st);
-
-    assert(cp->cpFileSize != 0);
-    bodySize = st->nbody * sizeof(Body);
-    likelihoodSize = 12 * sizeof(real) + sizeof(int);
-    traceSize = cpHdr.nOrbitTrace * sizeof(mwvector);
-    ShiftLMCSize = cpHdr.nShiftLMC * sizeof(mwvector);
-    LMCPosVelSize = 2*sizeof(mwvector);
-
-    size_t sizeOfData;
     memcpy(&sizeOfData, p, sizeof(size_t));
     p += sizeof(size_t);
-    
-    NBodyState* extractedSt = (NBodyState*)mwMallocA(sizeOfData);
+
+    if (sizeOfData != sizeof(*st))
+    {
+        mw_printf("Checkpoint NBodyState size mismatch: expected "ZU", got "ZU"\n",
+                  sizeof(*st), sizeOfData);
+        return TRUE;
+    }
+
+    bodySize = (size_t) cpHdr.nbody * sizeof(Body);
+    likelihoodSize = 12 * sizeof(real) + sizeof(int);
+    traceSize = (size_t) cpHdr.nOrbitTrace * sizeof(mwvector);
+    ShiftLMCSize = (size_t) cpHdr.nShiftLMC * sizeof(mwvector);
+    LMCPosVelSize = 2 * sizeof(mwvector);
+    eps2Bytes = nbEps2Bytes(&cpHdr.ctx);
+    supposedCheckpointSize = hdrSize + 2 * bodySize + likelihoodSize + traceSize + ShiftLMCSize + LMCPosVelSize + sizeOfData + sizeof(size_t) + eps2Bytes;
+
+    if (nbVerifyCheckpointHeader(&cpHdr, cp, st, supposedCheckpointSize))
+    {
+        return TRUE;
+    }
+
+    nbReadCheckpointHeader(&cpHdr, ctx, st);
+
+    NBodyState* extractedSt = (NBodyState*) mwMallocA(sizeOfData);
     memcpy(extractedSt, p, sizeOfData);
     p += sizeOfData;
-    
-    if(st->usesCL != extractedSt->usesCL) {
-    	mwPerror("Incompatabile Checkpoint File, please ensure system and checkpoint file both have the same OpenCL setting");
-    	abort();
-    } else {
-    	clonePartialNBodyState(st, extractedSt);
+
+    if (st->usesCL != extractedSt->usesCL)
+    {
+        mwFreeA(extractedSt);
+        mwPerror("Incompatabile Checkpoint File, please ensure system and checkpoint file both have the same OpenCL setting");
+        abort();
     }
-    
+    else
+    {
+        clonePartialNBodyState(st, extractedSt);
+    }
+
     /* Read the bodies */
     st->bodytab = (Body*) mwMallocA(bodySize);
     memcpy(st->bodytab, p, bodySize);
     p += bodySize;
-    
+
     st->bestLikelihoodBodyTab = (Body*) mwMallocA(bodySize);
     memcpy(st->bestLikelihoodBodyTab, p, bodySize);
     p += bodySize;
@@ -476,36 +510,27 @@ static int nbThawState(NBodyCtx* ctx, NBodyState* st, CheckpointHandle* cp)
     if (ShiftLMCSize != 0)
     {
         st->nShiftLMC = cpHdr.nShiftLMC;
-        st->shiftByLMC = (mwvector*)mwMallocA(ShiftLMCSize); 
+        st->shiftByLMC = (mwvector*) mwMallocA(ShiftLMCSize);
         memcpy(st->shiftByLMC, p, ShiftLMCSize);
         p += ShiftLMCSize;
         memcpy(&st->LMCpos, p, sizeof(mwvector));
         p += sizeof(mwvector);
         memcpy(&st->LMCvel, p, sizeof(mwvector));
         p += sizeof(mwvector);
-        //mw_printf("Read LMC position: [%.15f,%.15f,%.15f]\n",X(st->LMCpos[0]),Y(st->LMCpos[0]),Z(st->LMCpos[0]));
-    }
-    {
-        const size_t eps2Bytes = nbEps2Bytes(ctx);
-        if (eps2Bytes != 0)
-        {
-            ctx->eps2 = (real*) mwMallocA(eps2Bytes);
-            memcpy(ctx->eps2, p, eps2Bytes);
-            p += eps2Bytes;
-        }
-        supposedCheckpointSize = hdrSize + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + LMCPosVelSize + sizeOfData + sizeof(size_t) + eps2Bytes;
     }
 
-    if (nbVerifyCheckpointHeader(&cpHdr, cp, st, supposedCheckpointSize))
+    if (eps2Bytes != 0)
     {
-        return TRUE;
+        ctx->eps2 = (real*) mwMallocA(eps2Bytes);
+        memcpy(ctx->eps2, p, eps2Bytes);
+        p += eps2Bytes;
     }
 
     if (strncmp(p, tail, sizeof(tail)))
     {
         mwFreeA(st->bodytab);
         st->bodytab = NULL;
-        
+
         mwFreeA(st->bestLikelihoodBodyTab);
         st->bestLikelihoodBodyTab = NULL;
 
@@ -514,6 +539,9 @@ static int nbThawState(NBodyCtx* ctx, NBodyState* st, CheckpointHandle* cp)
 
         mwFreeA(st->shiftByLMC);
         st->shiftByLMC = NULL;
+
+        mwFreeA(ctx->eps2);
+        ctx->eps2 = NULL;
 
         mw_printf("Failed to find end marker in checkpoint file.\n");
         return TRUE;
@@ -525,8 +553,10 @@ static int nbThawState(NBodyCtx* ctx, NBodyState* st, CheckpointHandle* cp)
 static int nbStandardCheckpointRead(NBodyCtx* ctx, NBodyState* st, const char* filename)
 {
     //reads checkpoint using standard file functions. Used as a fallback for file systems that don't support memory mapping
-    size_t bodySize, likelihoodSize, traceSize, ShiftLMCSize, LMCPosVelSize, supposedCheckpointSize;
+    size_t bodySize, likelihoodSize, traceSize, ShiftLMCSize, LMCPosVelSize, eps2Bytes;
+    size_t expectedStdSize, expectedMmapSize, sizeOfData;
     NBodyCheckpointHeader cpHdr;
+    long fileSize = -1;
     FILE* f = fopen(filename, "rb");
     if (!f)
     {
@@ -534,48 +564,81 @@ static int nbStandardCheckpointRead(NBodyCtx* ctx, NBodyState* st, const char* f
         return TRUE;
     }
 
-    real size = -1;
-    if (fseek(f, 0, SEEK_END) == 0) 
+    if (fseek(f, 0, SEEK_END) == 0)
     {
-        size = ftell(f);
+        fileSize = ftell(f);
         fseek(f, 0, SEEK_SET);
     }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-result"
-    fread(&cpHdr, sizeof(NBodyCheckpointHeader), 1, f);
-    nbReadCheckpointHeader(&cpHdr, ctx, st);
-    st->nShiftLMC = cpHdr.nShiftLMC;
-    st->nOrbitTrace = cpHdr.nOrbitTrace;
 
-    bodySize = st->nbody * sizeof(Body);
-    likelihoodSize = 12 * sizeof(real) + sizeof(int); //keeping track of a total of 13 likelihood values, see freads below
-    traceSize = cpHdr.nOrbitTrace * sizeof(mwvector);
-    ShiftLMCSize = cpHdr.nShiftLMC * sizeof(mwvector);
-    LMCPosVelSize = 2*sizeof(mwvector);
-
-    size_t sizeOfData;
-    fread(&sizeOfData, sizeof(size_t), 1, f);
-
-    NBodyState* extractedSt = mwMallocA(sizeOfData);
-    fread(extractedSt, sizeOfData, 1, f);
-    mwFreeA(extractedSt); 
-
-    supposedCheckpointSize = sizeof(NBodyCheckpointHeader) + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + (ShiftLMCSize ? LMCPosVelSize : 0) + sizeOfData + sizeof(size_t) + nbEps2Bytes(ctx) + sizeof(tail);
-    if (mw_abs(supposedCheckpointSize - size) > .001)
+    if (fileSize < 0 || (size_t) fileSize < sizeof(NBodyCheckpointHeader) + sizeof(size_t))
     {
-        mw_printf("Expected checkpoint file size ("ZU") is incorrect for expected number of bodies "
-                  "(%u bodies, real size "ZU")\n",
-                  supposedCheckpointSize,
-                  st->nbody,
-                  (size_t) size);
+        mw_printf("Checkpoint file '%s' is truncated (%ld bytes)\n", filename, fileSize);
         fclose(f);
         return TRUE;
     }
 
-    st->bodytab = (Body*) mwMallocA(st->nbody * sizeof(Body));
+    if (fread(&cpHdr, sizeof(NBodyCheckpointHeader), 1, f) != 1 ||
+        fread(&sizeOfData, sizeof(size_t), 1, f) != 1)
+    {
+        mw_printf("Failed to read checkpoint header from '%s'\n", filename);
+        fclose(f);
+        return TRUE;
+    }
+
+    if (strncmp(cpHdr.header, hdr, sizeof(cpHdr.header)) != 0 ||
+        cpHdr.realSize != sizeof(real) ||
+        cpHdr.ptrSize != sizeof(void*) ||
+        cpHdr.majorVersion != NBODY_VERSION_MAJOR ||
+        cpHdr.minorVersion != NBODY_VERSION_MINOR ||
+        sizeOfData != sizeof(*st))
+    {
+        mw_printf("Invalid or incompatible checkpoint header in '%s'\n", filename);
+        fclose(f);
+        return TRUE;
+    }
+
+    bodySize = (size_t) cpHdr.nbody * sizeof(Body);
+    likelihoodSize = 12 * sizeof(real) + sizeof(int); //keeping track of a total of 13 likelihood values, see freads below
+    traceSize = (size_t) cpHdr.nOrbitTrace * sizeof(mwvector);
+    ShiftLMCSize = (size_t) cpHdr.nShiftLMC * sizeof(mwvector);
+    LMCPosVelSize = 2 * sizeof(mwvector);
+    eps2Bytes = nbEps2Bytes(&cpHdr.ctx);
+
+    expectedStdSize = sizeof(NBodyCheckpointHeader) + 2 * bodySize + likelihoodSize + traceSize + ShiftLMCSize + (ShiftLMCSize ? LMCPosVelSize : 0) + sizeOfData + sizeof(size_t) + eps2Bytes + sizeof(tail);
+    expectedMmapSize = sizeof(NBodyCheckpointHeader) + 2 * bodySize + likelihoodSize + traceSize + ShiftLMCSize + LMCPosVelSize + sizeOfData + sizeof(size_t) + eps2Bytes + sizeof(tail);
+    if ((size_t) fileSize != expectedStdSize && (size_t) fileSize != expectedMmapSize)
+    {
+        mw_printf("Expected checkpoint file size ("ZU") is incorrect for expected number of bodies "
+                  "(%u bodies, real size "ZU")\n",
+                  expectedStdSize,
+                  cpHdr.nbody,
+                  (size_t) fileSize);
+        fclose(f);
+        return TRUE;
+    }
+
+    nbReadCheckpointHeader(&cpHdr, ctx, st);
+    st->nShiftLMC = cpHdr.nShiftLMC;
+    st->nOrbitTrace = cpHdr.nOrbitTrace;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-result"
+    NBodyState* extractedSt = (NBodyState*) mwMallocA(sizeOfData);
+    fread(extractedSt, sizeOfData, 1, f);
+    if (st->usesCL != extractedSt->usesCL)
+    {
+        mwFreeA(extractedSt);
+        fclose(f);
+        mwPerror("Incompatabile Checkpoint File, please ensure system and checkpoint file both have the same OpenCL setting");
+        abort();
+    }
+    clonePartialNBodyState(st, extractedSt);
+    mwFreeA(extractedSt);
+
+    st->bodytab = (Body*) mwMallocA(bodySize);
     fread(st->bodytab, bodySize, 1, f);
 
-    st->bestLikelihoodBodyTab = (Body*) mwMallocA(st->nbody * sizeof(Body));
+    st->bestLikelihoodBodyTab = (Body*) mwMallocA(bodySize);
     fread(st->bestLikelihoodBodyTab, bodySize, 1, f);
 
     /* Best Likelihood Information*/
@@ -602,25 +665,36 @@ static int nbStandardCheckpointRead(NBodyCtx* ctx, NBodyState* st, const char* f
     }
     if (cpHdr.nShiftLMC)
     {
-        st->shiftByLMC = (mwvector*)mwMallocA(ShiftLMCSize); 
+        st->shiftByLMC = (mwvector*) mwMallocA(ShiftLMCSize);
         fread(st->shiftByLMC, ShiftLMCSize, 1, f);
         fread(&st->LMCpos, sizeof(mwvector), 1, f);
         fread(&st->LMCvel, sizeof(mwvector), 1, f);
     }
+    if (eps2Bytes != 0)
     {
-        const size_t eps2Bytes = nbEps2Bytes(ctx);
-        if (eps2Bytes != 0)
-        {
-            ctx->eps2 = (real*) mwMallocA(eps2Bytes);
-            fread(ctx->eps2, eps2Bytes, 1, f);
-        }
+        ctx->eps2 = (real*) mwMallocA(eps2Bytes);
+        fread(ctx->eps2, eps2Bytes, 1, f);
     }
 #pragma GCC diagnostic pop
 
     char tailBuf[sizeof(tail)];
-    fread(tailBuf, sizeof(tail), 1, f);
-    if (strncmp(tailBuf, tail, sizeof(tail)) != 0)
+    if (fread(tailBuf, sizeof(tail), 1, f) != 1 || strncmp(tailBuf, tail, sizeof(tail)) != 0)
     {
+        mwFreeA(st->bodytab);
+        st->bodytab = NULL;
+
+        mwFreeA(st->bestLikelihoodBodyTab);
+        st->bestLikelihoodBodyTab = NULL;
+
+        mwFreeA(st->orbitTrace);
+        st->orbitTrace = NULL;
+
+        mwFreeA(st->shiftByLMC);
+        st->shiftByLMC = NULL;
+
+        mwFreeA(ctx->eps2);
+        ctx->eps2 = NULL;
+
         mw_printf("Failed to find end marker in checkpoint file.\n");
         fclose(f);
         return TRUE;
@@ -875,7 +949,10 @@ int nbReadCheckpoint(NBodyCtx* ctx, NBodyState* st)
         }
     }
     /* Make sure state is ready to use */
-    st->acctab = (mwvector*) mwCallocA(st->nbody, sizeof(mwvector));
+    if (!st->acctab)
+    {
+        st->acctab = (mwvector*) mwCallocA(st->nbody, sizeof(mwvector));
+    }
 
     return FALSE;
 }
