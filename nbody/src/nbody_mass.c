@@ -86,6 +86,23 @@ real probability_match(int n, real ktmp, real pobs)
 /* Returns ln(Gamma(z)) via the Lanczos approximation (NR 3rd ed). */
 real gammln(const real z) 
 {
+    /* Exact 2-entry memo: gammln is pure and dwarf setup alternates between
+     * (delta + 3) and (delta + 2) millions of times inside nfw_pot/cored_pot. */
+  #ifdef _OPENMP
+    static __thread int  g_valid0 = 0, g_valid1 = 0;
+    static __thread real g_z0 = 0.0, g_v0 = 0.0;
+    static __thread real g_z1 = 0.0, g_v1 = 0.0;
+  #else
+    static int  g_valid0 = 0, g_valid1 = 0;
+    static real g_z0 = 0.0, g_v0 = 0.0;
+    static real g_z1 = 0.0, g_v1 = 0.0;
+  #endif
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfloat-equal"
+    if (g_valid0 && z == g_z0) return g_v0;
+    if (g_valid1 && z == g_z1) return g_v1;
+#pragma GCC diagnostic pop
+
     //Alogrithm for the calculation of the Lanczos Approx of the complete Gamma function 
     //as implemented in Numerical Recipes 3rd ed, 2007.
     real g = 4.7421875; //g parameter for the gamma function
@@ -109,7 +126,14 @@ real gammln(const real z)
         
     //sqrt(2 * pi) = 2.5066282746310005
     tmp += mw_log(2.5066282746310005 * A_g / x);//returns the log of the gamma function
-    
+
+    g_valid1 = g_valid0;
+    g_z1 = g_z0;
+    g_v1 = g_v0;
+    g_valid0 = 1;
+    g_z0 = z;
+    g_v0 = tmp;
+
     return tmp;
 }
 
