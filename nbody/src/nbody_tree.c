@@ -175,20 +175,71 @@ static void expandBox(NBodyTree* t, const Body* btab, int nbody)
     }
 }
 
-/* makecell: return pointer to free cell. */
+/* Persistent chunked slab pool for NBodyCell allocations (keeps sizeof(NBodyTree/NBodyState) unchanged). */
+#define NB_CELL_SLAB_SIZE 4096
+
+typedef struct
+{
+    NBodyCell** chunks;
+    size_t nChunks;
+    size_t capChunks;
+    size_t curChunk;
+    size_t curIdx;
+} CellSlabPool;
+
+static CellSlabPool g_cellSlab = { NULL, 0, 0, 0, 0 };
+
+static inline void nbSlabReset(void)
+{
+    g_cellSlab.curChunk = 0;
+    g_cellSlab.curIdx = 0;
+}
+
+static NBodyCell* nbSlabAllocCell(void)
+{
+    if (mw_unlikely(g_cellSlab.nChunks == 0 || g_cellSlab.curIdx >= NB_CELL_SLAB_SIZE))
+    {
+        if (g_cellSlab.nChunks != 0 && g_cellSlab.curIdx >= NB_CELL_SLAB_SIZE)
+        {
+            g_cellSlab.curChunk++;
+            g_cellSlab.curIdx = 0;
+        }
+        if (g_cellSlab.curChunk >= g_cellSlab.nChunks)
+        {
+            if (g_cellSlab.nChunks >= g_cellSlab.capChunks)
+            {
+                size_t newCap = g_cellSlab.capChunks ? (g_cellSlab.capChunks * 2) : 32;
+                NBodyCell** newChunks = (NBodyCell**) mwRealloc(g_cellSlab.chunks, newCap * sizeof(NBodyCell*));
+                g_cellSlab.chunks = newChunks;
+                g_cellSlab.capChunks = newCap;
+            }
+            g_cellSlab.chunks[g_cellSlab.nChunks] = (NBodyCell*) mwMallocA(NB_CELL_SLAB_SIZE * sizeof(NBodyCell));
+            g_cellSlab.nChunks++;
+        }
+    }
+    return &g_cellSlab.chunks[g_cellSlab.curChunk][g_cellSlab.curIdx++];
+}
+
+void nbFreeCellSlabPool(void)
+{
+    size_t i;
+    for (i = 0; i < g_cellSlab.nChunks; ++i)
+    {
+        mwFreeA(g_cellSlab.chunks[i]);
+    }
+    free(g_cellSlab.chunks);
+    g_cellSlab.chunks = NULL;
+    g_cellSlab.nChunks = 0;
+    g_cellSlab.capChunks = 0;
+    g_cellSlab.curChunk = 0;
+    g_cellSlab.curIdx = 0;
+}
+
+/* makecell: return pointer to free cell from contiguous slab pool. */
 static NBodyCell* nbMakeCell(NBodyState* st, NBodyTree* t)
 {
-    NBodyCell* c;
-
-    if (st->freeCell == NULL)                   /* no free cells left? */
-    {
-        c = (NBodyCell*) mwMallocA(sizeof(*c)); /* allocate a new one */
-    }
-    else                                        /* use existing free cell */
-    {
-        c = (NBodyCell*) st->freeCell;          /* take one on front */
-        st->freeCell = Next(c);                 /* go on to next one */
-    }
+    (void) st;
+    NBodyCell* c = nbSlabAllocCell();
     Type(c) = CELL(0);                          /* initialize cell type */
     More(c) = NULL;
     memset(&c->stuff, 0, sizeof(c->stuff));     /* empty sub cells */
@@ -196,25 +247,10 @@ static NBodyCell* nbMakeCell(NBodyState* st, NBodyTree* t)
     return c;
 }
 
-/* reclaim cells in tree, prepare to build new one. */
+/* reclaim cells in tree in O(1), prepare to build new one. */
 static void nbNewTree(NBodyState* st, NBodyTree* t)
 {
-    NBodyNode* p = (NBodyNode*) t->root;              /* start with the root */
-
-    while (p != NULL)                       /* loop scanning tree */
-    {
-        if (isCell(p))                      /* found cell to free? */
-        {
-            Next(p) = st->freeCell;         /* link to front of */
-            st->freeCell = p;               /* ...existing list */
-            p = More(p);                    /* scan down tree */
-        }
-        else                                /* skip over bodies */
-        {
-            p = Next(p);                    /* go on to next */
-        }
-    }
-
+    nbSlabReset();
     t->cellUsed = 0;   /* init count of cells, levels */
     t->maxDepth = 0;
 
@@ -423,16 +459,16 @@ static void hackCofM(const NBodyCtx* ctx, NBodyTree* tree, NBodyCell* p, real ps
     Pos(p) = cmpos;             /* and center-of-mass pos */
 }
 
-/* nbMakeTree: initialize tree structure for hierarchical force calculation
- * from body array btab, which contains ctx.nbody bodies.
+/* nbMakeTreeNoThread: build octree + CofM without threading Next/More links or
+ * computing quads (consumed directly by fused nbBuildFlatTreeAndQuad).
  */
-NBodyStatus nbMakeTree(const NBodyCtx* ctx, NBodyState* st)
+NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
 {
     Body* p;
     const Body* endp = st->bodytab + st->nbody;
     NBodyTree* t = &st->tree;
 
-    nbNewTree(st, t);                                /* flush existing tree, etc */
+    nbNewTree(st, t);                                /* flush existing tree in O(1) */
 
     expandBox(t, st->bodytab, st->nbody);            /* and expand cell to fit */
     for (p = st->bodytab; p < endp; p++)             /* loop over bodies... */
@@ -445,16 +481,27 @@ NBodyStatus nbMakeTree(const NBodyCtx* ctx, NBodyState* st)
     if (st->tree.structureError)
         return NBODY_TREE_STRUCTURE_ERROR;
 
-
     hackCofM(ctx, &st->tree, t->root, t->rsize);   /* find c-of-m coordinates */
 
     /* Check if tree structure error occured */
     if (st->tree.structureError)
         return NBODY_TREE_STRUCTURE_ERROR;
 
-    threadTree((NBodyNode*) t->root, NULL);        /* add Next and More links */
-    if (ctx->useQuad)                           /* including quad moments? */
-        hackQuad(t->root);                      /* assign Quad moments */
+    return NBODY_SUCCESS;
+}
+
+/* nbMakeTree: initialize tree structure for hierarchical force calculation
+ * from body array btab, which contains ctx.nbody bodies.
+ */
+NBodyStatus nbMakeTree(const NBodyCtx* ctx, NBodyState* st)
+{
+    NBodyStatus rc = nbMakeTreeNoThread(ctx, st);
+    if (nbStatusIsFatal(rc))
+        return rc;
+
+    threadTree((NBodyNode*) st->tree.root, NULL);  /* add Next and More links */
+    if (ctx->useQuad)                              /* including quad moments? */
+        hackQuad(st->tree.root);                   /* assign Quad moments */
 
     return NBODY_SUCCESS;
 }

@@ -178,7 +178,142 @@ static void nbFreeAligned64(void* ptr)
 #endif
 }
 
-static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
+typedef struct
+{
+    FlatNode* RESTRICT nodes;
+    FlatQuad* RESTRICT quads;
+    int32_t*  RESTRICT dfsBodyOrder;
+    const Body* RESTRICT bodytab;
+    int32_t curNode;
+    int32_t curQuad;
+    int32_t curBody;
+    mwbool useQuad;
+} FlattenCtx;
+
+/*
+ * Fused recursive DFS flatten + hackQuad pass directly over Subp(p)[0..7].
+ * Visits children in exact 0..7 order and accumulates quadrupole moments in
+ * exact hackQuad order without dirtying Next(body) in st->bodytab.
+ */
+static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
+{
+    const int32_t myIdx = fc->curNode++;
+    FlatNode* fn = &fc->nodes[myIdx];
+    const mwvector pPos = Pos(p);
+    const mwbool useQuad = fc->useQuad;
+    int32_t myQuadIdx = -1;
+
+    fn->x = X(pPos);
+    fn->y = Y(pPos);
+    fn->z = Z(pPos);
+    fn->mass = Mass(p);
+    fn->type = 0;
+    fn->bodyIdx = -1;
+    if (useQuad)
+    {
+        myQuadIdx = fc->curQuad++;
+    }
+    fn->quadIdx = myQuadIdx;
+
+    NBodyNode* desc[NSUB];
+    unsigned int ndesc = 0;
+    for (unsigned int i = 0; i < NSUB; ++i)
+    {
+        NBodyNode* child = Subp(p)[i];
+        if (child != NULL)
+        {
+            desc[ndesc++] = child;
+        }
+    }
+
+    if (mw_unlikely(ndesc == 0))
+    {
+        fn->rcrit2 = (real) -1.0;
+        fn->nextIdx = fc->curNode;
+        if (useQuad)
+        {
+            FlatQuad* fq = &fc->quads[myQuadIdx];
+            fq->xx = 0.0; fq->xy = 0.0; fq->xz = 0.0;
+            fq->yy = 0.0; fq->yz = 0.0; fq->zz = 0.0;
+        }
+        return myQuadIdx;
+    }
+
+    fn->rcrit2 = Rcrit2(p);
+
+    FlatQuad pQuad = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    for (unsigned int i = 0; i < ndesc; ++i)
+    {
+        const NBodyNode* q = desc[i];
+        if (isCell(q))
+        {
+            const int32_t childQuadIdx = nbFlattenCell((const NBodyCell*) q, fc);
+            if (useQuad)
+            {
+                const mwvector dr = mw_subv(Pos(q), pPos);
+                const real drsq = mw_sqrv(dr);
+                const real m = Mass(q);
+                const FlatQuad* cq = &fc->quads[childQuadIdx];
+
+                real qxx = m * (3.0 * (X(dr) * X(dr)) - drsq) + cq->xx;
+                real qxy = m * (3.0 * (X(dr) * Y(dr)))        + cq->xy;
+                real qxz = m * (3.0 * (X(dr) * Z(dr)))        + cq->xz;
+                real qyy = m * (3.0 * (Y(dr) * Y(dr)) - drsq) + cq->yy;
+                real qyz = m * (3.0 * (Y(dr) * Z(dr)))        + cq->yz;
+                real qzz = m * (3.0 * (Z(dr) * Z(dr)) - drsq) + cq->zz;
+
+                pQuad.xx += qxx;
+                pQuad.xy += qxy;
+                pQuad.xz += qxz;
+                pQuad.yy += qyy;
+                pQuad.yz += qyz;
+                pQuad.zz += qzz;
+            }
+        }
+        else
+        {
+            const int32_t bNodeIdx = fc->curNode++;
+            const int32_t bIdx = (int32_t) ((const Body*) q - fc->bodytab);
+            FlatNode* bfn = &fc->nodes[bNodeIdx];
+            const mwvector qPos = Pos(q);
+            const real m = Mass(q);
+
+            bfn->x = X(qPos);
+            bfn->y = Y(qPos);
+            bfn->z = Z(qPos);
+            bfn->mass = m;
+            bfn->type = (int32_t) q->type;
+            bfn->rcrit2 = (real) -1.0;
+            bfn->nextIdx = bNodeIdx + 1;
+            bfn->quadIdx = -1;
+            bfn->bodyIdx = bIdx;
+            fc->dfsBodyOrder[fc->curBody++] = bIdx;
+
+            if (useQuad)
+            {
+                const mwvector dr = mw_subv(qPos, pPos);
+                const real drsq = mw_sqrv(dr);
+
+                pQuad.xx += m * (3.0 * (X(dr) * X(dr)) - drsq);
+                pQuad.xy += m * (3.0 * (X(dr) * Y(dr)));
+                pQuad.xz += m * (3.0 * (X(dr) * Z(dr)));
+                pQuad.yy += m * (3.0 * (Y(dr) * Y(dr)) - drsq);
+                pQuad.yz += m * (3.0 * (Y(dr) * Z(dr)));
+                pQuad.zz += m * (3.0 * (Z(dr) * Z(dr)) - drsq);
+            }
+        }
+    }
+
+    fc->nodes[myIdx].nextIdx = fc->curNode;
+    if (useQuad)
+    {
+        fc->quads[myQuadIdx] = pQuad;
+    }
+    return myQuadIdx;
+}
+
+static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
 {
     const int32_t maxNodes = (int32_t) st->nbody + (int32_t) st->tree.cellUsed + 16;
     const int32_t maxQuads = (int32_t) st->tree.cellUsed + 16;
@@ -205,93 +340,29 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
         g_flatTree.capDfsBodies = newCap;
     }
 
-    FlatNode* nodes = g_flatTree.nodes;
-    FlatQuad* quads = g_flatTree.quads;
-    int32_t* dfsBodyOrder = g_flatTree.dfsBodyOrder;
-    const Body* bodytab = st->bodytab;
-    const mwbool useQuad = ctx->useQuad;
-
-    int32_t openIdx[256];
-    const NBodyNode* openNext[256];
-    int top = 0;
-
-    int32_t curNode = 0;
-    int32_t curQuad = 0;
-    int32_t curBody = 0;
-    const NBodyNode* q = (const NBodyNode*) st->tree.root;
-
-    while (q != NULL)
+    if (mw_unlikely(st->tree.root == NULL))
     {
-        while (top > 0 && openNext[top - 1] == q)
-        {
-            nodes[openIdx[--top]].nextIdx = curNode;
-        }
-
-        FlatNode* fn = &nodes[curNode];
-        fn->x = X(Pos(q));
-        fn->y = Y(Pos(q));
-        fn->z = Z(Pos(q));
-        fn->mass = Mass(q);
-        fn->type = (int32_t) q->type;
-
-        if (q->type == 0) /* cell */
-        {
-            const NBodyNode* more = More(q);
-            fn->bodyIdx = -1;
-            if (useQuad)
-            {
-                FlatQuad* fq = &quads[curQuad];
-                fq->xx = Quad(q).xx;
-                fq->xy = Quad(q).xy;
-                fq->xz = Quad(q).xz;
-                fq->yy = Quad(q).yy;
-                fq->yz = Quad(q).yz;
-                fq->zz = Quad(q).zz;
-                fn->quadIdx = curQuad++;
-            }
-            else
-            {
-                fn->quadIdx = -1;
-            }
-
-            if (more != NULL)
-            {
-                fn->rcrit2 = Rcrit2(q);
-                openIdx[top] = curNode;
-                openNext[top] = Next(q);
-                ++top;
-                ++curNode;
-                q = more;
-            }
-            else
-            {
-                fn->rcrit2 = (real) -1.0;
-                fn->nextIdx = curNode + 1;
-                ++curNode;
-                q = Next(q);
-            }
-        }
-        else /* body */
-        {
-            const int32_t bIdx = (int32_t) ((const Body*) q - bodytab);
-            fn->rcrit2 = (real) -1.0;
-            fn->nextIdx = curNode + 1;
-            fn->quadIdx = -1;
-            fn->bodyIdx = bIdx;
-            dfsBodyOrder[curBody++] = bIdx;
-            ++curNode;
-            q = Next(q);
-        }
+        g_flatTree.nNodes = 0;
+        g_flatTree.nQuads = 0;
+        g_flatTree.nDfsBodies = 0;
+        return;
     }
 
-    while (top > 0)
-    {
-        nodes[openIdx[--top]].nextIdx = curNode;
-    }
+    FlattenCtx fc;
+    fc.nodes = g_flatTree.nodes;
+    fc.quads = g_flatTree.quads;
+    fc.dfsBodyOrder = g_flatTree.dfsBodyOrder;
+    fc.bodytab = st->bodytab;
+    fc.curNode = 0;
+    fc.curQuad = 0;
+    fc.curBody = 0;
+    fc.useQuad = ctx->useQuad;
 
-    g_flatTree.nNodes = curNode;
-    g_flatTree.nQuads = curQuad;
-    g_flatTree.nDfsBodies = curBody;
+    nbFlattenCell(st->tree.root, &fc);
+
+    g_flatTree.nNodes = fc.curNode;
+    g_flatTree.nQuads = fc.curQuad;
+    g_flatTree.nDfsBodies = fc.curBody;
 }
 
 
@@ -925,11 +996,11 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     if (mw_likely(ctx->criterion != Exact))
     {
-        rc = nbMakeTree(ctx, st);
+        rc = nbMakeTreeNoThread(ctx, st);
         if (nbStatusIsFatal(rc))
             return rc;
 
-        nbBuildFlatTree(ctx, st);
+        nbBuildFlatTreeAndQuad(ctx, st);
         nbMapForceBody(ctx, st);
     }
     else
