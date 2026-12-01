@@ -404,6 +404,7 @@ real gauss_quad(real (*func)(real, const Dwarf*, const Dwarf*, real, mwbool), re
     real x2n = (coef2);
     real x3n = (coef1 * x3 + coef2);
     int counter = 0;
+#ifdef _OPENMP
     /* ---- pass 1: enumerate nodes (same arithmetic, no evaluations) ---- */
     int cap = 1024, nIter = 0;
     real* nx = (real*) malloc((size_t) cap * 4 * sizeof(real));
@@ -489,6 +490,54 @@ real gauss_quad(real (*func)(real, const Dwarf*, const Dwarf*, real, mwbool), re
     }
     free(fv);
     free(nx);
+#else
+    /* Single-threaded zero-allocation path (exact same evaluation & summation order) */
+    while (1)
+    {
+        intv = intv + c1 * (*func)(x1n, comp1, comp2, energy, isDark) * coef1 +
+                      c2 * (*func)(x2n, comp1, comp2, energy, isDark) * coef1 +
+                      c3 * (*func)(x3n, comp1, comp2, energy, isDark) * coef1;
+
+        lowerg = upperg;
+        upperg = upperg + hg;
+        coef2 = (lowerg + upperg) / 2.0;
+        coef1 = (upperg - lowerg) / 2.0;
+
+        x1n = ((coef1) * x1 + coef2);
+        x2n = (coef2);
+        x3n = ((coef1) * x3 + coef2);
+
+        if(lowerg > benchmark)
+        {
+            Ng = 10.0;
+            hg = (b - benchmark) / (Ng);
+        }
+
+        if(upper > lower)
+        {
+            if(lowerg >= upper)
+            {
+                break;
+            }
+        }
+        else if(lower > upper)
+        {
+            if(lowerg >= lower)
+            {
+                break;
+            }
+        }
+
+        if(counter > 100000)
+        {
+            break;
+        }
+        else
+        {
+            counter++;
+        }
+    }
+#endif
 
     if(lower > upper)
     {
