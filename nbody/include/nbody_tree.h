@@ -27,7 +27,9 @@
 extern "C" {
 #endif
 
-NBodyStatus nbMakeTree(const NBodyCtx*, NBodyState*);    /* construct tree structure */
+NBodyStatus nbMakeTree(const NBodyCtx*, NBodyState*);         /* construct threaded tree + quads */
+NBodyStatus nbMakeTreeNoThread(const NBodyCtx*, NBodyState*); /* construct octree + CofM without threading/quads */
+void nbFreeCellSlabPool(void);                                /* release persistent NBodyCell slab pool */
 
 #if 0
 void registerFindRCrit(lua_State* luaSt);

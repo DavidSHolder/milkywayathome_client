@@ -232,16 +232,173 @@ static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32
     }
 }
 
-/*
- * Flatten the threaded octree once per timestep in exact DFS pre-order.
- * Every cell's More(q) child is placed immediately at (idx + 1), and Next(q)
- * is patched to the post-subtree index (or nNodes if NULL). Also records the
- * spatial DFS body encounter order without mutating st->bodytab.
- */
-static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
+typedef struct
 {
-    const NBodyNode* root = (const NBodyNode*) st->tree.root;
-    const Body* bodyBase = st->bodytab;
+    FlatNode* RESTRICT nodes;
+    FlatQuad* RESTRICT quads;
+    int32_t*  RESTRICT dfsBodyOrder;
+    const Body* RESTRICT bodyBase;
+    int32_t nNodes;
+    int32_t nQuads;
+    int32_t nDfsBodies;
+    int32_t nbody;
+    mwbool useQuad;
+} FlattenCtx;
+
+/*
+ * Fused recursive DFS flatten + hackQuad pass directly over Subp(p)[0..7].
+ * Visits children in exact 0..7 order and accumulates quadrupole moments in
+ * exact hackQuad order without dirtying Next(body) in st->bodytab.
+ */
+static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
+{
+    const mwbool useQuad = fc->useQuad;
+
+    if (mw_unlikely(fc->nNodes >= g_flatTree.capNodes || (useQuad && fc->nQuads >= g_flatTree.capQuads)))
+    {
+        nbEnsureFlatTreeCapacity(fc->nNodes + 4096,
+                                 useQuad ? (fc->nQuads + 4096) : 0,
+                                 fc->nbody,
+                                 fc->nNodes, fc->nQuads, fc->nDfsBodies);
+        fc->nodes = g_flatTree.nodes;
+        fc->quads = g_flatTree.quads;
+        fc->dfsBodyOrder = g_flatTree.dfsBodyOrder;
+    }
+
+    const int32_t myIdx = fc->nNodes++;
+    const int32_t myQuadIdx = useQuad ? fc->nQuads++ : -1;
+    const mwvector pPos = Pos(p);
+    FlatNode* fn = &fc->nodes[myIdx];
+
+    fn->x = X(pPos);
+    fn->y = Y(pPos);
+    fn->z = Z(pPos);
+    fn->mass = Mass(p);
+    fn->bodyIdx = -1;
+    fn->eps2Idx = -1;
+    fn->quadIdx = myQuadIdx;
+    fn->pad0 = 0;
+    fn->pad1 = 0;
+
+    NBodyNode* desc[NSUB];
+    unsigned int ndesc = 0;
+    for (unsigned int i = 0; i < NSUB; ++i)
+    {
+        NBodyNode* child = Subp(p)[i];
+        if (child != NULL)
+        {
+            desc[ndesc++] = child;
+        }
+    }
+
+    if (mw_unlikely(ndesc == 0))
+    {
+        fn->rcrit2 = (real) -1.0;
+        fn->nextIdx = fc->nNodes;
+        if (useQuad)
+        {
+            FlatQuad* fq = &fc->quads[myQuadIdx];
+            fq->xx = 0.0; fq->xy = 0.0; fq->xz = 0.0;
+            fq->yy = 0.0; fq->yz = 0.0; fq->zz = 0.0;
+        }
+        return myQuadIdx;
+    }
+
+    fn->rcrit2 = Rcrit2(p);
+    fn->nextIdx = -1;
+
+    FlatQuad pQuad = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    for (unsigned int i = 0; i < ndesc; ++i)
+    {
+        const NBodyNode* q = desc[i];
+        if (isCell(q))
+        {
+            const int32_t childQuadIdx = nbFlattenCell((const NBodyCell*) q, fc);
+            if (useQuad)
+            {
+                const mwvector dr = mw_subv(Pos(q), pPos);
+                const real drsq = mw_sqrv(dr);
+                const real m = Mass(q);
+                const FlatQuad* cq = &fc->quads[childQuadIdx];
+
+                real qxx = m * (3.0 * (X(dr) * X(dr)) - drsq) + cq->xx;
+                real qxy = m * (3.0 * (X(dr) * Y(dr)))        + cq->xy;
+                real qxz = m * (3.0 * (X(dr) * Z(dr)))        + cq->xz;
+                real qyy = m * (3.0 * (Y(dr) * Y(dr)) - drsq) + cq->yy;
+                real qyz = m * (3.0 * (Y(dr) * Z(dr)))        + cq->yz;
+                real qzz = m * (3.0 * (Z(dr) * Z(dr)) - drsq) + cq->zz;
+
+                pQuad.xx += qxx;
+                pQuad.xy += qxy;
+                pQuad.xz += qxz;
+                pQuad.yy += qyy;
+                pQuad.yz += qyz;
+                pQuad.zz += qzz;
+            }
+        }
+        else
+        {
+            if (mw_unlikely(fc->nNodes >= g_flatTree.capNodes))
+            {
+                nbEnsureFlatTreeCapacity(fc->nNodes + 4096,
+                                         useQuad ? (fc->nQuads + 4096) : 0,
+                                         fc->nbody,
+                                         fc->nNodes, fc->nQuads, fc->nDfsBodies);
+                fc->nodes = g_flatTree.nodes;
+                fc->quads = g_flatTree.quads;
+                fc->dfsBodyOrder = g_flatTree.dfsBodyOrder;
+            }
+
+            const Body* bp = (const Body*) q;
+            const int32_t bNodeIdx = fc->nNodes++;
+            const int32_t bIdx = (int32_t) (bp - fc->bodyBase);
+            FlatNode* bfn = &fc->nodes[bNodeIdx];
+            const mwvector qPos = Pos(q);
+            const real m = Mass(q);
+
+            bfn->x = X(qPos);
+            bfn->y = Y(qPos);
+            bfn->z = Z(qPos);
+            bfn->mass = m;
+            bfn->rcrit2 = -1.0;
+            bfn->nextIdx = bNodeIdx + 1;
+            bfn->quadIdx = -1;
+            bfn->bodyIdx = bIdx;
+            bfn->eps2Idx = (int32_t) bp->eps2Index;
+            bfn->pad0 = 0;
+            bfn->pad1 = 0;
+            if (mw_likely(fc->nDfsBodies < g_flatTree.capDfsBodies))
+            {
+                fc->dfsBodyOrder[fc->nDfsBodies++] = bIdx;
+            }
+
+            if (useQuad)
+            {
+                const mwvector dr = mw_subv(qPos, pPos);
+                const real drsq = mw_sqrv(dr);
+
+                pQuad.xx += m * (3.0 * (X(dr) * X(dr)) - drsq);
+                pQuad.xy += m * (3.0 * (X(dr) * Y(dr)));
+                pQuad.xz += m * (3.0 * (X(dr) * Z(dr)));
+                pQuad.yy += m * (3.0 * (Y(dr) * Y(dr)) - drsq);
+                pQuad.yz += m * (3.0 * (Y(dr) * Z(dr)));
+                pQuad.zz += m * (3.0 * (Z(dr) * Z(dr)) - drsq);
+            }
+        }
+    }
+
+    fc->nodes[myIdx].nextIdx = fc->nNodes;
+    if (useQuad)
+    {
+        fc->quads[myQuadIdx] = pQuad;
+    }
+    return myQuadIdx;
+}
+
+static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
+{
+    const NBodyCell* root = st->tree.root;
     const mwbool useQuad = ctx->useQuad;
 
     if (!root)
@@ -252,122 +409,28 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
         return;
     }
 
-    /* Upper bound on nodes = nbody + cellUsed (conservative: nbody + max(cellUsed, 16) + 64) */
     {
         const int32_t estCells = (st->tree.cellUsed > 0) ? (int32_t) st->tree.cellUsed : (int32_t) st->nbody;
         const int32_t estNodes = (int32_t) st->nbody + estCells + 64;
         nbEnsureFlatTreeCapacity(estNodes, useQuad ? (estCells + 64) : 0, (int32_t) st->nbody, 0, 0, 0);
     }
 
-    {
-        FlatNode* RESTRICT nodes = g_flatTree.nodes;
-        FlatQuad* RESTRICT quads = g_flatTree.quads;
-        int32_t*  RESTRICT dfsOrder = g_flatTree.dfsBodyOrder;
-        int32_t nNodes = 0;
-        int32_t nQuads = 0;
-        int32_t nDfsBodies = 0;
+    FlattenCtx fc;
+    fc.nodes = g_flatTree.nodes;
+    fc.quads = g_flatTree.quads;
+    fc.dfsBodyOrder = g_flatTree.dfsBodyOrder;
+    fc.bodyBase = st->bodytab;
+    fc.nNodes = 0;
+    fc.nQuads = 0;
+    fc.nDfsBodies = 0;
+    fc.nbody = (int32_t) st->nbody;
+    fc.useQuad = useQuad;
 
-        /* Explicit DFS stack storing cell flat-indices whose nextIdx needs patching */
-        int32_t patchIdx[128];
-        const NBodyNode* patchNext[128];
-        int top = 0;
+    nbFlattenCell(root, &fc);
 
-        const NBodyNode* q = root;
-        while (q != NULL)
-        {
-            while (top > 0 && q == patchNext[top - 1])
-            {
-                nodes[patchIdx[--top]].nextIdx = nNodes;
-            }
-
-            if (mw_unlikely(nNodes >= g_flatTree.capNodes))
-            {
-                nbEnsureFlatTreeCapacity(nNodes + 4096, useQuad ? (nQuads + 4096) : 0, (int32_t) st->nbody,
-                                         nNodes, nQuads, nDfsBodies);
-                nodes = g_flatTree.nodes;
-                quads = g_flatTree.quads;
-                dfsOrder = g_flatTree.dfsBodyOrder;
-            }
-
-            {
-                FlatNode* fn = &nodes[nNodes];
-                fn->x = X(Pos(q));
-                fn->y = Y(Pos(q));
-                fn->z = Z(Pos(q));
-                fn->mass = Mass(q);
-                fn->pad0 = 0;
-                fn->pad1 = 0;
-
-                if (isBody(q))
-                {
-                    const Body* bp = (const Body*) q;
-                    const int32_t bIdx = (int32_t) (bp - bodyBase);
-                    fn->rcrit2 = -1.0;
-                    fn->nextIdx = nNodes + 1;
-                    fn->quadIdx = -1;
-                    fn->bodyIdx = bIdx;
-                    fn->eps2Idx = (int32_t) bp->eps2Index;
-                    if (mw_likely(nDfsBodies < g_flatTree.capDfsBodies))
-                    {
-                        dfsOrder[nDfsBodies++] = bIdx;
-                    }
-                    ++nNodes;
-                    q = Next(q);
-                }
-                else
-                {
-                    const NBodyCell* c = (const NBodyCell*) q;
-                    fn->rcrit2 = Rcrit2(c);
-                    fn->nextIdx = -1; /* patched when DFS exits subtree */
-                    fn->bodyIdx = -1;
-                    fn->eps2Idx = -1;
-
-                    if (useQuad)
-                    {
-                        if (mw_unlikely(nQuads >= g_flatTree.capQuads))
-                        {
-                            nbEnsureFlatTreeCapacity(g_flatTree.capNodes, nQuads + 4096, (int32_t) st->nbody,
-                                                     nNodes + 1, nQuads, nDfsBodies);
-                            nodes = g_flatTree.nodes;
-                            quads = g_flatTree.quads;
-                            dfsOrder = g_flatTree.dfsBodyOrder;
-                            fn = &nodes[nNodes];
-                        }
-                        {
-                            FlatQuad* fq = &quads[nQuads];
-                            const NBodyQuadMatrix* qm = &Quad(c);
-                            fq->xx = qm->xx;
-                            fq->xy = qm->xy;
-                            fq->xz = qm->xz;
-                            fq->yy = qm->yy;
-                            fq->yz = qm->yz;
-                            fq->zz = qm->zz;
-                        }
-                        fn->quadIdx = nQuads++;
-                    }
-                    else
-                    {
-                        fn->quadIdx = -1;
-                    }
-
-                    patchIdx[top] = nNodes;
-                    patchNext[top] = Next(q);
-                    ++top;
-                    ++nNodes;
-                    q = More(q);
-                }
-            }
-        }
-
-        while (top > 0)
-        {
-            nodes[patchIdx[--top]].nextIdx = nNodes;
-        }
-
-        g_flatTree.nNodes = nNodes;
-        g_flatTree.nQuads = nQuads;
-        g_flatTree.nDfsBodies = nDfsBodies;
-    }
+    g_flatTree.nNodes = fc.nNodes;
+    g_flatTree.nQuads = fc.nQuads;
+    g_flatTree.nDfsBodies = fc.nDfsBodies;
 }
 
 /*
@@ -976,11 +1039,11 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     if (mw_likely(ctx->criterion != Exact))
     {
-        rc = nbMakeTree(ctx, st);
+        rc = nbMakeTreeNoThread(ctx, st);
         if (nbStatusIsFatal(rc))
             return rc;
 
-        nbBuildFlatTree(ctx, st);
+        nbBuildFlatTreeAndQuad(ctx, st);
         nbMapForceBody(ctx, st);
     }
     else

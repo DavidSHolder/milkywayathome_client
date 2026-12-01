@@ -34,26 +34,11 @@ along with Milkyway@Home.  If not, see <http://www.gnu.org/licenses/>.
   #include <sys/mman.h>
 #endif
 
+#include "nbody_tree.h"
+
 static void freeNBodyTree(NBodyTree* t)
 {
-    NBodyNode* p;
-    NBodyNode* tmp;
-
-    p = (NBodyNode*) t->root;
-    while (p != NULL)
-    {
-        if (isCell(p))
-        {
-            tmp = More(p);
-            mwFreeA(p);
-            p = tmp;
-        }
-        else                        /* skip over bodies */
-        {
-            p = Next(p);
-        }
-    }
-
+    nbFreeCellSlabPool();
     t->root = NULL;
     t->cellUsed = 0;
     t->maxDepth = 0;
