@@ -139,9 +139,10 @@ real gammln(const real z)
 
 /*
  * Returns the incomplete gamma function P(a, x), evaluated by its
- * series representation. Also returns ln(Gamma(a)) through gln.
+ * series representation with precomputed logx = mw_log(x) for x > 0.
+ * Also returns ln(Gamma(a)) through gln.
  */
-static real gser(const real a, const real x, real* gln)
+static real gser_logx(const real a, const real x, const real logx, real* gln)
 {
     const int itmax = 100;
     const real eps = (real) 3.0e-7;
@@ -162,20 +163,30 @@ static real gser(const real a, const real x, real* gln)
         sum += del;
         if (mw_fabs(del) < mw_fabs(sum) * eps)
         {
-            return sum * mw_exp(-x + a * mw_log(x) - (*gln));
+            return sum * mw_exp(-x + a * logx - (*gln));
         }
     }
 
     mw_printf("WARNING: gser did not converge (a=%f, x=%f)\n", a, x);
-    return sum * mw_exp(-x + a * mw_log(x) - (*gln));
+    return sum * mw_exp(-x + a * logx - (*gln));
+}
+
+static real gser(const real a, const real x, real* gln)
+{
+    if (x <= 0.0)
+    {
+        *gln = gammln(a);
+        return 0.0;
+    }
+    return gser_logx(a, x, mw_log(x), gln);
 }
 
 /*
  * Returns the incomplete gamma function Q(a, x), evaluated by its
- * continued-fraction representation (modified Lentz method).
- * Also returns ln(Gamma(a)) through gln.
+ * continued-fraction representation (modified Lentz method) with
+ * precomputed logx = mw_log(x). Also returns ln(Gamma(a)) through gln.
  */
-static real gcf(const real a, const real x, real* gln)
+static real gcf_logx(const real a, const real x, const real logx, real* gln)
 {
     const int itmax = 100;
     const real eps = (real) 3.0e-7;
@@ -211,12 +222,17 @@ static real gcf(const real a, const real x, real* gln)
         h *= del;
         if (mw_fabs(del - 1.0) < eps)
         {
-            return mw_exp(-x + a * mw_log(x) - (*gln)) * h;
+            return mw_exp(-x + a * logx - (*gln)) * h;
         }
     }
 
     mw_printf("WARNING: gcf did not converge (a=%f, x=%f)\n", a, x);
-    return mw_exp(-x + a * mw_log(x) - (*gln)) * h;
+    return mw_exp(-x + a * logx - (*gln)) * h;
+}
+
+static real gcf(const real a, const real x, real* gln)
+{
+    return gcf_logx(a, x, mw_log(x), gln);
 }
 
 /*
@@ -266,13 +282,57 @@ real gammq(const real a, const real x)
 /* Returns the complete gamma function Gamma(z). */
 real GammaFunc(const real z)
 {
-    return mw_exp(gammln(z));
+    /* Exact 2-entry memo mirroring gammln: dwarf potentials alternate between
+     * two constant arguments (e.g. delta + 3 and delta + 2). */
+  #ifdef _OPENMP
+    static __thread int  g_valid0 = 0, g_valid1 = 0;
+    static __thread real g_z0 = 0.0, g_v0 = 0.0;
+    static __thread real g_z1 = 0.0, g_v1 = 0.0;
+  #else
+    static int  g_valid0 = 0, g_valid1 = 0;
+    static real g_z0 = 0.0, g_v0 = 0.0;
+    static real g_z1 = 0.0, g_v1 = 0.0;
+  #endif
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfloat-equal"
+    if (g_valid0 && z == g_z0) return g_v0;
+    if (g_valid1 && z == g_z1) return g_v1;
+#pragma GCC diagnostic pop
+
+    real v = mw_exp(gammln(z));
+    g_valid1 = g_valid0;
+    g_z1 = g_z0;
+    g_v1 = g_v0;
+    g_valid0 = 1;
+    g_z0 = z;
+    g_v0 = v;
+    return v;
 }
 
 /* Returns the upper incomplete gamma function Gamma(a, x). */
 real UpperIncompleteGammaFunc(real a, real x)
 {
     return GammaFunc(a) * gammq(a, x);
+}
+
+/* Evaluates Gamma(a1, x) and Gamma(a2, x) sharing a single mw_log(x) call (bit-identical). */
+void UpperIncompleteGammaPair(const real a1, const real a2, const real x, real* out1, real* out2)
+{
+    real gln1, gln2, q1, q2, logx;
+
+    if (!(x > 0.0 && a1 > 0.0 && a2 > 0.0))
+    {
+        *out1 = UpperIncompleteGammaFunc(a1, x);
+        *out2 = UpperIncompleteGammaFunc(a2, x);
+        return;
+    }
+
+    logx = mw_log(x);
+    q1 = (x < (a1 + 1.0)) ? (1.0 - gser_logx(a1, x, logx, &gln1)) : gcf_logx(a1, x, logx, &gln1);
+    q2 = (x < (a2 + 1.0)) ? (1.0 - gser_logx(a2, x, logx, &gln2)) : gcf_logx(a2, x, logx, &gln2);
+
+    *out1 = GammaFunc(a1) * q1;
+    *out2 = GammaFunc(a2) * q2;
 }
 
 /* Returns the lower incomplete gamma function Gamma(a, x). */

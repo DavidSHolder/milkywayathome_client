@@ -33,6 +33,7 @@ real probability_match(int n, real k, real pobs);
 real GammaFunc(const real z);
 
 real UpperIncompleteGammaFunc(real a, real x);
+void UpperIncompleteGammaPair(real a1, real a2, real x, real* out1, real* out2);
 real LowerIncompleteGammaFunc(real a, real x);
 real ErrorFunc(real x);
 real ComplementaryErrorFunc(real x);
