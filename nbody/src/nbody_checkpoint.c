@@ -120,9 +120,18 @@ static void nbPrepareWriteCheckpointHeader(NBodyCheckpointHeader* cp, const NBod
     cp->treeIncest = st->treeIncest;
 }
 
+static size_t nbEps2Bytes(const NBodyCtx* ctx)
+{
+    return (ctx && ctx->eps2_size > 0) ? (ctx->eps2_size * ctx->eps2_size * sizeof(real)) : 0;
+}
+
 static void nbReadCheckpointHeader(NBodyCheckpointHeader* cp, NBodyCtx* ctx, NBodyState* st)
 {
     memcpy(ctx, &cp->ctx, sizeof(*ctx));
+    /* Never keep stale heap pointers from a previous process; eps2 is restored from payload */
+    ctx->eps2 = NULL;
+    ctx->eps2_index = NULL;
+
     st->nbody = cp->nbody;
     st->step = cp->step;
     st->tree.rsize = cp->rsize;
@@ -181,7 +190,8 @@ static int nbVerifyCheckpointHeader(const NBodyCheckpointHeader* cpHdr,
 
 #ifndef _WIN32
 
-static int nbOpenCheckpointHandle(const NBodyState* st,
+static int nbOpenCheckpointHandle(const NBodyCtx* ctx,
+                                  const NBodyState* st,
                                   CheckpointHandle* cp,
                                   const char* filename,
                                   int writing)
@@ -208,8 +218,8 @@ static int nbOpenCheckpointHandle(const NBodyState* st,
     }
     if (writing)
     {
-                   /*Header Size +     Total Body Size        +      Best Likelihood Info       +         Total Orbit Size           +           Shift Array Size       + LMC Coord Size*/
-        cp->cpFileSize = hdrSize + 2*st->nbody * sizeof(Body) + 12 * sizeof(real) + sizeof(int) + st->nOrbitTrace * sizeof(mwvector) + st->nShiftLMC * sizeof(mwvector) + 2*sizeof(mwvector) + sizeof(*st) + sizeof(size_t);
+                   /*Header Size +     Total Body Size        +      Best Likelihood Info       +         Total Orbit Size           +           Shift Array Size       + LMC Coord Size + eps2 matrix*/
+        cp->cpFileSize = hdrSize + 2*st->nbody * sizeof(Body) + 12 * sizeof(real) + sizeof(int) + st->nOrbitTrace * sizeof(mwvector) + st->nShiftLMC * sizeof(mwvector) + 2*sizeof(mwvector) + sizeof(*st) + sizeof(size_t) + nbEps2Bytes(ctx);
         /* Make the file the right size in case it's a new file */
         if (ftruncate(cp->fd, cp->cpFileSize) < 0)
         {
@@ -275,7 +285,8 @@ static int nbCloseCheckpointHandle(CheckpointHandle* cp)
              Flushing:
              http://msdn.microsoft.com/en-us/library/aa366563(v=VS.85).aspx
  */
-static int nbOpenCheckpointHandle(const NBodyState* st,
+static int nbOpenCheckpointHandle(const NBodyCtx* ctx,
+                                  const NBodyState* st,
                                   CheckpointHandle* cp,
                                   const char* filename,
                                   int writing)
@@ -314,8 +325,8 @@ static int nbOpenCheckpointHandle(const NBodyState* st,
     }
     if (writing)
     {
-                            /*Header Size +      Total Body Size       +      Best Likelihood Info       +         Total Orbit Size           +           Shift Array Size       + LMC Coord Size*/
-        cp->cpFileSize = (DWORD) (hdrSize + 2*st->nbody * sizeof(Body) + 12 * sizeof(real) + sizeof(int) + st->nOrbitTrace * sizeof(mwvector) + st->nShiftLMC * sizeof(mwvector) + 2*sizeof(mwvector) + sizeof(*st) + sizeof(size_t));
+                            /*Header Size +      Total Body Size       +      Best Likelihood Info       +         Total Orbit Size           +           Shift Array Size       + LMC Coord Size + eps2 matrix*/
+        cp->cpFileSize = (DWORD) (hdrSize + 2*st->nbody * sizeof(Body) + 12 * sizeof(real) + sizeof(int) + st->nOrbitTrace * sizeof(mwvector) + st->nShiftLMC * sizeof(mwvector) + 2*sizeof(mwvector) + sizeof(*st) + sizeof(size_t) + nbEps2Bytes(ctx));
     }
     else
     {
@@ -474,7 +485,16 @@ static int nbThawState(NBodyCtx* ctx, NBodyState* st, CheckpointHandle* cp)
         p += sizeof(mwvector);
         //mw_printf("Read LMC position: [%.15f,%.15f,%.15f]\n",X(st->LMCpos[0]),Y(st->LMCpos[0]),Z(st->LMCpos[0]));
     }
-    supposedCheckpointSize = hdrSize + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + LMCPosVelSize + sizeOfData + sizeof(size_t);
+    {
+        const size_t eps2Bytes = nbEps2Bytes(ctx);
+        if (eps2Bytes != 0)
+        {
+            ctx->eps2 = (real*) mwMallocA(eps2Bytes);
+            memcpy(ctx->eps2, p, eps2Bytes);
+            p += eps2Bytes;
+        }
+        supposedCheckpointSize = hdrSize + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + LMCPosVelSize + sizeOfData + sizeof(size_t) + eps2Bytes;
+    }
 
     if (nbVerifyCheckpointHeader(&cpHdr, cp, st, supposedCheckpointSize))
     {
@@ -540,7 +560,7 @@ static int nbStandardCheckpointRead(NBodyCtx* ctx, NBodyState* st, const char* f
     fread(extractedSt, sizeOfData, 1, f);
     mwFreeA(extractedSt); 
 
-    supposedCheckpointSize = sizeof(NBodyCheckpointHeader) + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + (ShiftLMCSize ? LMCPosVelSize : 0) + sizeOfData + sizeof(size_t) + sizeof(tail);
+    supposedCheckpointSize = sizeof(NBodyCheckpointHeader) + 2*bodySize + likelihoodSize + traceSize + ShiftLMCSize + (ShiftLMCSize ? LMCPosVelSize : 0) + sizeOfData + sizeof(size_t) + nbEps2Bytes(ctx) + sizeof(tail);
     if (mw_abs(supposedCheckpointSize - size) > .001)
     {
         mw_printf("Expected checkpoint file size ("ZU") is incorrect for expected number of bodies "
@@ -586,6 +606,14 @@ static int nbStandardCheckpointRead(NBodyCtx* ctx, NBodyState* st, const char* f
         fread(st->shiftByLMC, ShiftLMCSize, 1, f);
         fread(&st->LMCpos, sizeof(mwvector), 1, f);
         fread(&st->LMCvel, sizeof(mwvector), 1, f);
+    }
+    {
+        const size_t eps2Bytes = nbEps2Bytes(ctx);
+        if (eps2Bytes != 0)
+        {
+            ctx->eps2 = (real*) mwMallocA(eps2Bytes);
+            fread(ctx->eps2, eps2Bytes, 1, f);
+        }
     }
 #pragma GCC diagnostic pop
 
@@ -677,6 +705,15 @@ static void nbFreezeState(const NBodyCtx* ctx, const NBodyState* st, CheckpointH
         p += sizeof(mwvector);
     }
 
+    {
+        const size_t eps2Bytes = nbEps2Bytes(ctx);
+        if (eps2Bytes != 0 && ctx->eps2 != NULL)
+        {
+            memcpy(p, ctx->eps2, eps2Bytes);
+            p += eps2Bytes;
+        }
+    }
+
     strcpy(p, tail);
 }
 
@@ -735,6 +772,13 @@ static int nbStandardCheckpointWrite(const NBodyCtx* ctx, const NBodyState* st, 
         fwrite(&st->LMCpos, sizeof(mwvector), 1, f);
         fwrite(&st->LMCvel, sizeof(mwvector), 1, f);
     }
+    {
+        const size_t eps2Bytes = nbEps2Bytes(ctx);
+        if (eps2Bytes != 0 && ctx->eps2 != NULL)
+        {
+            fwrite(ctx->eps2, eps2Bytes, 1, f);
+        }
+    }
 
     fwrite(tail, sizeof(tail), 1, f);
 
@@ -772,7 +816,8 @@ int nbResolvedCheckpointExists(const NBodyState* st)
 /* Try to open a checkpoint with a few tries if the open fails.
    This is in case of weird/rare failures like interrupted system calls.
  */
-static int nbOpenCheckpointHandleWithAttempts(const NBodyState* st,
+static int nbOpenCheckpointHandleWithAttempts(const NBodyCtx* ctx,
+                                              const NBodyState* st,
                                               CheckpointHandle* cp,
                                               const char* filename,
                                               int writing)
@@ -782,7 +827,7 @@ static int nbOpenCheckpointHandleWithAttempts(const NBodyState* st,
 
     do
     {
-        if (!nbOpenCheckpointHandle(st, cp, filename, writing))
+        if (!nbOpenCheckpointHandle(ctx, st, cp, filename, writing))
             break;
 
         if (nbCloseCheckpointHandle(cp))
@@ -807,7 +852,7 @@ int nbReadCheckpoint(NBodyCtx* ctx, NBodyState* st)
 {
     CheckpointHandle cp = EMPTY_CHECKPOINT_HANDLE;
 
-    if (nbOpenCheckpointHandleWithAttempts(st, &cp, st->checkpointResolved, FALSE)) //If memory mapping fails, write checkpoint with standard functions
+    if (nbOpenCheckpointHandleWithAttempts(ctx, st, &cp, st->checkpointResolved, FALSE)) //If memory mapping fails, write checkpoint with standard functions
     {
         if (nbStandardCheckpointRead(ctx, st, st->checkpointResolved))
         {
@@ -844,7 +889,7 @@ int nbWriteCheckpointWithTmpFile(const NBodyCtx* ctx, const NBodyState* st, cons
 
     assert(st->checkpointResolved);
 
-    if (nbOpenCheckpointHandleWithAttempts(st, &cp, tmpFile, TRUE)) //If memory mapping fails, write checkpoint with standard functions
+    if (nbOpenCheckpointHandleWithAttempts(ctx, st, &cp, tmpFile, TRUE)) //If memory mapping fails, write checkpoint with standard functions
     {
         if (nbStandardCheckpointWrite(ctx, st, tmpFile))
         {
