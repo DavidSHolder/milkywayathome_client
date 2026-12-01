@@ -236,24 +236,69 @@ static inline real root_finder(real (*func)(real, const Dwarf*, const Dwarf*), c
 }
 
 /*      VELOCITY DISTRIBUTION FUNCTION CALCULATION      */
+/* Evaluate 1st & 2nd derivatives and f(x) from a single 5-point stencil (bit-identical to first_derivative + second_derivative). */
+static inline void eval_derivs_and_val(real (*func)(const Dwarf*, real), real x, const Dwarf* comp,
+                                       real* out_d1, real* out_d2, real* out_f0)
+{
+    const real h = 0.001;
+
+    if (x >= 2.0 * h)
+    {
+        real f_m2 = (*func)(comp, (x - 2.0 * h));
+        real f_m1 = (*func)(comp, (x - h));
+        real f_0  = (*func)(comp, x);
+        real f_p1 = (*func)(comp, (x + h));
+        real f_p2 = (*func)(comp, (x + 2.0 * h));
+
+        real d1_p1 =   1.0 * f_m2;
+        real d1_p2 = - 8.0 * f_m1;
+        real d1_p3 = - 1.0 * f_p2;
+        real d1_p4 =   8.0 * f_p1;
+        *out_d1 = (d1_p1 + d1_p2 + d1_p3 + d1_p4) * inv(12.0 * h);
+
+        real d2_p1 = - 1.0 * f_p2;
+        real d2_p2 =  16.0 * f_p1;
+        real d2_p3 = -30.0 * f_0;
+        real d2_p4 =  16.0 * f_m1;
+        real d2_p5 = - 1.0 * f_m2;
+        *out_d2 = (d2_p1 + d2_p2 + d2_p3 + d2_p4 + d2_p5) * inv(12.0 * h * h);
+
+        if (out_f0)
+            *out_f0 = f_0;
+        return;
+    }
+
+    /* Forward 5-point stencil near origin (matches first_derivative / second_derivative exactly) */
+    real f0 = (*func)(comp, x);
+    real f1 = (*func)(comp, x + h);
+    real f2 = (*func)(comp, x + 2.0 * h);
+    real f3 = (*func)(comp, x + 3.0 * h);
+    real f4 = (*func)(comp, x + 4.0 * h);
+    *out_d1 = (-25.0 * f0 + 48.0 * f1 - 36.0 * f2 + 16.0 * f3 - 3.0 * f4) * inv(12.0 * h);
+    *out_d2 = (35.0 * f0 - 104.0 * f1 + 114.0 * f2 - 56.0 * f3 + 11.0 * f4) * inv(12.0 * h * h);
+    if (out_f0)
+        *out_f0 = f0;
+}
+
 static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mwbool isDark)
 {
     real first_deriv_density = 0.0;
     real second_deriv_density = 0.0;
     real denominator = 0.0; /*the demoninator of the distribution function: 1/sqrt(E-Psi)*/
+    real d1_pot1, d2_pot1, pot1_0;
+    real d1_pot2, d2_pot2, pot2_0;
 
     // Potential derivatives must be calculated with both components combined since the velocity is dependent on the total potential of the dwarf
-    real first_deriv_psi  = first_derivative(get_potential, ri, comp1) + first_derivative(get_potential, ri, comp2);
-
-    real second_deriv_psi = second_derivative(get_potential, ri, comp1) + second_derivative(get_potential, ri, comp2);
+    eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
+    eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
+    real first_deriv_psi  = d1_pot1 + d1_pot2;
+    real second_deriv_psi = d2_pot1 + d2_pot2;
 
     // Density derivatives must be calculated for each component so that baryons are not assigned dark matter velocities and vice versa
     if (!isDark) {
-        first_deriv_density  = first_derivative(get_density,   ri, comp1);
-        second_deriv_density = second_derivative(get_density,   ri, comp1);
+        eval_derivs_and_val(get_density, ri, comp1, &first_deriv_density, &second_deriv_density, NULL);
     } else {
-        first_deriv_density  = first_derivative(get_density,   ri, comp2);
-        second_deriv_density = second_derivative(get_density,   ri, comp2);
+        eval_derivs_and_val(get_density, ri, comp2, &first_deriv_density, &second_deriv_density, NULL);
     }
 
     /*
@@ -280,7 +325,7 @@ static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mw
 
     /*second derivative of density with respect to -potential (psi) */
     real dsqden_dpsisq = second_deriv_density * inv(first_deriv_psi) - first_deriv_density * second_deriv_psi * inv(sqr(first_deriv_psi));
-    real diff = mw_fabs(energy - potential(ri, comp1, comp2));
+    real diff = mw_fabs(energy - (pot1_0 + pot2_0));
 
     /*we don't want to have a 0 in the demon*/
 #pragma GCC diagnostic push
