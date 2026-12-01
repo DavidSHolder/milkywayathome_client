@@ -180,41 +180,54 @@ static void nbFreeAligned64(void* ptr)
 #endif
 }
 
-static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32_t needBodies)
+static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32_t needBodies,
+                                     int32_t preserveNodes, int32_t preserveQuads, int32_t preserveBodies)
 {
     if (needNodes > g_flatTree.capNodes)
     {
         int32_t newCap = g_flatTree.capNodes ? g_flatTree.capNodes : 65536;
+        FlatNode* newNodes;
         while (newCap < needNodes)
             newCap *= 2;
-        nbFreeAligned64(g_flatTree.nodes);
-        g_flatTree.nodes = (FlatNode*) nbAllocAligned64((size_t) newCap * sizeof(FlatNode));
-        if (!g_flatTree.nodes)
+        newNodes = (FlatNode*) nbAllocAligned64((size_t) newCap * sizeof(FlatNode));
+        if (!newNodes)
             mw_fail("Failed to allocate FlatNode buffer (%d nodes)\n", newCap);
+        if (preserveNodes > 0 && g_flatTree.nodes)
+            memcpy(newNodes, g_flatTree.nodes, (size_t) preserveNodes * sizeof(FlatNode));
+        nbFreeAligned64(g_flatTree.nodes);
+        g_flatTree.nodes = newNodes;
         g_flatTree.capNodes = newCap;
     }
 
     if (needQuads > g_flatTree.capQuads)
     {
         int32_t newCap = g_flatTree.capQuads ? g_flatTree.capQuads : 32768;
+        FlatQuad* newQuads;
         while (newCap < needQuads)
             newCap *= 2;
-        nbFreeAligned64(g_flatTree.quads);
-        g_flatTree.quads = (FlatQuad*) nbAllocAligned64((size_t) newCap * sizeof(FlatQuad));
-        if (!g_flatTree.quads)
+        newQuads = (FlatQuad*) nbAllocAligned64((size_t) newCap * sizeof(FlatQuad));
+        if (!newQuads)
             mw_fail("Failed to allocate FlatQuad buffer (%d quads)\n", newCap);
+        if (preserveQuads > 0 && g_flatTree.quads)
+            memcpy(newQuads, g_flatTree.quads, (size_t) preserveQuads * sizeof(FlatQuad));
+        nbFreeAligned64(g_flatTree.quads);
+        g_flatTree.quads = newQuads;
         g_flatTree.capQuads = newCap;
     }
 
     if (needBodies > g_flatTree.capDfsBodies)
     {
         int32_t newCap = g_flatTree.capDfsBodies ? g_flatTree.capDfsBodies : 65536;
+        int32_t* newBodies;
         while (newCap < needBodies)
             newCap *= 2;
-        nbFreeAligned64(g_flatTree.dfsBodyOrder);
-        g_flatTree.dfsBodyOrder = (int32_t*) nbAllocAligned64((size_t) newCap * sizeof(int32_t));
-        if (!g_flatTree.dfsBodyOrder)
+        newBodies = (int32_t*) nbAllocAligned64((size_t) newCap * sizeof(int32_t));
+        if (!newBodies)
             mw_fail("Failed to allocate dfsBodyOrder buffer (%d bodies)\n", newCap);
+        if (preserveBodies > 0 && g_flatTree.dfsBodyOrder)
+            memcpy(newBodies, g_flatTree.dfsBodyOrder, (size_t) preserveBodies * sizeof(int32_t));
+        nbFreeAligned64(g_flatTree.dfsBodyOrder);
+        g_flatTree.dfsBodyOrder = newBodies;
         g_flatTree.capDfsBodies = newCap;
     }
 }
@@ -243,7 +256,7 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
     {
         const int32_t estCells = (st->tree.cellUsed > 0) ? (int32_t) st->tree.cellUsed : (int32_t) st->nbody;
         const int32_t estNodes = (int32_t) st->nbody + estCells + 64;
-        nbEnsureFlatTreeCapacity(estNodes, estCells + 64, (int32_t) st->nbody);
+        nbEnsureFlatTreeCapacity(estNodes, useQuad ? (estCells + 64) : 0, (int32_t) st->nbody, 0, 0, 0);
     }
 
     {
@@ -269,7 +282,8 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
 
             if (mw_unlikely(nNodes >= g_flatTree.capNodes))
             {
-                nbEnsureFlatTreeCapacity(nNodes + 4096, nQuads + 4096, (int32_t) st->nbody);
+                nbEnsureFlatTreeCapacity(nNodes + 4096, useQuad ? (nQuads + 4096) : 0, (int32_t) st->nbody,
+                                         nNodes, nQuads, nDfsBodies);
                 nodes = g_flatTree.nodes;
                 quads = g_flatTree.quads;
                 dfsOrder = g_flatTree.dfsBodyOrder;
@@ -312,7 +326,8 @@ static void nbBuildFlatTree(const NBodyCtx* ctx, const NBodyState* st)
                     {
                         if (mw_unlikely(nQuads >= g_flatTree.capQuads))
                         {
-                            nbEnsureFlatTreeCapacity(g_flatTree.capNodes, nQuads + 4096, (int32_t) st->nbody);
+                            nbEnsureFlatTreeCapacity(g_flatTree.capNodes, nQuads + 4096, (int32_t) st->nbody,
+                                                     nNodes + 1, nQuads, nDfsBodies);
                             nodes = g_flatTree.nodes;
                             quads = g_flatTree.quads;
                             dfsOrder = g_flatTree.dfsBodyOrder;
