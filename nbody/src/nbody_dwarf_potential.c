@@ -103,10 +103,12 @@ static real nfw_pot(const Dwarf* model, real r)                                 
         const real m_nfw_cut = model->m_nfw_cut;                                                                         //
         const real const_gamma_func = model->const_gamma_func; // UpperIncompleteGammaFunc(delta + 3, rcut / rdecay)     //
         if (r > rcut) {                                                                                                  //
+            real ug3, ug2;                                                                                               //
+            UpperIncompleteGammaPair(delta + 3, delta + 2, r / rdecay, &ug3, &ug2);                                      //
             return (                                                                                                     //
                 model->mcut_pref                                                                                         //
-                * (((const_gamma_func - UpperIncompleteGammaFunc(delta + 3, r / rdecay)) / r)                            //
-                + (UpperIncompleteGammaFunc(delta + 2, r / rdecay) / rdecay)) + m_nfw_cut / r                            //
+                * (((const_gamma_func - ug3) / r)                                                                        //
+                + (ug2 / rdecay)) + m_nfw_cut / r                                                                        //
             );                                                                                                           //
         } else {                                                                                                         //
             const real psi_nfw_cut = model->psi_nfw_cut;                                                                 //
@@ -176,8 +178,9 @@ static real einasto_pot(const Dwarf* model, real r)                             
     real s_term = mw_pow(s, inv(n));                                                                                     //
     real coeff = M / (h * s);                                                                                            //
                                                                                                                          //
-    real term1 = UpperIncompleteGammaFunc(3.0 * n, s_term);                                                              //
-    real term2 = s * UpperIncompleteGammaFunc(2.0 * n, s_term);                                                          //
+    real term1, ug2;                                                                                                     //
+    UpperIncompleteGammaPair(3.0 * n, 2.0 * n, s_term, &term1, &ug2);                                                    //
+    real term2 = s * ug2;                                                                                                //
     real term = 1.0 - ( term1 - term2 ) / const_gamma_func;                                                              //
     return coeff * term;                                                                                                 //
 }                                                                                                                        //
@@ -233,10 +236,12 @@ static real cored_pot(const Dwarf* model, real r)                               
         const real delta = model->delta;                                                                                 //
         const real rdecay = model->rdecay;                                                                               //
         const real const_gamma_func = model->const_gamma_func; // UpperIncompleteGammaFunc(delta + 3, rcut / rdecay)     //
+        real ug3, ug2;                                                                                                   //
+        UpperIncompleteGammaPair(delta + 3, delta + 2, r / rdecay, &ug3, &ug2);                                          //
         return (                                                                                                         //
             model->mcut_pref                                                                                             //
-            * (((const_gamma_func - UpperIncompleteGammaFunc(delta + 3, r / rdecay)) * inv(r))                           //
-            + (UpperIncompleteGammaFunc(delta + 2, r / rdecay) * inv(rdecay)))                                           //
+            * (((const_gamma_func - ug3) * inv(r))                                                                       //
+            + (ug2 * inv(rdecay)))                                                                                       //
             + ((m_nfw_cut + m_iso_r1 - m_nfw_r1) * inv(r))                                                               //
         );                                                                                                               //
     }                                                                                                                    //
