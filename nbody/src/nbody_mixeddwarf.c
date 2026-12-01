@@ -38,6 +38,18 @@ their copyright to their programs which execute similar algorithms.
 #include "nbody_math_funcs.h"
 #include "nbody_king_model.h"
 
+#if DOUBLEPREC && (defined(__AVX2__) || (defined(__GNUC__) && defined(__x86_64__)))
+  #define NB_HAVE_PLUMMER_AVX2 1
+  #include <immintrin.h>
+  #if defined(__GNUC__) && !defined(__AVX2__)
+    #define NB_PLUMMER_AVX2_ENTRY  static __attribute__((noinline, target("avx2,no-fma")))
+    #define NB_PLUMMER_AVX2_INLINE static inline __attribute__((always_inline, target("avx2,no-fma")))
+  #else
+    #define NB_PLUMMER_AVX2_ENTRY  static inline
+    #define NB_PLUMMER_AVX2_INLINE static inline
+  #endif
+#endif
+
 /*Note: minusfivehalves(x) raises to x^-5/2 power and minushalf(x) is x^-1/2*/
 
  
@@ -280,26 +292,237 @@ static inline void eval_derivs_and_val(real (*func)(const Dwarf*, real), real x,
         *out_f0 = f0;
 }
 
+#ifdef NB_HAVE_PLUMMER_AVX2
+NB_PLUMMER_AVX2_INLINE void stencil_central_derivs_avx2(
+    double f_m2, double f_m1, double f_0, double f_p1, double f_p2,
+    double h, double* out_d1, double* out_d2)
+{
+    double d1_p1 =   1.0 * f_m2;
+    double d1_p2 = - 8.0 * f_m1;
+    double d1_p3 = - 1.0 * f_p2;
+    double d1_p4 =   8.0 * f_p1;
+    *out_d1 = (d1_p1 + d1_p2 + d1_p3 + d1_p4) * inv(12.0 * h);
+
+    double d2_p1 = - 1.0 * f_p2;
+    double d2_p2 =  16.0 * f_p1;
+    double d2_p3 = -30.0 * f_0;
+    double d2_p4 =  16.0 * f_m1;
+    double d2_p5 = - 1.0 * f_m2;
+    *out_d2 = (d2_p1 + d2_p2 + d2_p3 + d2_p4 + d2_p5) * inv(12.0 * h * h);
+}
+
+NB_PLUMMER_AVX2_INLINE void stencil_forward_derivs_avx2(
+    double f0, double f1, double f2, double f3, double f4,
+    double h, double* out_d1, double* out_d2)
+{
+    *out_d1 = (-25.0 * f0 + 48.0 * f1 - 36.0 * f2 + 16.0 * f3 - 3.0 * f4) * inv(12.0 * h);
+    *out_d2 = (35.0 * f0 - 104.0 * f1 + 114.0 * f2 - 56.0 * f3 + 11.0 * f4) * inv(12.0 * h * h);
+}
+
+NB_PLUMMER_AVX2_INLINE void plummer_den_4plus1_avx2(
+    __m256d vr4, double r_rem, double mass, double rscale,
+    double out4[4], double* out_rem)
+{
+    const double c0 = (3.0 / (4.0 * M_PI)) * (mass / ((rscale * rscale) * rscale));
+    const __m256d vone    = _mm256_set1_pd(1.0);
+    const __m256d vrscale = _mm256_set1_pd(rscale);
+    const __m256d vc0     = _mm256_set1_pd(c0);
+
+    __m256d vq  = _mm256_div_pd(vr4, vrscale);
+    __m256d vu  = _mm256_add_pd(vone, _mm256_mul_pd(vq, vq));
+    __m256d vu2 = _mm256_mul_pd(vu, vu);
+    __m256d vu3 = _mm256_mul_pd(vu2, vu);
+    __m256d vu4 = _mm256_mul_pd(vu3, vu);
+    __m256d vu5 = _mm256_mul_pd(vu4, vu);
+    __m256d vs  = _mm256_sqrt_pd(vu5);
+    __m256d vf4 = _mm256_mul_pd(vc0, _mm256_div_pd(vone, vs));
+    _mm256_storeu_pd(out4, vf4);
+
+    {
+        double q  = r_rem / rscale;
+        double u  = 1.0 + q * q;
+        double u2 = u * u;
+        double u3 = u2 * u;
+        double u4 = u3 * u;
+        double u5 = u4 * u;
+        double s  = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(u5)));
+        *out_rem  = c0 * (1.0 / s);
+    }
+}
+
+NB_PLUMMER_AVX2_ENTRY void eval_plummer_pair_avx2(
+    real x, const Dwarf* comp1, const Dwarf* comp2, mwbool isDark,
+    real* out_d1_psi, real* out_d2_psi, real* out_pot_sum,
+    real* out_d1_den, real* out_d2_den)
+{
+    const double h = 0.001;
+    const double mass1 = comp1->mass;
+    const double rs1   = comp1->scaleLength;
+    const double rs1_2 = rs1 * rs1;
+    const double mass2 = comp2->mass;
+    const double rs2   = comp2->scaleLength;
+    const double rs2_2 = rs2 * rs2;
+    const int is_central = (x >= 2.0 * h);
+
+    __m256d vr4;
+    if (is_central)
+        vr4 = _mm256_set_pd(x + 2.0 * h, x + h, x - h, x - 2.0 * h);
+    else
+        vr4 = _mm256_set_pd(x + 4.0 * h, x + 3.0 * h, x + 2.0 * h, x + h);
+
+    __m256d vr4_sq = _mm256_mul_pd(vr4, vr4);
+    double p1[4], p2[4], den4[4], p_rem[2], den_rem;
+
+    __m256d vp1 = _mm256_div_pd(_mm256_set1_pd(mass1),
+                                _mm256_sqrt_pd(_mm256_add_pd(vr4_sq, _mm256_set1_pd(rs1_2))));
+    __m256d vp2 = _mm256_div_pd(_mm256_set1_pd(mass2),
+                                _mm256_sqrt_pd(_mm256_add_pd(vr4_sq, _mm256_set1_pd(rs2_2))));
+    _mm256_storeu_pd(p1, vp1);
+    _mm256_storeu_pd(p2, vp2);
+
+    {
+        double x_sq = x * x;
+        __m128d vpot_rem = _mm_div_pd(
+            _mm_set_pd(mass2, mass1),
+            _mm_sqrt_pd(_mm_add_pd(_mm_set1_pd(x_sq), _mm_set_pd(rs2_2, rs1_2))));
+        _mm_storeu_pd(p_rem, vpot_rem);
+    }
+
+    const Dwarf* den_comp = !isDark ? comp1 : comp2;
+    plummer_den_4plus1_avx2(vr4, x, den_comp->mass, den_comp->scaleLength, den4, &den_rem);
+
+    double d1_pot1, d2_pot1, d1_pot2, d2_pot2;
+    if (is_central)
+    {
+        stencil_central_derivs_avx2(p1[0], p1[1], p_rem[0], p1[2], p1[3], h, &d1_pot1, &d2_pot1);
+        stencil_central_derivs_avx2(p2[0], p2[1], p_rem[1], p2[2], p2[3], h, &d1_pot2, &d2_pot2);
+        stencil_central_derivs_avx2(den4[0], den4[1], den_rem, den4[2], den4[3], h, out_d1_den, out_d2_den);
+    }
+    else
+    {
+        stencil_forward_derivs_avx2(p_rem[0], p1[0], p1[1], p1[2], p1[3], h, &d1_pot1, &d2_pot1);
+        stencil_forward_derivs_avx2(p_rem[1], p2[0], p2[1], p2[2], p2[3], h, &d1_pot2, &d2_pot2);
+        stencil_forward_derivs_avx2(den_rem, den4[0], den4[1], den4[2], den4[3], h, out_d1_den, out_d2_den);
+    }
+
+    *out_d1_psi  = d1_pot1 + d1_pot2;
+    *out_d2_psi  = d2_pot1 + d2_pot2;
+    *out_pot_sum = p_rem[0] + p_rem[1];
+}
+
+NB_PLUMMER_AVX2_ENTRY void eval_plummer_pot_stencil_avx2(
+    const Dwarf* comp, real x, real* out_d1, real* out_d2, real* out_f0)
+{
+    const double h = 0.001;
+    const double mass = comp->mass;
+    const double rs   = comp->scaleLength;
+    const double rs2  = rs * rs;
+    const int is_central = (x >= 2.0 * h);
+
+    __m256d vr4;
+    if (is_central)
+        vr4 = _mm256_set_pd(x + 2.0 * h, x + h, x - h, x - 2.0 * h);
+    else
+        vr4 = _mm256_set_pd(x + 4.0 * h, x + 3.0 * h, x + 2.0 * h, x + h);
+
+    double f4[4];
+    __m256d vf4 = _mm256_div_pd(_mm256_set1_pd(mass),
+                                _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(vr4, vr4), _mm256_set1_pd(rs2))));
+    _mm256_storeu_pd(f4, vf4);
+    double f0 = mass / _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x * x + rs2)));
+
+    if (is_central)
+        stencil_central_derivs_avx2(f4[0], f4[1], f0, f4[2], f4[3], h, out_d1, out_d2);
+    else
+        stencil_forward_derivs_avx2(f0, f4[0], f4[1], f4[2], f4[3], h, out_d1, out_d2);
+
+    if (out_f0)
+        *out_f0 = f0;
+}
+
+NB_PLUMMER_AVX2_ENTRY void eval_plummer_den_stencil_avx2(
+    const Dwarf* comp, real x, real* out_d1, real* out_d2)
+{
+    const double h = 0.001;
+    const int is_central = (x >= 2.0 * h);
+
+    __m256d vr4;
+    if (is_central)
+        vr4 = _mm256_set_pd(x + 2.0 * h, x + h, x - h, x - 2.0 * h);
+    else
+        vr4 = _mm256_set_pd(x + 4.0 * h, x + 3.0 * h, x + 2.0 * h, x + h);
+
+    double f4[4], f0;
+    plummer_den_4plus1_avx2(vr4, x, comp->mass, comp->scaleLength, f4, &f0);
+
+    if (is_central)
+        stencil_central_derivs_avx2(f4[0], f4[1], f0, f4[2], f4[3], h, out_d1, out_d2);
+    else
+        stencil_forward_derivs_avx2(f0, f4[0], f4[1], f4[2], f4[3], h, out_d1, out_d2);
+}
+#endif /* NB_HAVE_PLUMMER_AVX2 */
+
 static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mwbool isDark)
 {
     real first_deriv_density = 0.0;
     real second_deriv_density = 0.0;
     real denominator = 0.0; /*the demoninator of the distribution function: 1/sqrt(E-Psi)*/
-    real d1_pot1, d2_pot1, pot1_0;
-    real d1_pot2, d2_pot2, pot2_0;
+    real first_deriv_psi;
+    real second_deriv_psi;
+    real pot_sum;
 
-    // Potential derivatives must be calculated with both components combined since the velocity is dependent on the total potential of the dwarf
-    eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
-    eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
-    real first_deriv_psi  = d1_pot1 + d1_pot2;
-    real second_deriv_psi = d2_pot1 + d2_pot2;
-
-    // Density derivatives must be calculated for each component so that baryons are not assigned dark matter velocities and vice versa
-    if (!isDark) {
-        eval_derivs_and_val(get_density, ri, comp1, &first_deriv_density, &second_deriv_density, NULL);
-    } else {
-        eval_derivs_and_val(get_density, ri, comp2, &first_deriv_density, &second_deriv_density, NULL);
+#ifdef NB_HAVE_PLUMMER_AVX2
+    if (comp1->type == Plummer && comp2->type == Plummer)
+    {
+        eval_plummer_pair_avx2(ri, comp1, comp2, isDark,
+                               &first_deriv_psi, &second_deriv_psi, &pot_sum,
+                               &first_deriv_density, &second_deriv_density);
     }
+    else
+    {
+        real d1_pot1, d2_pot1, pot1_0;
+        real d1_pot2, d2_pot2, pot2_0;
+
+        if (comp1->type == Plummer)
+            eval_plummer_pot_stencil_avx2(comp1, ri, &d1_pot1, &d2_pot1, &pot1_0);
+        else
+            eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
+
+        if (comp2->type == Plummer)
+            eval_plummer_pot_stencil_avx2(comp2, ri, &d1_pot2, &d2_pot2, &pot2_0);
+        else
+            eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
+
+        first_deriv_psi  = d1_pot1 + d1_pot2;
+        second_deriv_psi = d2_pot1 + d2_pot2;
+        pot_sum = pot1_0 + pot2_0;
+
+        const Dwarf* den_comp = !isDark ? comp1 : comp2;
+        if (den_comp->type == Plummer)
+            eval_plummer_den_stencil_avx2(den_comp, ri, &first_deriv_density, &second_deriv_density);
+        else
+            eval_derivs_and_val(get_density, ri, den_comp, &first_deriv_density, &second_deriv_density, NULL);
+    }
+#else
+    {
+        real d1_pot1, d2_pot1, pot1_0;
+        real d1_pot2, d2_pot2, pot2_0;
+
+        // Potential derivatives must be calculated with both components combined since the velocity is dependent on the total potential of the dwarf
+        eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
+        eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
+        first_deriv_psi  = d1_pot1 + d1_pot2;
+        second_deriv_psi = d2_pot1 + d2_pot2;
+        pot_sum = pot1_0 + pot2_0;
+
+        // Density derivatives must be calculated for each component so that baryons are not assigned dark matter velocities and vice versa
+        if (!isDark) {
+            eval_derivs_and_val(get_density, ri, comp1, &first_deriv_density, &second_deriv_density, NULL);
+        } else {
+            eval_derivs_and_val(get_density, ri, comp2, &first_deriv_density, &second_deriv_density, NULL);
+        }
+    }
+#endif
 
     /*
     * Instead of calculating the second derivative of density with respect to -pot directly,
@@ -325,7 +548,7 @@ static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mw
 
     /*second derivative of density with respect to -potential (psi) */
     real dsqden_dpsisq = second_deriv_density * inv(first_deriv_psi) - first_deriv_density * second_deriv_psi * inv(sqr(first_deriv_psi));
-    real diff = mw_fabs(energy - (pot1_0 + pot2_0));
+    real diff = mw_fabs(energy - pot_sum);
 
     /*we don't want to have a 0 in the demon*/
 #pragma GCC diagnostic push
