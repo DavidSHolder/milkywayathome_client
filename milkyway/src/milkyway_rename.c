@@ -134,23 +134,14 @@ static int mw_rename_w32_atomic(const char* oldf, const char* newf)
 
 static int mw_rename_w32(const char* oldf, const char* newf, int fallback)
 {
-    /* It turns out that rename() does exist although it doesn't behave
-    properly and errors if the destination file already exists which is
-    wrong. This isn't quite atomic like it's supposed to be. */
-
-    if (!transactionFuncsInit)
-    {
-        initW32TransactionalFunctions();
-    }
-
-    if (transactionFuncsOK && !fallback)
-    {
-        return mw_rename_w32_atomic(oldf, newf);
-    }
-    else
-    {
-        return mw_rename_w32_fallback(oldf, newf);
-    }
+    /* Skip deprecated Windows TxF (KtmW32.dll) which can fail intermittently on
+     * modern Windows/non-NTFS volumes; use MoveFileExA replace+write-through directly. */
+    (void) fallback;
+    (void) transactionFuncsInit;
+    (void) transactionFuncsOK;
+    (void) initW32TransactionalFunctions;
+    (void) mw_rename_w32_atomic;
+    return mw_rename_w32_fallback(oldf, newf);
 }
 #endif /* _WIN32 */
 
