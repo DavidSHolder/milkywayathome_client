@@ -1105,6 +1105,7 @@ static void dumpProgramBinaryIfRequested(
 
 #define NB_OCL_MAX_MANAGED_GPUS  2
 #define NB_OCL_POLL_INTERVAL     64u
+#define NB_OCL_PROMOTE_INTERVAL  16u
 
 typedef struct OclSlotConfig {
     int  gpuSlots[NB_OCL_MAX_MANAGED_GPUS];
@@ -1129,6 +1130,7 @@ typedef struct OclSlotState {
     int            heldSlot;       /* 0..gpuSlots[heldDev]-1 */
     int            globalSlotIdx;  /* 0..5 across gpu0 + gpu1 */
     HANDLE         slotMutex;
+    OclSlotConfig  cachedCfg;
 
     /* Saved original scheduling state */
     int            origSaved;
@@ -1140,7 +1142,7 @@ typedef struct OclSlotState {
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
 
 static int lowestBitIndex(DWORD_PTR mask)
 {
@@ -1450,11 +1452,15 @@ static void releaseHeldSlotMutex(void)
 
 static int tryClaimGpuSlot(const OclSlotConfig* cfg)
 {
+    const char* prefix = getenv("NBODY_OCL_MUTEX_PREFIX");
+    if (!prefix || prefix[0] == '\0') {
+        prefix = "Local\\MilkyWayNBody";
+    }
     int baseGlobal = 0;
     for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
         for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
-            char name[96];
-            snprintf(name, sizeof(name), "Local\\MilkyWayNBody_GPU%d_Slot%d", dev, s);
+            char name[160];
+            snprintf(name, sizeof(name), "%s_GPU%d_Slot%d", prefix, dev, s);
             HANDLE h = CreateMutexA(NULL, FALSE, name);
             if (!h) {
                 continue;
@@ -1734,12 +1740,11 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
         g_slot.manualMode = 0;
         atexit(nbOclShutdown);
 
-        OclSlotConfig cfg;
-        loadSlotConfig(&cfg);
-        if (tryClaimGpuSlot(&cfg) == 0) {
+        loadSlotConfig(&g_slot.cachedCfg);
+        if (tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
             /* Keep process affinity unrestricted during OpenCL init, then pin compute thread. */
             if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
-                applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
+                applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
                 if (g_slot.pinnedCpu >= 0) {
                     fprintf(stderr, "[nbody_ocl] Feeder GPU%d#%d pinned compute thread to P-core CPU %d\n",
                             g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu);
@@ -1749,7 +1754,7 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
             releaseHeldSlotMutex();
         }
 
-        applyECoreQuarantine(&cfg);
+        applyECoreQuarantine(&g_slot.cachedCfg);
         return 0;
     }
 
@@ -1758,44 +1763,53 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
     }
 
     const unsigned int callIdx = g_slot.stepCalls++;
-    if ((callIdx % NB_OCL_POLL_INTERVAL) == 0u) {
-        OclSlotConfig cfg;
-        loadSlotConfig(&cfg);
-
-        if (g_slot.heldDev >= 0) {
-            int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? cfg.gpuSlots[g_slot.heldDev] : 0;
-            if (g_slot.heldSlot >= limit) {
-                fprintf(stderr,
-                        "[nbody_ocl] Live config release at step %u: GPU%d#%d >= limit %d; releasing GPU and falling back to CPU.\n",
-                        step, g_slot.heldDev, g_slot.heldSlot, limit);
-                oclReleaseRuntimeOnly();
-                releaseHeldSlotMutex();
-                restoreScheduling();
-                applyECoreQuarantine(&cfg);
-                return 0;
-            }
-            /* Re-apply feeder scheduling in case feeder_pcores changed */
-            applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
-            return g_ocl.ready;
-        } else {
-            /* Currently on CPU overflow: try promoting to a newly freed GPU slot */
-            if ((cfg.gpuSlots[0] + cfg.gpuSlots[1]) > 0 && tryClaimGpuSlot(&cfg) == 0) {
-                restoreScheduling();
-                if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
-                    applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
-                    fprintf(stderr,
-                            "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
-                            g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu, step);
-                    return 1;
-                }
-                releaseHeldSlotMutex();
-            }
-            applyECoreQuarantine(&cfg);
-            return 0;
-        }
+    if ((callIdx & (NB_OCL_PROMOTE_INTERVAL - 1u)) != 0u) {
+        return g_ocl.ready;
     }
 
-    return g_ocl.ready;
+    const int isConfigPoll = ((callIdx & (NB_OCL_POLL_INTERVAL - 1u)) == 0u);
+    if (isConfigPoll) {
+        loadSlotConfig(&g_slot.cachedCfg);
+    }
+
+    if (g_slot.heldDev >= 0) {
+        if (!isConfigPoll) {
+            return g_ocl.ready;
+        }
+        int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? g_slot.cachedCfg.gpuSlots[g_slot.heldDev] : 0;
+        if (g_slot.heldSlot >= limit) {
+            fprintf(stderr,
+                    "[nbody_ocl] Live config release at step %u: GPU%d#%d >= limit %d; releasing GPU and falling back to CPU.\n",
+                    step, g_slot.heldDev, g_slot.heldSlot, limit);
+            oclReleaseRuntimeOnly();
+            releaseHeldSlotMutex();
+            restoreScheduling();
+            applyECoreQuarantine(&g_slot.cachedCfg);
+            return 0;
+        }
+        /* Re-apply feeder scheduling in case feeder_pcores changed */
+        applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
+        return g_ocl.ready;
+    }
+
+    /* Currently on CPU overflow: check every 16 steps against cached config (reloaded every 64 steps). */
+    if ((g_slot.cachedCfg.gpuSlots[0] + g_slot.cachedCfg.gpuSlots[1]) > 0 &&
+        tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
+        restoreScheduling();
+        if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
+            applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
+            fprintf(stderr,
+                    "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
+                    g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu, step);
+            return 1;
+        }
+        releaseHeldSlotMutex();
+    }
+
+    if (isConfigPoll) {
+        applyECoreQuarantine(&g_slot.cachedCfg);
+    }
+    return 0;
 }
 
 int nbOclSubmitGravity(
