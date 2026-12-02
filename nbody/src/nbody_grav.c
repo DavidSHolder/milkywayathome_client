@@ -750,13 +750,14 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
 #if defined(_WIN32) && DOUBLEPREC
 typedef struct
 {
-    double* bodyPos4;
-    int*    bodyType;
-    double* outAcc4;
-    int     capBodies;
+    double*   bodyPos4;
+    int*      bodyType;
+    double*   outAcc4;
+    mwvector* extAccBuf;
+    int       capBodies;
 } OclHostStageBuf;
 
-static OclHostStageBuf g_oclHostStage = { NULL, NULL, NULL, 0 };
+static OclHostStageBuf g_oclHostStage = { NULL, NULL, NULL, NULL, 0 };
 
 typedef struct
 {
@@ -766,13 +767,14 @@ typedef struct
     double initMs;
     double treeMakeMs;
     double treeFlatMs;
-    double oclPackMs;
-    double oclRunMs;
-    double extAccelMs;
+    double packSubmitMs;
+    double cpuExtOverlapMs;
+    double oclCollectWaitMs;
+    double unpackCombineMs;
     double leapfrogMs;
 } OclProfileStats;
 
-static OclProfileStats g_oclProf = { 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+static OclProfileStats g_oclProf = { 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 
 int nbOclProfileEnabled(void)
 {
@@ -801,22 +803,31 @@ void nbOclProfileReport(void)
         return;
 
     const double treeTotal = g_oclProf.treeMakeMs + g_oclProf.treeFlatMs;
-    const double oclTotal  = g_oclProf.oclPackMs + g_oclProf.oclRunMs;
-    const double cpuExtLf  = g_oclProf.extAccelMs + g_oclProf.leapfrogMs;
-    const double tracked   = g_oclProf.initMs + treeTotal + oclTotal + cpuExtLf;
+    const double steady    = treeTotal + g_oclProf.packSubmitMs +
+                             g_oclProf.cpuExtOverlapMs + g_oclProf.oclCollectWaitMs +
+                             g_oclProf.unpackCombineMs + g_oclProf.leapfrogMs;
+    const double tracked   = g_oclProf.initMs + steady;
 
     fprintf(stderr,
             "[nbody_ocl] Profile (%d grav calls):\n"
-            "  OCL init (one-shot):      %9.2f ms\n"
-            "  CPU tree build total:     %9.2f ms  (nbMakeTree=%.2f, nbBuildFlat=%.2f)\n"
-            "  GPU gravity total:        %9.2f ms  (pack=%.2f, nbOclRunGravity=%.2f)\n"
-            "  CPU extAccel + leapfrog:  %9.2f ms  (extAccel+unpack=%.2f, leapfrog=%.2f)\n"
-            "  Tracked sum:              %9.2f ms\n",
+            "  ocl_init:            %9.2f ms\n"
+            "  tree_build:          %9.2f ms  (nbMakeTree=%.2f, nbBuildFlat=%.2f)\n"
+            "  pack_and_submit:     %9.2f ms\n"
+            "  cpu_ext_overlap:     %9.2f ms\n"
+            "  ocl_collect_wait:    %9.2f ms\n"
+            "  unpack_and_combine:  %9.2f ms\n"
+            "  leapfrog:            %9.2f ms\n"
+            "  steady_state_compute:%9.2f ms\n"
+            "  tracked_sum:         %9.2f ms\n",
             g_oclProf.gravCalls,
             g_oclProf.initMs,
             treeTotal, g_oclProf.treeMakeMs, g_oclProf.treeFlatMs,
-            oclTotal, g_oclProf.oclPackMs, g_oclProf.oclRunMs,
-            cpuExtLf, g_oclProf.extAccelMs, g_oclProf.leapfrogMs,
+            g_oclProf.packSubmitMs,
+            g_oclProf.cpuExtOverlapMs,
+            g_oclProf.oclCollectWaitMs,
+            g_oclProf.unpackCombineMs,
+            g_oclProf.leapfrogMs,
+            steady,
             tracked);
 }
 
@@ -826,24 +837,28 @@ static int nbEnsureOclHostStage(int nbody)
         return 0;
 
     int newCap = nbody + 64;
-    double* newPos4 = (double*) nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
-    int*    newType = (int*)    nbAllocAligned64((size_t) newCap * sizeof(int));
-    double* newAcc4 = (double*) nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
-    if (!newPos4 || !newType || !newAcc4)
+    double*   newPos4   = (double*)   nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
+    int*      newType   = (int*)      nbAllocAligned64((size_t) newCap * sizeof(int));
+    double*   newAcc4   = (double*)   nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
+    mwvector* newExtAcc = (mwvector*) nbAllocAligned64((size_t) newCap * sizeof(mwvector));
+    if (!newPos4 || !newType || !newAcc4 || !newExtAcc)
     {
         nbFreeAligned64(newPos4);
         nbFreeAligned64(newType);
         nbFreeAligned64(newAcc4);
+        nbFreeAligned64(newExtAcc);
         return -1;
     }
 
     nbFreeAligned64(g_oclHostStage.bodyPos4);
     nbFreeAligned64(g_oclHostStage.bodyType);
     nbFreeAligned64(g_oclHostStage.outAcc4);
+    nbFreeAligned64(g_oclHostStage.extAccBuf);
 
     g_oclHostStage.bodyPos4  = newPos4;
     g_oclHostStage.bodyType  = newType;
     g_oclHostStage.outAcc4   = newAcc4;
+    g_oclHostStage.extAccBuf = newExtAcc;
     g_oclHostStage.capBodies = newCap;
     return 0;
 }
@@ -868,6 +883,7 @@ static int nbOclVerifyEnabled(void)
 /*
  * Returns 1 if GPU completed force mapping into st->acctab, 0 to fall back to CPU.
  * Contract: outAcc4[4 * selfIdx + 3] == 1.0 if self encountered, 0.0 if tree incest.
+ * Overlaps CPU external Galactic + LMC acceleration while GPU executes nbGravity_flat.
  */
 #if defined(__GNUC__)
 static __attribute__((noinline)) int nbTryMapForceBodyOcl(
@@ -889,10 +905,17 @@ static int nbTryMapForceBodyOcl(
     static int g_oclInitAttempted = 0;
     const int nbody = st->nbody;
     const int doProf = nbOclProfileEnabled();
-    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
 
     if (dfsOrder == NULL || g_flatTree.nNodes <= 0 || nbody <= 0)
         return 0;
+
+    if (ctx->potentialType != EXTERNAL_POTENTIAL_DEFAULT &&
+        ctx->potentialType != EXTERNAL_POTENTIAL_NONE &&
+        ctx->potentialType != EXTERNAL_POTENTIAL_CUSTOM_LUA)
+    {
+        mw_fail("Bad external potential type: %d\n", ctx->potentialType);
+    }
 
     if (!g_oclInitAttempted)
     {
@@ -913,9 +936,10 @@ static int nbTryMapForceBodyOcl(
     if (nbEnsureOclHostStage(nbody) != 0)
         return 0;
 
-    double* pos4 = g_oclHostStage.bodyPos4;
-    int*    btyp = g_oclHostStage.bodyType;
-    double* acc4 = g_oclHostStage.outAcc4;
+    double*   pos4      = g_oclHostStage.bodyPos4;
+    int*      btyp      = g_oclHostStage.bodyType;
+    double*   acc4      = g_oclHostStage.outAcc4;
+    mwvector* extAccBuf = g_oclHostStage.extAccBuf;
 
     if (mw_unlikely(doProf))
         t0 = nbOclNowMs();
@@ -931,32 +955,77 @@ static int nbTryMapForceBodyOcl(
         btyp[i] = (int) bodies[i].bodynode.type;
     }
 
-    if (mw_unlikely(doProf))
-    {
-        t1 = nbOclNowMs();
-        g_oclProf.oclPackMs += (t1 - t0);
-    }
-
-    if (nbOclRunGravity(
+    /* Async H2D + kernel submit + clFlush: GPU starts executing immediately */
+    if (nbOclSubmitGravity(
             g_flatTree.nodes, (size_t) g_flatTree.nNodes, sizeof(FlatNode),
             g_flatTree.quads, (size_t) g_flatTree.nQuads, sizeof(FlatQuad),
             (const int*) dfsOrder,
             pos4, btyp, nbody,
             (double) ctx->eps2[0], (double) ctx->eps2[1], (double) ctx->eps2[2],
-            ctx->useQuad ? 1 : 0,
-            acc4) != 0)
+            ctx->useQuad ? 1 : 0) != 0)
     {
         return 0;
     }
 
     if (mw_unlikely(doProf))
     {
+        t1 = nbOclNowMs();
+        g_oclProf.packSubmitMs += (t1 - t0);
+    }
+
+    /* Overlap: compute exact CPU external + LMC acceleration while GPU runs nbGravity_flat */
+    switch (ctx->potentialType)
+    {
+        case EXTERNAL_POTENTIAL_DEFAULT:
+            for (int i = 0; i < nbody; ++i)
+            {
+                const mwvector p = Pos(&bodies[i]);
+                extAccBuf[i] = mw_addv(
+                    nbExtAcceleration(&ctx->pot, p, barTime),
+                    LMCAcceleration(lmcfunction, p, LMCx, lmcmass, lmcscale, lmcscale2));
+            }
+            break;
+
+        case EXTERNAL_POTENTIAL_NONE:
+            break;
+
+        case EXTERNAL_POTENTIAL_CUSTOM_LUA:
+            for (int i = 0; i < nbody; ++i)
+            {
+                mwvector externAcc = ZERO_VECTOR;
+                const mwvector p = Pos(&bodies[i]);
+                nbEvalPotentialClosure(st, p, &externAcc);
+                mw_incaddv(externAcc,
+                    LMCAcceleration(lmcfunction, p, LMCx, lmcmass, lmcscale, lmcscale2));
+                extAccBuf[i] = externAcc;
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    if (mw_unlikely(doProf))
+    {
         t2 = nbOclNowMs();
-        g_oclProf.oclRunMs += (t2 - t1);
+        g_oclProf.cpuExtOverlapMs += (t2 - t1);
+    }
+
+    /* Blocking D2H readback synchronizes the in-order queue and completes all transfers */
+    if (nbOclCollectGravity(nbody, acc4) != 0)
+    {
+        return 0;
+    }
+
+    if (mw_unlikely(doProf))
+    {
+        t3 = nbOclNowMs();
+        g_oclProf.oclCollectWaitMs += (t3 - t2);
     }
 
     static int g_oclVerifiedOnce = 0;
     const int doVerify = (!g_oclVerifiedOnce && nbOclVerifyEnabled());
+    const int hasExtPot = (ctx->potentialType != EXTERNAL_POTENTIAL_NONE);
     int mismatches = 0;
     int firstMismatchIdx = -1;
     mwvector firstCpu = ZERO_VECTOR;
@@ -974,28 +1043,10 @@ static int nbTryMapForceBodyOcl(
         gpuAcc.y = acc4[4 * i + 1];
         gpuAcc.z = acc4[4 * i + 2];
 
-        mwvector externAcc = ZERO_VECTOR;
-        switch (ctx->potentialType)
+        /* Exact IEEE-754 addition order matching CPU reference: gravAcc + extAcc */
+        if (hasExtPot)
         {
-            case EXTERNAL_POTENTIAL_DEFAULT:
-                externAcc = mw_addv(
-                    nbExtAcceleration(&ctx->pot, Pos(&bodies[i]), barTime),
-                    LMCAcceleration(lmcfunction, Pos(&bodies[i]), LMCx, lmcmass, lmcscale, lmcscale2));
-                mw_incaddv(gpuAcc, externAcc);
-                break;
-
-            case EXTERNAL_POTENTIAL_NONE:
-                break;
-
-            case EXTERNAL_POTENTIAL_CUSTOM_LUA:
-                nbEvalPotentialClosure(st, Pos(&bodies[i]), &externAcc);
-                mw_incaddv(externAcc,
-                    LMCAcceleration(lmcfunction, Pos(&bodies[i]), LMCx, lmcmass, lmcscale, lmcscale2));
-                mw_incaddv(gpuAcc, externAcc);
-                break;
-
-            default:
-                mw_fail("Bad external potential type: %d\n", ctx->potentialType);
+            mw_incaddv(gpuAcc, extAccBuf[i]);
         }
 
         accels[i] = gpuAcc;
@@ -1003,9 +1054,9 @@ static int nbTryMapForceBodyOcl(
         if (doVerify)
         {
             mwvector cpuAcc = nbGravity(ctx, st, &bodies[i]);
-            if (ctx->potentialType != EXTERNAL_POTENTIAL_NONE)
+            if (hasExtPot)
             {
-                mw_incaddv(cpuAcc, externAcc);
+                mw_incaddv(cpuAcc, extAccBuf[i]);
             }
             if (memcmp(&cpuAcc, &accels[i], 3u * sizeof(double)) != 0)
             {
@@ -1022,7 +1073,7 @@ static int nbTryMapForceBodyOcl(
 
     if (mw_unlikely(doProf))
     {
-        g_oclProf.extAccelMs += (nbOclNowMs() - t2);
+        g_oclProf.unpackCombineMs += (nbOclNowMs() - t3);
     }
 
     if (doVerify)

@@ -218,6 +218,8 @@ typedef cl_int (CL_API_CALL *PFN_clEnqueueReadBuffer)(
     cl_uint num_events_in_wait_list, const cl_event* event_wait_list,
     cl_event* event);
 
+typedef cl_int (CL_API_CALL *PFN_clFlush)(cl_command_queue command_queue);
+
 typedef cl_int (CL_API_CALL *PFN_clFinish)(cl_command_queue command_queue);
 
 /* ============================================================================
@@ -254,6 +256,7 @@ typedef struct OclApi {
     PFN_clEnqueueWriteBuffer               clEnqueueWriteBuffer;
     PFN_clEnqueueNDRangeKernel             clEnqueueNDRangeKernel;
     PFN_clEnqueueReadBuffer                clEnqueueReadBuffer;
+    PFN_clFlush                            clFlush;
     PFN_clFinish                           clFinish;
 } OclApi;
 
@@ -430,6 +433,7 @@ static int loadOpenClDll(OclApi* api)
     LOAD_REQ_SYM(api, clEnqueueWriteBuffer);
     LOAD_REQ_SYM(api, clEnqueueNDRangeKernel);
     LOAD_REQ_SYM(api, clEnqueueReadBuffer);
+    LOAD_REQ_SYM(api, clFlush);
     LOAD_REQ_SYM(api, clFinish);
 
     return 0;
@@ -1059,7 +1063,7 @@ int nbOclIsReady(void)
     return g_ocl.ready;
 }
 
-int nbOclRunGravity(
+int nbOclSubmitGravity(
     const void*   flatNodes,
     size_t        nNodes,
     size_t        nodeBytes,
@@ -1073,27 +1077,26 @@ int nbOclRunGravity(
     double        eps2_0,
     double        eps2_1,
     double        eps2_2,
-    int           useQuad,
-    double*       outAcc4)
+    int           useQuad)
 {
     if (!g_ocl.ready) {
-        fprintf(stderr, "[nbody_ocl] nbOclRunGravity called before successful nbOclInit.\n");
+        fprintf(stderr, "[nbody_ocl] nbOclSubmitGravity called before successful nbOclInit.\n");
         return -1;
     }
     if (nBodies == 0) {
         return 0;
     }
     if (nBodies < 0 || !flatNodes || nNodes == 0 || nodeBytes == 0 ||
-        !dfsBodyOrder || !bodyPos4 || !bodyType || !outAcc4) {
-        fprintf(stderr, "[nbody_ocl] nbOclRunGravity: invalid arguments.\n");
+        !dfsBodyOrder || !bodyPos4 || !bodyType) {
+        fprintf(stderr, "[nbody_ocl] nbOclSubmitGravity: invalid arguments.\n");
         return -1;
     }
     if (useQuad && (nQuads > 0) && (!flatQuads || quadBytes == 0)) {
-        fprintf(stderr, "[nbody_ocl] nbOclRunGravity: useQuad set with NULL flatQuads or quadBytes == 0.\n");
+        fprintf(stderr, "[nbody_ocl] nbOclSubmitGravity: useQuad set with NULL flatQuads or quadBytes == 0.\n");
         return -1;
     }
     if (nNodes > (size_t)INT_MAX || nQuads > (size_t)INT_MAX) {
-        fprintf(stderr, "[nbody_ocl] nbOclRunGravity: node or quad count exceeds cl_int range.\n");
+        fprintf(stderr, "[nbody_ocl] nbOclSubmitGravity: node or quad count exceeds cl_int range.\n");
         return -1;
     }
 
@@ -1110,7 +1113,7 @@ int nbOclRunGravity(
         checkedMulSize((size_t)nBodies, 4u * sizeof(double), &pos4BytesTotal) != 0 ||
         checkedMulSize((size_t)nBodies, sizeof(int), &typeBytesTotal) != 0 ||
         checkedMulSize((size_t)nBodies, 4u * sizeof(double), &acc4BytesTotal) != 0) {
-        fprintf(stderr, "[nbody_ocl] nbOclRunGravity: buffer byte size overflow.\n");
+        fprintf(stderr, "[nbody_ocl] nbOclSubmitGravity: buffer byte size overflow.\n");
         return -1;
     }
 
@@ -1131,7 +1134,7 @@ int nbOclRunGravity(
         return -1;
     }
 
-    /* Enqueue H2D transfers (non-blocking on in-order queue; synchronized before return). */
+    /* Enqueue non-blocking H2D transfers on the in-order queue; caller keeps host buffers live until Collect. */
     int writesEnqueued = 0;
     cl_int err = g_ocl.api.clEnqueueWriteBuffer(
         g_ocl.queue, g_ocl.bufNodes, CL_FALSE, 0, nodesBytesTotal, flatNodes, 0, NULL, NULL);
@@ -1208,12 +1211,10 @@ int nbOclRunGravity(
         goto fail;
     }
 
-    /* Blocking D2H readback synchronizes the in-order queue and completes all transfers. */
-    err = g_ocl.api.clEnqueueReadBuffer(
-        g_ocl.queue, g_ocl.bufOutAcc4, CL_TRUE, 0, acc4BytesTotal, outAcc4, 0, NULL, NULL);
+    /* Flush queue immediately so the GPU starts executing while CPU computes external acceleration. */
+    err = g_ocl.api.clFlush(g_ocl.queue);
     if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] clEnqueueReadBuffer(outAcc4) failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
+        fprintf(stderr, "[nbody_ocl] clFlush failed (%s, %d).\n", oclErrStr(err), (int)err);
         goto fail;
     }
 
@@ -1225,6 +1226,70 @@ fail:
         (void)g_ocl.api.clFinish(g_ocl.queue);
     }
     return -1;
+}
+
+int nbOclCollectGravity(
+    int     nBodies,
+    double* outAcc4)
+{
+    if (!g_ocl.ready) {
+        fprintf(stderr, "[nbody_ocl] nbOclCollectGravity called before successful nbOclInit.\n");
+        return -1;
+    }
+    if (nBodies == 0) {
+        return 0;
+    }
+    if (nBodies < 0 || !outAcc4) {
+        fprintf(stderr, "[nbody_ocl] nbOclCollectGravity: invalid arguments.\n");
+        return -1;
+    }
+
+    size_t acc4BytesTotal = 0;
+    if (checkedMulSize((size_t)nBodies, 4u * sizeof(double), &acc4BytesTotal) != 0) {
+        fprintf(stderr, "[nbody_ocl] nbOclCollectGravity: buffer byte size overflow.\n");
+        return -1;
+    }
+
+    /* Blocking D2H readback synchronizes the in-order queue and completes all transfers. */
+    cl_int err = g_ocl.api.clEnqueueReadBuffer(
+        g_ocl.queue, g_ocl.bufOutAcc4, CL_TRUE, 0, acc4BytesTotal, outAcc4, 0, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        fprintf(stderr, "[nbody_ocl] clEnqueueReadBuffer(outAcc4) failed (%s, %d).\n",
+                oclErrStr(err), (int)err);
+        if (g_ocl.queue && g_ocl.api.clFinish) {
+            (void)g_ocl.api.clFinish(g_ocl.queue);
+        }
+        return -1;
+    }
+
+    return 0;
+}
+
+int nbOclRunGravity(
+    const void*   flatNodes,
+    size_t        nNodes,
+    size_t        nodeBytes,
+    const void*   flatQuads,
+    size_t        nQuads,
+    size_t        quadBytes,
+    const int*    dfsBodyOrder,
+    const double* bodyPos4,
+    const int*    bodyType,
+    int           nBodies,
+    double        eps2_0,
+    double        eps2_1,
+    double        eps2_2,
+    int           useQuad,
+    double*       outAcc4)
+{
+    if (nbOclSubmitGravity(
+            flatNodes, nNodes, nodeBytes,
+            flatQuads, nQuads, quadBytes,
+            dfsBodyOrder, bodyPos4, bodyType, nBodies,
+            eps2_0, eps2_1, eps2_2, useQuad) != 0) {
+        return -1;
+    }
+    return nbOclCollectGravity(nBodies, outAcc4);
 }
 
 void nbOclShutdown(void)
