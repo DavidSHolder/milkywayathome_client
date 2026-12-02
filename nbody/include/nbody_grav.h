@@ -30,6 +30,13 @@ extern "C" {
 /* compute force on all the bodies */
 NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st);
 
+#if defined(_WIN32) && DOUBLEPREC
+int nbOclProfileEnabled(void);
+double nbOclProfileNowMs(void);
+void nbOclProfileAddLeapfrogMs(double ms);
+void nbOclProfileReport(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

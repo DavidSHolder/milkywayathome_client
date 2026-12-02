@@ -356,21 +356,40 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     
     real barTime = st->step * dt - st->previousForwardTime;
 
+#if defined(_WIN32) && DOUBLEPREC
+    const int doProf = nbOclProfileEnabled();
+    double tLf = 0.0;
+    if (mw_unlikely(doProf))
+        tLf = nbOclProfileNowMs();
+#endif
+
     advancePosVel(st, st->nbody, dt, acc_i);   /* acc_i and acc_i1 are accelerations due to the shifting Milky Way */
     if(ctx->LMC){
 	acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime), dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel, ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
         advancePosVel_LMC(st, dt, acc_LMC, acc_i);
     }
+#if defined(_WIN32) && DOUBLEPREC
+    if (mw_unlikely(doProf))
+        nbOclProfileAddLeapfrogMs(nbOclProfileNowMs() - tLf);
+#endif
     //printf("LMC position: %f %f %f, LMC mass: %f, LMC scale: %f \n", X(st->LMCpos), Y(st->LMCpos), 
     //       Z(st->LMCpos), ctx->LMCmass, ctx->LMCscale);
     //mw_printf("LMC position: %f %f %f, LMC mass: %f, LMC scale: %f \n", X(st->LMCpos), Y(st->LMCpos), 
     //       Z(st->LMCpos), ctx->LMCmass, ctx->LMCscale);
     rc = nbGravMap(ctx, st);
+#if defined(_WIN32) && DOUBLEPREC
+    if (mw_unlikely(doProf))
+        tLf = nbOclProfileNowMs();
+#endif
     advanceVelocities(st, st->nbody, dt, acc_i1);
     if(ctx->LMC){
 	acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime), dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel, ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
         advanceVelocities_LMC(st, dt, acc_LMC, acc_i1);
     }
+#if defined(_WIN32) && DOUBLEPREC
+    if (mw_unlikely(doProf))
+        nbOclProfileAddLeapfrogMs(nbOclProfileNowMs() - tLf);
+#endif
 
 //    mw_printf("(%.15f) LMC position: [%.15f,%.15f,%.15f] | ",(int)(st->step)*(ctx->timestep),X(st->LMCpos[0]),Y(st->LMCpos[0]),Z(st->LMCpos[0]));
 //    mw_printf("LMC velocity: [%.15f,%.15f,%.15f]\n",X(st->LMCvel[0]),Y(st->LMCvel[0]),Z(st->LMCvel[0]));

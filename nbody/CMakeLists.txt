@@ -209,6 +209,24 @@ if(NBODY_OPENCL)
   list(APPEND nbody_lib_headers ${NBODY_INCLUDE_DIR}/nbody_cl.h)
 endif()
 
+if(WIN32)
+  set(NBODY_OCL_KERNEL_CL  "${NBODY_SRC_DIR}/nbody_grav_kernel.cl")
+  set(NBODY_OCL_KERNEL_HDR "${CMAKE_CURRENT_BINARY_DIR}/nbody_grav_kernel_src.h")
+  add_custom_command(
+    OUTPUT "${NBODY_OCL_KERNEL_HDR}"
+    COMMAND ${CMAKE_COMMAND}
+            -DINPUT=${NBODY_OCL_KERNEL_CL}
+            -DOUTPUT=${NBODY_OCL_KERNEL_HDR}
+            -P "${PROJECT_SOURCE_DIR}/cmake/EmbedOclKernel.cmake"
+    DEPENDS "${NBODY_OCL_KERNEL_CL}" "${PROJECT_SOURCE_DIR}/cmake/EmbedOclKernel.cmake"
+    COMMENT "Embedding nbody_grav_kernel.cl into nbody_grav_kernel_src.h"
+    VERBATIM)
+  include_directories("${CMAKE_CURRENT_BINARY_DIR}")
+  include_directories("${NBODY_SRC_DIR}")
+  list(APPEND nbody_lib_src ${NBODY_SRC_DIR}/nbody_grav_ocl.c)
+  list(APPEND nbody_lib_headers ${NBODY_SRC_DIR}/nbody_grav_ocl.h "${NBODY_OCL_KERNEL_HDR}")
+endif()
+
 
 
 set(nbody_lua_src ${NBODY_SRC_DIR}/nbody_lua.c
