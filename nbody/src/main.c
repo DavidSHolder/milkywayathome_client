@@ -33,6 +33,10 @@
 #include "nbody_likelihood.h"
 #include "nbody_defaults.h"
 #include "milkyway_git_version.h"
+#if defined(_WIN32) && DOUBLEPREC
+  #include "nbody_grav.h"
+  #include "nbody_grav_ocl.h"
+#endif
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -671,6 +675,11 @@ int main(int argc, const char* argv[])
             mw_remove(nbf.checkpointFileName);
         }
     }
+
+#if defined(_WIN32) && DOUBLEPREC
+    nbOclProfileReport();
+    nbOclShutdown();
+#endif
 
     fflush(stderr);
     fflush(stdout); /* Odd things happen with the OpenCL one where stdout starts disappearing */

@@ -30,6 +30,13 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <stddef.h>
+#include <inttypes.h>
+#include <string.h>
+#if defined(_WIN32) && DOUBLEPREC
+  #include "nbody_grav_ocl.h"
+  #include "nbody_grav_kernel_src.h" /* CMake-generated header defining g_nbOclKernelSrc */
+#endif
 #ifdef _MSC_VER
   #include <malloc.h>
 #endif
@@ -135,6 +142,31 @@ typedef struct
     real xx, xy, xz;
     real yy, yz, zz;
 } FlatQuad;
+
+#if defined(_WIN32) && DOUBLEPREC
+_Static_assert(sizeof(real) == sizeof(double), "OpenCL kernel requires FP64 real == double");
+_Static_assert(sizeof(int) == sizeof(int32_t), "OpenCL int32_t <-> int ABI mismatch");
+
+_Static_assert(sizeof(FlatNode) == 64,                 "FlatNode must be 64 bytes");
+_Static_assert(offsetof(FlatNode, x)       == 0,       "FlatNode.x offset mismatch");
+_Static_assert(offsetof(FlatNode, y)       == 8,       "FlatNode.y offset mismatch");
+_Static_assert(offsetof(FlatNode, z)       == 16,      "FlatNode.z offset mismatch");
+_Static_assert(offsetof(FlatNode, mass)    == 24,      "FlatNode.mass offset mismatch");
+_Static_assert(offsetof(FlatNode, rcrit2)  == 32,      "FlatNode.rcrit2 offset mismatch");
+_Static_assert(offsetof(FlatNode, nextIdx) == 40,      "FlatNode.nextIdx offset mismatch");
+_Static_assert(offsetof(FlatNode, quadIdx) == 44,      "FlatNode.quadIdx offset mismatch");
+_Static_assert(offsetof(FlatNode, bodyIdx) == 48,      "FlatNode.bodyIdx offset mismatch");
+_Static_assert(offsetof(FlatNode, type)    == 52,      "FlatNode.type offset mismatch");
+_Static_assert(offsetof(FlatNode, _pad)    == 56,      "FlatNode._pad offset mismatch");
+
+_Static_assert(sizeof(FlatQuad) == 48,                 "FlatQuad must be 48 bytes");
+_Static_assert(offsetof(FlatQuad, xx)      == 0,       "FlatQuad.xx offset mismatch");
+_Static_assert(offsetof(FlatQuad, xy)      == 8,       "FlatQuad.xy offset mismatch");
+_Static_assert(offsetof(FlatQuad, xz)      == 16,      "FlatQuad.xz offset mismatch");
+_Static_assert(offsetof(FlatQuad, yy)      == 24,      "FlatQuad.yy offset mismatch");
+_Static_assert(offsetof(FlatQuad, yz)      == 32,      "FlatQuad.yz offset mismatch");
+_Static_assert(offsetof(FlatQuad, zz)      == 40,      "FlatQuad.zz offset mismatch");
+#endif
 
 typedef struct
 {
@@ -715,6 +747,306 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
 }
 #endif /* NB_HAVE_AVX2_KERNEL */
 
+#if defined(_WIN32) && DOUBLEPREC
+typedef struct
+{
+    double* bodyPos4;
+    int*    bodyType;
+    double* outAcc4;
+    int     capBodies;
+} OclHostStageBuf;
+
+static OclHostStageBuf g_oclHostStage = { NULL, NULL, NULL, 0 };
+
+typedef struct
+{
+    int    checked;
+    int    enabled;
+    int    gravCalls;
+    double initMs;
+    double treeMakeMs;
+    double treeFlatMs;
+    double oclPackMs;
+    double oclRunMs;
+    double extAccelMs;
+    double leapfrogMs;
+} OclProfileStats;
+
+static OclProfileStats g_oclProf = { 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+int nbOclProfileEnabled(void)
+{
+    if (mw_unlikely(!g_oclProf.checked))
+    {
+        const char* env = getenv("NBODY_OCL_PROFILE");
+        g_oclProf.enabled = (env != NULL && env[0] == '1' && env[1] == '\0');
+        g_oclProf.checked = 1;
+    }
+    return g_oclProf.enabled;
+}
+
+double nbOclProfileNowMs(void)
+{
+    return nbOclNowMs();
+}
+
+void nbOclProfileAddLeapfrogMs(double ms)
+{
+    g_oclProf.leapfrogMs += ms;
+}
+
+void nbOclProfileReport(void)
+{
+    if (!nbOclProfileEnabled() || g_oclProf.gravCalls == 0)
+        return;
+
+    const double treeTotal = g_oclProf.treeMakeMs + g_oclProf.treeFlatMs;
+    const double oclTotal  = g_oclProf.oclPackMs + g_oclProf.oclRunMs;
+    const double cpuExtLf  = g_oclProf.extAccelMs + g_oclProf.leapfrogMs;
+    const double tracked   = g_oclProf.initMs + treeTotal + oclTotal + cpuExtLf;
+
+    fprintf(stderr,
+            "[nbody_ocl] Profile (%d grav calls):\n"
+            "  OCL init (one-shot):      %9.2f ms\n"
+            "  CPU tree build total:     %9.2f ms  (nbMakeTree=%.2f, nbBuildFlat=%.2f)\n"
+            "  GPU gravity total:        %9.2f ms  (pack=%.2f, nbOclRunGravity=%.2f)\n"
+            "  CPU extAccel + leapfrog:  %9.2f ms  (extAccel+unpack=%.2f, leapfrog=%.2f)\n"
+            "  Tracked sum:              %9.2f ms\n",
+            g_oclProf.gravCalls,
+            g_oclProf.initMs,
+            treeTotal, g_oclProf.treeMakeMs, g_oclProf.treeFlatMs,
+            oclTotal, g_oclProf.oclPackMs, g_oclProf.oclRunMs,
+            cpuExtLf, g_oclProf.extAccelMs, g_oclProf.leapfrogMs,
+            tracked);
+}
+
+static int nbEnsureOclHostStage(int nbody)
+{
+    if (nbody <= g_oclHostStage.capBodies)
+        return 0;
+
+    int newCap = nbody + 64;
+    double* newPos4 = (double*) nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
+    int*    newType = (int*)    nbAllocAligned64((size_t) newCap * sizeof(int));
+    double* newAcc4 = (double*) nbAllocAligned64((size_t) newCap * 4u * sizeof(double));
+    if (!newPos4 || !newType || !newAcc4)
+    {
+        nbFreeAligned64(newPos4);
+        nbFreeAligned64(newType);
+        nbFreeAligned64(newAcc4);
+        return -1;
+    }
+
+    nbFreeAligned64(g_oclHostStage.bodyPos4);
+    nbFreeAligned64(g_oclHostStage.bodyType);
+    nbFreeAligned64(g_oclHostStage.outAcc4);
+
+    g_oclHostStage.bodyPos4  = newPos4;
+    g_oclHostStage.bodyType  = newType;
+    g_oclHostStage.outAcc4   = newAcc4;
+    g_oclHostStage.capBodies = newCap;
+    return 0;
+}
+
+static uint64_t nbDoubleBits(double v)
+{
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static int nbOclVerifyEnabled(void)
+{
+#ifdef NBODY_OCL_VERIFY
+    return 1;
+#else
+    const char* env = getenv("NBODY_OCL_VERIFY");
+    return (env != NULL && env[0] == '1' && env[1] == '\0');
+#endif
+}
+
+/*
+ * Returns 1 if GPU completed force mapping into st->acctab, 0 to fall back to CPU.
+ * Contract: outAcc4[4 * selfIdx + 3] == 1.0 if self encountered, 0.0 if tree incest.
+ */
+#if defined(__GNUC__)
+static __attribute__((noinline)) int nbTryMapForceBodyOcl(
+#else
+static int nbTryMapForceBodyOcl(
+#endif
+    const NBodyCtx* ctx,
+    NBodyState*     st,
+    const Body*     bodies,
+    mwvector*       accels,
+    const int32_t*  dfsOrder,
+    real            barTime,
+    int             lmcfunction,
+    mwvector        LMCx,
+    real            lmcmass,
+    real            lmcscale,
+    real            lmcscale2)
+{
+    static int g_oclInitAttempted = 0;
+    const int nbody = st->nbody;
+    const int doProf = nbOclProfileEnabled();
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+
+    if (dfsOrder == NULL || g_flatTree.nNodes <= 0 || nbody <= 0)
+        return 0;
+
+    if (!g_oclInitAttempted)
+    {
+        g_oclInitAttempted = 1;
+        if (mw_unlikely(doProf))
+            t0 = nbOclNowMs();
+        if (nbOclInit(g_nbOclKernelSrc) == 0)
+        {
+            atexit(nbOclShutdown); /* fallback for non-BOINC exits; also call explicitly before boinc_finish() */
+        }
+        if (mw_unlikely(doProf))
+            g_oclProf.initMs += (nbOclNowMs() - t0);
+    }
+
+    if (!nbOclIsReady())
+        return 0;
+
+    if (nbEnsureOclHostStage(nbody) != 0)
+        return 0;
+
+    double* pos4 = g_oclHostStage.bodyPos4;
+    int*    btyp = g_oclHostStage.bodyType;
+    double* acc4 = g_oclHostStage.outAcc4;
+
+    if (mw_unlikely(doProf))
+        t0 = nbOclNowMs();
+
+    /* Pack canonical bodytab order -> bodyPos4 / bodyType */
+    for (int i = 0; i < nbody; ++i)
+    {
+        const mwvector p = Pos(&bodies[i]);
+        pos4[4 * i + 0] = X(p);
+        pos4[4 * i + 1] = Y(p);
+        pos4[4 * i + 2] = Z(p);
+        pos4[4 * i + 3] = 0.0;
+        btyp[i] = (int) bodies[i].bodynode.type;
+    }
+
+    if (mw_unlikely(doProf))
+    {
+        t1 = nbOclNowMs();
+        g_oclProf.oclPackMs += (t1 - t0);
+    }
+
+    if (nbOclRunGravity(
+            g_flatTree.nodes, (size_t) g_flatTree.nNodes, sizeof(FlatNode),
+            g_flatTree.quads, (size_t) g_flatTree.nQuads, sizeof(FlatQuad),
+            (const int*) dfsOrder,
+            pos4, btyp, nbody,
+            (double) ctx->eps2[0], (double) ctx->eps2[1], (double) ctx->eps2[2],
+            ctx->useQuad ? 1 : 0,
+            acc4) != 0)
+    {
+        return 0;
+    }
+
+    if (mw_unlikely(doProf))
+    {
+        t2 = nbOclNowMs();
+        g_oclProf.oclRunMs += (t2 - t1);
+    }
+
+    static int g_oclVerifiedOnce = 0;
+    const int doVerify = (!g_oclVerifiedOnce && nbOclVerifyEnabled());
+    int mismatches = 0;
+    int firstMismatchIdx = -1;
+    mwvector firstCpu = ZERO_VECTOR;
+    mwvector firstGpu = ZERO_VECTOR;
+
+    for (int i = 0; i < nbody; ++i)
+    {
+        if (mw_unlikely(acc4[4 * i + 3] < 0.5))
+        {
+            nbReportTreeIncest(ctx, st);
+        }
+
+        mwvector gpuAcc = ZERO_VECTOR;
+        gpuAcc.x = acc4[4 * i + 0];
+        gpuAcc.y = acc4[4 * i + 1];
+        gpuAcc.z = acc4[4 * i + 2];
+
+        mwvector externAcc = ZERO_VECTOR;
+        switch (ctx->potentialType)
+        {
+            case EXTERNAL_POTENTIAL_DEFAULT:
+                externAcc = mw_addv(
+                    nbExtAcceleration(&ctx->pot, Pos(&bodies[i]), barTime),
+                    LMCAcceleration(lmcfunction, Pos(&bodies[i]), LMCx, lmcmass, lmcscale, lmcscale2));
+                mw_incaddv(gpuAcc, externAcc);
+                break;
+
+            case EXTERNAL_POTENTIAL_NONE:
+                break;
+
+            case EXTERNAL_POTENTIAL_CUSTOM_LUA:
+                nbEvalPotentialClosure(st, Pos(&bodies[i]), &externAcc);
+                mw_incaddv(externAcc,
+                    LMCAcceleration(lmcfunction, Pos(&bodies[i]), LMCx, lmcmass, lmcscale, lmcscale2));
+                mw_incaddv(gpuAcc, externAcc);
+                break;
+
+            default:
+                mw_fail("Bad external potential type: %d\n", ctx->potentialType);
+        }
+
+        accels[i] = gpuAcc;
+
+        if (doVerify)
+        {
+            mwvector cpuAcc = nbGravity(ctx, st, &bodies[i]);
+            if (ctx->potentialType != EXTERNAL_POTENTIAL_NONE)
+            {
+                mw_incaddv(cpuAcc, externAcc);
+            }
+            if (memcmp(&cpuAcc, &accels[i], 3u * sizeof(double)) != 0)
+            {
+                if (firstMismatchIdx < 0)
+                {
+                    firstMismatchIdx = i;
+                    firstCpu = cpuAcc;
+                    firstGpu = accels[i];
+                }
+                ++mismatches;
+            }
+        }
+    }
+
+    if (mw_unlikely(doProf))
+    {
+        g_oclProf.extAccelMs += (nbOclNowMs() - t2);
+    }
+
+    if (doVerify)
+    {
+        g_oclVerifiedOnce = 1;
+        fprintf(stderr,
+                "[nbody_ocl] Step %u bit-identity verify: %d / %d mismatches\n",
+                st->step, mismatches, nbody);
+        if (firstMismatchIdx >= 0)
+        {
+            fprintf(stderr,
+                    "[nbody_ocl] First mismatch at bodyIdx=%d:\n"
+                    "  CPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n"
+                    "  GPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n",
+                    firstMismatchIdx,
+                    nbDoubleBits(firstCpu.x), nbDoubleBits(firstCpu.y), nbDoubleBits(firstCpu.z),
+                    nbDoubleBits(firstGpu.x), nbDoubleBits(firstGpu.y), nbDoubleBits(firstGpu.z));
+        }
+    }
+
+    return 1;
+}
+#endif
+
 static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 {
     int i;
@@ -749,6 +1081,14 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
     }
 
     const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
+
+#if defined(_WIN32) && DOUBLEPREC
+    if (nbTryMapForceBodyOcl(ctx, st, bodies, accels, dfsOrder,
+                             barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2))
+    {
+        return;
+    }
+#endif
 
 #if NB_HAVE_AVX2_KERNEL && !defined(_OPENMP)
     if (dfsOrder != NULL &&
@@ -996,11 +1336,33 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     if (mw_likely(ctx->criterion != Exact))
     {
+#if defined(_WIN32) && DOUBLEPREC
+        const int doProf = nbOclProfileEnabled();
+        double t0 = 0.0, t1 = 0.0;
+        if (mw_unlikely(doProf))
+        {
+            g_oclProf.gravCalls++;
+            t0 = nbOclNowMs();
+        }
+#endif
         rc = nbMakeTreeNoThread(ctx, st);
         if (nbStatusIsFatal(rc))
             return rc;
 
+#if defined(_WIN32) && DOUBLEPREC
+        if (mw_unlikely(doProf))
+        {
+            t1 = nbOclNowMs();
+            g_oclProf.treeMakeMs += (t1 - t0);
+        }
+#endif
         nbBuildFlatTreeAndQuad(ctx, st);
+#if defined(_WIN32) && DOUBLEPREC
+        if (mw_unlikely(doProf))
+        {
+            g_oclProf.treeFlatMs += (nbOclNowMs() - t1);
+        }
+#endif
         nbMapForceBody(ctx, st);
     }
     else
