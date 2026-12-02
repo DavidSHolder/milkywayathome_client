@@ -902,7 +902,6 @@ static int nbTryMapForceBodyOcl(
     real            lmcscale,
     real            lmcscale2)
 {
-    static int g_oclInitAttempted = 0;
     const int nbody = st->nbody;
     const int doProf = nbOclProfileEnabled();
     double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
@@ -917,20 +916,16 @@ static int nbTryMapForceBodyOcl(
         mw_fail("Bad external potential type: %d\n", ctx->potentialType);
     }
 
-    if (!g_oclInitAttempted)
-    {
-        g_oclInitAttempted = 1;
-        if (mw_unlikely(doProf))
-            t0 = nbOclNowMs();
-        if (nbOclInit(g_nbOclKernelSrc) == 0)
-        {
-            atexit(nbOclShutdown); /* fallback for non-BOINC exits; also call explicitly before boinc_finish() */
-        }
-        if (mw_unlikely(doProf))
-            g_oclProf.initMs += (nbOclNowMs() - t0);
-    }
+    const int wasReady = nbOclIsReady();
+    if (mw_unlikely(doProf && !wasReady))
+        t0 = nbOclNowMs();
 
-    if (!nbOclIsReady())
+    const int isReady = nbOclEnsureStepReady(g_nbOclKernelSrc, st->step);
+
+    if (mw_unlikely(doProf && !wasReady && isReady))
+        g_oclProf.initMs += (nbOclNowMs() - t0);
+
+    if (!isReady)
         return 0;
 
     if (nbEnsureOclHostStage(nbody) != 0)

@@ -176,6 +176,11 @@ typedef cl_program (CL_API_CALL *PFN_clCreateProgramWithSource)(
     cl_context context, cl_uint count, const char** strings,
     const size_t* lengths, cl_int* errcode_ret);
 
+typedef cl_program (CL_API_CALL *PFN_clCreateProgramWithBinary)(
+    cl_context context, cl_uint num_devices, const cl_device_id* device_list,
+    const size_t* lengths, const unsigned char** binaries,
+    cl_int* binary_status, cl_int* errcode_ret);
+
 typedef cl_int (CL_API_CALL *PFN_clBuildProgram)(
     cl_program program, cl_uint num_devices, const cl_device_id* device_list,
     const char* options,
@@ -246,6 +251,7 @@ typedef struct OclApi {
     PFN_clCreateBuffer                     clCreateBuffer;
     PFN_clReleaseMemObject                 clReleaseMemObject;
     PFN_clCreateProgramWithSource          clCreateProgramWithSource;
+    PFN_clCreateProgramWithBinary          clCreateProgramWithBinary;
     PFN_clBuildProgram                     clBuildProgram;
     PFN_clGetProgramInfo                   clGetProgramInfo;
     PFN_clGetProgramBuildInfo              clGetProgramBuildInfo;
@@ -423,6 +429,7 @@ static int loadOpenClDll(OclApi* api)
     LOAD_REQ_SYM(api, clCreateBuffer);
     LOAD_REQ_SYM(api, clReleaseMemObject);
     LOAD_REQ_SYM(api, clCreateProgramWithSource);
+    LOAD_REQ_SYM(api, clCreateProgramWithBinary);
     LOAD_REQ_SYM(api, clBuildProgram);
     LOAD_REQ_SYM(api, clGetProgramInfo);
     LOAD_REQ_SYM(api, clGetProgramBuildInfo);
@@ -570,7 +577,28 @@ static int parseNonNegInt(const char* s, int* outVal)
     return 0;
 }
 
-static int selectGpuDevice(const OclApi* api, OclGpuCandidate* outChosen)
+static int compareGpuCandidatesDesc(const OclGpuCandidate* a, const OclGpuCandidate* b)
+{
+    if (a->fp64Ok != b->fp64Ok) {
+        return b->fp64Ok - a->fp64Ok;
+    }
+    if (a->isAmd != b->isAmd) {
+        return b->isAmd - a->isAmd;
+    }
+    if (a->computeUnits != b->computeUnits) {
+        return (b->computeUnits > a->computeUnits) ? 1 : -1;
+    }
+    if (a->globalMemBytes != b->globalMemBytes) {
+        return (b->globalMemBytes > a->globalMemBytes) ? 1 : -1;
+    }
+    return 0;
+}
+
+/*
+ * If explicitDevIdx >= 0: selects the explicitDevIdx-th sorted FP64 GPU (for slot pool: 0=highest-CU, 1=second).
+ * If explicitDevIdx < 0: checks NBODY_OCL_DEVICE (raw index), else picks best FP64 AMD GPU.
+ */
+static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandidate* outChosen)
 {
     cl_uint nPlatforms = 0;
     cl_int err = api->clGetPlatformIDs(0, NULL, &nPlatforms);
@@ -671,42 +699,47 @@ static int selectGpuDevice(const OclApi* api, OclGpuCandidate* outChosen)
     }
 
     int chosenIdx = -1;
-    const char* envDev = getenv("NBODY_OCL_DEVICE");
-    if (envDev && envDev[0] != '\0') {
-        int reqIdx = -1;
-        if (parseNonNegInt(envDev, &reqIdx) != 0 || (size_t)reqIdx >= nGpus) {
-            fprintf(stderr,
-                    "[nbody_ocl] Invalid NBODY_OCL_DEVICE=\"%s\" (available GPU count: %" PRIu64 ").\n",
-                    envDev, (uint64_t)nGpus);
-            free(gpus);
-            return -1;
-        }
-        if (!gpus[reqIdx].fp64Ok) {
-            fprintf(stderr,
-                    "[nbody_ocl] GPU #%d (%s) lacks required IEEE-754 FP64 support "
-                    "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN).\n",
-                    reqIdx, gpus[reqIdx].name);
-            free(gpus);
-            return -1;
-        }
-        chosenIdx = reqIdx;
-    } else {
-        /* Prefer FP64-capable AMD GPU with highest CU count (e.g., RX 7900 XTX > RX 9060 XT). */
+    if (explicitDevIdx >= 0) {
+        /* Sort deterministically: FP64 AMD GPUs highest-CU first (gpu0 = XTX, gpu1 = 9060 XT). */
         for (size_t i = 0; i < nGpus; ++i) {
-            if (!gpus[i].fp64Ok || !gpus[i].isAmd) {
-                continue;
-            }
-            if (chosenIdx < 0 ||
-                gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
-                (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
-                 gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
-                chosenIdx = (int)i;
+            for (size_t j = i + 1; j < nGpus; ++j) {
+                if (compareGpuCandidatesDesc(&gpus[j], &gpus[i]) < 0) {
+                    OclGpuCandidate tmp = gpus[i];
+                    gpus[i] = gpus[j];
+                    gpus[j] = tmp;
+                }
             }
         }
-        /* Fallback to any FP64-capable GPU if no AMD FP64 GPU is present. */
-        if (chosenIdx < 0) {
+        if ((size_t)explicitDevIdx < nGpus && gpus[explicitDevIdx].fp64Ok) {
+            chosenIdx = explicitDevIdx;
+        } else {
+            free(gpus);
+            return -1;
+        }
+    } else {
+        const char* envDev = getenv("NBODY_OCL_DEVICE");
+        if (envDev && envDev[0] != '\0') {
+            int reqIdx = -1;
+            if (parseNonNegInt(envDev, &reqIdx) != 0 || (size_t)reqIdx >= nGpus) {
+                fprintf(stderr,
+                        "[nbody_ocl] Invalid NBODY_OCL_DEVICE=\"%s\" (available GPU count: %" PRIu64 ").\n",
+                        envDev, (uint64_t)nGpus);
+                free(gpus);
+                return -1;
+            }
+            if (!gpus[reqIdx].fp64Ok) {
+                fprintf(stderr,
+                        "[nbody_ocl] GPU #%d (%s) lacks required IEEE-754 FP64 support "
+                        "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN).\n",
+                        reqIdx, gpus[reqIdx].name);
+                free(gpus);
+                return -1;
+            }
+            chosenIdx = reqIdx;
+        } else {
+            /* Prefer FP64-capable AMD GPU with highest CU count (e.g., RX 7900 XTX > RX 9060 XT). */
             for (size_t i = 0; i < nGpus; ++i) {
-                if (!gpus[i].fp64Ok) {
+                if (!gpus[i].fp64Ok || !gpus[i].isAmd) {
                     continue;
                 }
                 if (chosenIdx < 0 ||
@@ -714,6 +747,20 @@ static int selectGpuDevice(const OclApi* api, OclGpuCandidate* outChosen)
                     (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
                      gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
                     chosenIdx = (int)i;
+                }
+            }
+            /* Fallback to any FP64-capable GPU if no AMD FP64 GPU is present. */
+            if (chosenIdx < 0) {
+                for (size_t i = 0; i < nGpus; ++i) {
+                    if (!gpus[i].fp64Ok) {
+                        continue;
+                    }
+                    if (chosenIdx < 0 ||
+                        gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
+                        (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
+                         gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
+                        chosenIdx = (int)i;
+                    }
                 }
             }
         }
@@ -782,41 +829,111 @@ static void printBuildLogIfNeeded(
     free(logBuf);
 }
 
-static void dumpProgramBinaryIfRequested(
-    const OclApi* api,
-    cl_program    program,
-    cl_device_id  device)
+static uint64_t fnv1a64(const char* s)
 {
-    const char* dumpPath = getenv("NBODY_OCL_DUMP_BIN");
-    if (!dumpPath || dumpPath[0] == '\0') {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void sanitizeForFilename(const char* src, char* dst, size_t dstCap)
+{
+    size_t j = 0;
+    if (dstCap == 0) {
         return;
     }
+    for (size_t i = 0; src && src[i] != '\0' && j + 1u < dstCap; ++i) {
+        unsigned char ch = (unsigned char)src[i];
+        if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.') {
+            dst[j++] = (char)ch;
+        } else {
+            dst[j++] = '_';
+        }
+    }
+    dst[j] = '\0';
+}
+
+static int buildCacheFilePath(
+    const OclGpuCandidate* chosen,
+    const char*            kernelSource,
+    char*                  outPath,
+    size_t                 outPathCap)
+{
+    char cacheDir[MAX_PATH];
+    const char* envDir = getenv("NBODY_OCL_CACHE_DIR");
+    if (envDir && envDir[0] != '\0') {
+        int n = snprintf(cacheDir, sizeof(cacheDir), "%s", envDir);
+        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+            return -1;
+        }
+    } else {
+        const char* base = getenv("LOCALAPPDATA");
+        if (!base || base[0] == '\0') {
+            base = getenv("TEMP");
+        }
+        if (!base || base[0] == '\0') {
+            return -1;
+        }
+        int n = snprintf(cacheDir, sizeof(cacheDir), "%s\\milkyway_nbody_ocl_cache", base);
+        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+            return -1;
+        }
+    }
+
+    /* Strip trailing slashes */
+    size_t dlen = strlen(cacheDir);
+    while (dlen > 1u && (cacheDir[dlen - 1u] == '\\' || cacheDir[dlen - 1u] == '/')) {
+        cacheDir[--dlen] = '\0';
+    }
+
+    if (!CreateDirectoryA(cacheDir, NULL)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            return -1;
+        }
+    }
+
+    char devSan[96];
+    char drvSan[96];
+    sanitizeForFilename(chosen->name, devSan, sizeof(devSan));
+    sanitizeForFilename(chosen->driverVersion, drvSan, sizeof(drvSan));
+    uint64_t hash = fnv1a64(kernelSource);
+
+    int n = snprintf(outPath, outPathCap, "%s\\nbGravity_%s_%s_%016" PRIx64 ".hsaco",
+                     cacheDir, devSan, drvSan, hash);
+    return (n > 0 && (size_t)n < outPathCap) ? 0 : -1;
+}
+
+static int extractProgramBinary(
+    const OclApi*   api,
+    cl_program      program,
+    cl_device_id    device,
+    unsigned char** outBytes,
+    size_t*         outSize)
+{
+    *outBytes = NULL;
+    *outSize = 0;
 
     cl_uint numDevs = 0;
     cl_int err = api->clGetProgramInfo(
         program, CL_PROGRAM_NUM_DEVICES, sizeof(numDevs), &numDevs, NULL);
     if (err != CL_SUCCESS || numDevs == 0) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: failed to query program device count (%s, %d).\n",
-                oclErrStr(err), (int)err);
-        return;
+        return -1;
     }
 
     cl_device_id* progDevs = (cl_device_id*)calloc(numDevs, sizeof(*progDevs));
     size_t* binSizes = (size_t*)calloc(numDevs, sizeof(*binSizes));
     unsigned char** binPtrs = (unsigned char**)calloc(numDevs, sizeof(*binPtrs));
+    int rc = -1;
     if (!progDevs || !binSizes || !binPtrs) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: out of host memory.\n");
-        free(progDevs);
-        free(binSizes);
-        free(binPtrs);
-        return;
+        goto cleanup;
     }
 
-    err = api->clGetProgramInfo(
-        program, CL_PROGRAM_DEVICES, numDevs * sizeof(*progDevs), progDevs, NULL);
-    if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: clGetProgramInfo(DEVICES) failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
+    if (api->clGetProgramInfo(
+            program, CL_PROGRAM_DEVICES, numDevs * sizeof(*progDevs), progDevs, NULL) != CL_SUCCESS) {
         goto cleanup;
     }
 
@@ -828,16 +945,9 @@ static void dumpProgramBinaryIfRequested(
         }
     }
 
-    err = api->clGetProgramInfo(
-        program, CL_PROGRAM_BINARY_SIZES, numDevs * sizeof(*binSizes), binSizes, NULL);
-    if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: clGetProgramInfo(BINARY_SIZES) failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
-        goto cleanup;
-    }
-
-    if (binSizes[targetIdx] == 0) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: driver returned 0-byte program binary.\n");
+    if (api->clGetProgramInfo(
+            program, CL_PROGRAM_BINARY_SIZES, numDevs * sizeof(*binSizes), binSizes, NULL) != CL_SUCCESS ||
+        binSizes[targetIdx] == 0) {
         goto cleanup;
     }
 
@@ -845,44 +955,523 @@ static void dumpProgramBinaryIfRequested(
         if (binSizes[i] > 0) {
             binPtrs[i] = (unsigned char*)malloc(binSizes[i]);
             if (!binPtrs[i]) {
-                fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: failed to allocate %" PRIu64 " bytes.\n",
-                        (uint64_t)binSizes[i]);
                 goto cleanup;
             }
         }
     }
 
-    err = api->clGetProgramInfo(
-        program, CL_PROGRAM_BINARIES, numDevs * sizeof(*binPtrs), binPtrs, NULL);
-    if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: clGetProgramInfo(BINARIES) failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
+    if (api->clGetProgramInfo(
+            program, CL_PROGRAM_BINARIES, numDevs * sizeof(*binPtrs), binPtrs, NULL) != CL_SUCCESS) {
         goto cleanup;
+    }
+
+    *outBytes = binPtrs[targetIdx];
+    *outSize = binSizes[targetIdx];
+    binPtrs[targetIdx] = NULL;
+    rc = 0;
+
+cleanup:
+    if (binPtrs) {
+        for (cl_uint i = 0; i < numDevs; ++i) {
+            free(binPtrs[i]);
+        }
+    }
+    free(binPtrs);
+    free(binSizes);
+    free(progDevs);
+    return rc;
+}
+
+static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_t size)
+{
+    char tmpPath[MAX_PATH + 32];
+    int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%lu",
+                     path, (unsigned long)GetCurrentProcessId());
+    if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
+        return;
+    }
+
+    FILE* fp = fopen(tmpPath, "wb");
+    if (!fp) {
+        return;
+    }
+    size_t written = fwrite(bytes, 1u, size, fp);
+    int closeRc = fclose(fp);
+    if (written != size || closeRc != 0) {
+        (void)DeleteFileA(tmpPath);
+        return;
+    }
+    if (!MoveFileExA(tmpPath, path, MOVEFILE_REPLACE_EXISTING)) {
+        (void)DeleteFileA(tmpPath);
+    }
+}
+
+static cl_program tryLoadCachedProgram(
+    const OclApi* api,
+    cl_context    context,
+    cl_device_id  device,
+    const char*   cachePath)
+{
+    FILE* fp = fopen(cachePath, "rb");
+    if (!fp) {
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || fsz > (64L * 1024L * 1024L)) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+
+    size_t binSize = (size_t)fsz;
+    unsigned char* binBuf = (unsigned char*)malloc(binSize);
+    if (!binBuf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t nread = fread(binBuf, 1u, binSize, fp);
+    fclose(fp);
+    if (nread != binSize) {
+        free(binBuf);
+        return NULL;
+    }
+
+    const unsigned char* binPtrs[1] = { binBuf };
+    size_t binLens[1] = { binSize };
+    cl_int binStatus = CL_SUCCESS;
+    cl_int err = CL_SUCCESS;
+    cl_program prog = api->clCreateProgramWithBinary(
+        context, 1u, &device, binLens, binPtrs, &binStatus, &err);
+    free(binBuf);
+    if (!prog || err != CL_SUCCESS || binStatus != CL_SUCCESS) {
+        if (prog) {
+            (void)api->clReleaseProgram(prog);
+        }
+        return NULL;
+    }
+
+    err = api->clBuildProgram(prog, 1u, &device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        (void)api->clReleaseProgram(prog);
+        return NULL;
+    }
+
+    return prog;
+}
+
+static void dumpProgramBinaryIfRequested(
+    const OclApi* api,
+    cl_program    program,
+    cl_device_id  device)
+{
+    const char* dumpPath = getenv("NBODY_OCL_DUMP_BIN");
+    if (!dumpPath || dumpPath[0] == '\0') {
+        return;
+    }
+
+    unsigned char* binBytes = NULL;
+    size_t binSize = 0;
+    if (extractProgramBinary(api, program, device, &binBytes, &binSize) != 0) {
+        fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: failed to extract program binary.\n");
+        return;
     }
 
     FILE* fp = fopen(dumpPath, "wb");
     if (!fp) {
         fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: cannot open \"%s\" for writing.\n", dumpPath);
-        goto cleanup;
+        free(binBytes);
+        return;
     }
 
-    size_t written = fwrite(binPtrs[targetIdx], 1u, binSizes[targetIdx], fp);
+    size_t written = fwrite(binBytes, 1u, binSize, fp);
     int closeRc = fclose(fp);
-    if (written != binSizes[targetIdx] || closeRc != 0) {
+    free(binBytes);
+    if (written != binSize || closeRc != 0) {
         fprintf(stderr, "[nbody_ocl] NBODY_OCL_DUMP_BIN: short write to \"%s\" (%" PRIu64 "/%" PRIu64 " bytes).\n",
-                dumpPath, (uint64_t)written, (uint64_t)binSizes[targetIdx]);
+                dumpPath, (uint64_t)written, (uint64_t)binSize);
     } else {
         fprintf(stderr, "[nbody_ocl] Dumped compiled GPU binary (%" PRIu64 " bytes) to \"%s\".\n",
-                (uint64_t)binSizes[targetIdx], dumpPath);
+                (uint64_t)binSize, dumpPath);
+    }
+}
+
+/* ============================================================================
+ * Hybrid CPU Topology, gpu_slots.cfg & Leak-Proof Named Mutex Slot Pool
+ * ============================================================================ */
+
+#define NB_OCL_MAX_MANAGED_GPUS  2
+#define NB_OCL_POLL_INTERVAL     64u
+
+typedef struct OclSlotConfig {
+    int  gpuSlots[NB_OCL_MAX_MANAGED_GPUS];
+    int  feederPCores;
+    int  cpuECores;
+    char sourcePath[MAX_PATH];
+} OclSlotConfig;
+
+typedef struct OclCpuTopology {
+    int       detected;
+    int       isHybrid;
+    int       nPhysPCores;
+    int       pcorePrimary[64];
+    DWORD_PTR ecoreMask;
+} OclCpuTopology;
+
+typedef struct OclSlotState {
+    int            manualMode;
+    int            firstCallDone;
+    unsigned int   stepCalls;
+    int            heldDev;        /* -1 if none, else 0 or 1 */
+    int            heldSlot;       /* 0..gpuSlots[heldDev]-1 */
+    int            globalSlotIdx;  /* 0..5 across gpu0 + gpu1 */
+    HANDLE         slotMutex;
+
+    /* Saved original scheduling state */
+    int            origSaved;
+    DWORD          origProcPrio;
+    int            origThreadPrio;
+    DWORD_PTR      origThreadAffinity;
+    int            pinMode;        /* 0 = none/restored, 1 = feeder P-core, 2 = E-core quarantine */
+    int            pinnedCpu;
+} OclSlotState;
+
+static OclCpuTopology g_cpuTopo;
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
+
+static int lowestBitIndex(DWORD_PTR mask)
+{
+    int idx = 0;
+    if (mask == 0) {
+        return -1;
+    }
+    while ((mask & (DWORD_PTR)1u) == 0u) {
+        mask >>= 1u;
+        ++idx;
+    }
+    return idx;
+}
+
+static int popcountMask(DWORD_PTR mask)
+{
+    int c = 0;
+    while (mask != 0u) {
+        mask &= (mask - (DWORD_PTR)1u);
+        ++c;
+    }
+    return c;
+}
+
+static void detectCpuTopologyOnce(void)
+{
+    if (g_cpuTopo.detected) {
+        return;
+    }
+    g_cpuTopo.detected = 1;
+
+    DWORD len = 0;
+    (void)GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (len == 0) {
+        return;
+    }
+    BYTE* buf = (BYTE*)malloc(len);
+    if (!buf) {
+        return;
+    }
+    if (!GetLogicalProcessorInformationEx(
+            RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        free(buf);
+        return;
     }
 
-cleanup:
-    for (cl_uint i = 0; i < numDevs; ++i) {
-        free(binPtrs[i]);
+    BYTE minEff = 255u;
+    BYTE maxEff = 0u;
+    int anySmt = 0;
+    int anySingle = 0;
+
+    DWORD off = 0;
+    while (off < len) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* info =
+            (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf + off);
+        if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount >= 1) {
+            BYTE eff = info->Processor.EfficiencyClass;
+            if (eff < minEff) { minEff = eff; }
+            if (eff > maxEff) { maxEff = eff; }
+            int threads = popcountMask((DWORD_PTR)info->Processor.GroupMask[0].Mask);
+            if (threads > 1) { anySmt = 1; }
+            if (threads == 1) { anySingle = 1; }
+        }
+        if (info->Size == 0) {
+            break;
+        }
+        off += info->Size;
     }
-    free(binPtrs);
-    free(binSizes);
-    free(progDevs);
+
+    const int useEffClass = (maxEff > minEff);
+    g_cpuTopo.isHybrid = useEffClass || (anySmt && anySingle);
+
+    off = 0;
+    while (off < len) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* info =
+            (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf + off);
+        if (info->Relationship == RelationProcessorCore &&
+            info->Processor.GroupCount >= 1 &&
+            info->Processor.GroupMask[0].Group == 0) {
+            DWORD_PTR mask = (DWORD_PTR)info->Processor.GroupMask[0].Mask;
+            int isPCore = 1;
+            if (useEffClass) {
+                isPCore = (info->Processor.EfficiencyClass == maxEff);
+            } else if (g_cpuTopo.isHybrid) {
+                isPCore = (popcountMask(mask) > 1);
+            }
+
+            if (isPCore) {
+                int prim = lowestBitIndex(mask);
+                if (prim >= 0 && g_cpuTopo.nPhysPCores < 64) {
+                    g_cpuTopo.pcorePrimary[g_cpuTopo.nPhysPCores++] = prim;
+                }
+            } else {
+                g_cpuTopo.ecoreMask |= mask;
+            }
+        }
+        if (info->Size == 0) {
+            break;
+        }
+        off += info->Size;
+    }
+
+    /* Sort primary P-core logical indices ascending (e.g., 0, 2, 4, 6, 8, 10) */
+    for (int i = 0; i < g_cpuTopo.nPhysPCores; ++i) {
+        for (int j = i + 1; j < g_cpuTopo.nPhysPCores; ++j) {
+            if (g_cpuTopo.pcorePrimary[j] < g_cpuTopo.pcorePrimary[i]) {
+                int tmp = g_cpuTopo.pcorePrimary[i];
+                g_cpuTopo.pcorePrimary[i] = g_cpuTopo.pcorePrimary[j];
+                g_cpuTopo.pcorePrimary[j] = tmp;
+            }
+        }
+    }
+
+    free(buf);
+}
+
+static void saveOriginalSchedulingOnce(void)
+{
+    if (g_slot.origSaved) {
+        return;
+    }
+    g_slot.origProcPrio = GetPriorityClass(GetCurrentProcess());
+    if (g_slot.origProcPrio == 0) {
+        g_slot.origProcPrio = NORMAL_PRIORITY_CLASS;
+    }
+    g_slot.origThreadPrio = GetThreadPriority(GetCurrentThread());
+    DWORD_PTR procMask = 0, sysMask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask)) {
+        g_slot.origThreadAffinity = procMask;
+    }
+    g_slot.origSaved = 1;
+}
+
+typedef struct NbProcessPowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+} NbProcessPowerThrottlingState;
+
+typedef BOOL (WINAPI *PFN_SetProcessInformation)(
+    HANDLE ProcessHandle,
+    int    ProcessInformationClass,
+    LPVOID ProcessInformation,
+    DWORD  ProcessInformationSize);
+
+static void disableEcoQoS(void)
+{
+    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    if (!hK32) {
+        return;
+    }
+    FARPROC sym = GetProcAddress(hK32, "SetProcessInformation");
+    if (!sym) {
+        return;
+    }
+    PFN_SetProcessInformation fnSetProcInfo = NULL;
+    memcpy(&fnSetProcInfo, &sym, sizeof(fnSetProcInfo));
+
+    NbProcessPowerThrottlingState st;
+    st.Version = 1u;
+    st.ControlMask = 0x1u; /* PROCESS_POWER_THROTTLING_EXECUTION_SPEED */
+    st.StateMask = 0u;     /* Disable EcoQoS */
+    (void)fnSetProcInfo(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, (DWORD)sizeof(st));
+}
+
+static void restoreScheduling(void)
+{
+    if (!g_slot.origSaved || g_slot.pinMode == 0) {
+        return;
+    }
+    (void)SetPriorityClass(GetCurrentProcess(), g_slot.origProcPrio);
+    (void)SetThreadPriority(GetCurrentThread(), g_slot.origThreadPrio);
+    if (g_slot.origThreadAffinity != 0) {
+        (void)SetThreadAffinityMask(GetCurrentThread(), g_slot.origThreadAffinity);
+    }
+    g_slot.pinMode = 0;
+    g_slot.pinnedCpu = -1;
+}
+
+static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
+{
+    detectCpuTopologyOnce();
+    saveOriginalSchedulingOnce();
+    disableEcoQoS();
+
+    (void)SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    g_slot.pinnedCpu = -1;
+    if (feederPCores && g_cpuTopo.nPhysPCores > 0) {
+        int cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+        DWORD_PTR mask = ((DWORD_PTR)1u) << (unsigned)cpu;
+        DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), mask);
+        if (prev != 0 && g_slot.origThreadAffinity == 0) {
+            g_slot.origThreadAffinity = prev;
+        }
+        g_slot.pinnedCpu = cpu;
+    } else if (g_slot.origThreadAffinity != 0) {
+        (void)SetThreadAffinityMask(GetCurrentThread(), g_slot.origThreadAffinity);
+    }
+    g_slot.pinMode = 1;
+}
+
+static void applyECoreQuarantine(const OclSlotConfig* cfg)
+{
+    detectCpuTopologyOnce();
+    saveOriginalSchedulingOnce();
+
+    if ((cfg->gpuSlots[0] + cfg->gpuSlots[1]) > 0 && cfg->cpuECores && g_cpuTopo.ecoreMask != 0) {
+        if (g_slot.pinMode != 2) {
+            (void)SetPriorityClass(GetCurrentProcess(), g_slot.origProcPrio);
+            (void)SetThreadPriority(GetCurrentThread(), g_slot.origThreadPrio);
+            DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), g_cpuTopo.ecoreMask);
+            if (prev != 0 && g_slot.origThreadAffinity == 0) {
+                g_slot.origThreadAffinity = prev;
+            }
+            g_slot.pinMode = 2;
+            g_slot.pinnedCpu = -1;
+        }
+    } else {
+        restoreScheduling();
+    }
+}
+
+static char* trimAscii(char* s)
+{
+    while (*s != '\0' && isspace((unsigned char)*s)) {
+        ++s;
+    }
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1u])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static void loadSlotConfig(OclSlotConfig* cfg)
+{
+    cfg->gpuSlots[0] = 4;
+    cfg->gpuSlots[1] = 2;
+    cfg->feederPCores = 1;
+    cfg->cpuECores = 1;
+    cfg->sourcePath[0] = '\0';
+
+    const char* envCfg = getenv("NBODY_OCL_CONFIG");
+    const char* candidates[3];
+    int nCand = 0;
+    if (envCfg && envCfg[0] != '\0') {
+        candidates[nCand++] = envCfg;
+    }
+    candidates[nCand++] = ".\\gpu_slots.cfg";
+    candidates[nCand++] = "..\\..\\projects\\milkyway.cs.rpi.edu_milkyway\\gpu_slots.cfg";
+
+    FILE* fp = NULL;
+    for (int i = 0; i < nCand; ++i) {
+        fp = fopen(candidates[i], "r");
+        if (fp) {
+            snprintf(cfg->sourcePath, sizeof(cfg->sourcePath), "%s", candidates[i]);
+            break;
+        }
+    }
+    if (!fp) {
+        return;
+    }
+
+    char line[256];
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        char* p = trimAscii(line);
+        if (*p == '\0' || *p == '#' || *p == ';') {
+            continue;
+        }
+        char* eq = strchr(p, '=');
+        if (!eq) {
+            continue;
+        }
+        *eq = '\0';
+        char* key = trimAscii(p);
+        char* val = trimAscii(eq + 1);
+        int iv = 0;
+        if (parseNonNegInt(val, &iv) != 0) {
+            continue;
+        }
+        if (strcmp(key, "gpu0") == 0) {
+            cfg->gpuSlots[0] = (iv > 32) ? 32 : iv;
+        } else if (strcmp(key, "gpu1") == 0) {
+            cfg->gpuSlots[1] = (iv > 32) ? 32 : iv;
+        } else if (strcmp(key, "feeder_pcores") == 0) {
+            cfg->feederPCores = (iv != 0) ? 1 : 0;
+        } else if (strcmp(key, "cpu_ecores") == 0) {
+            cfg->cpuECores = (iv != 0) ? 1 : 0;
+        }
+    }
+    fclose(fp);
+}
+
+static void releaseHeldSlotMutex(void)
+{
+    if (g_slot.slotMutex != NULL) {
+        (void)ReleaseMutex(g_slot.slotMutex);
+        (void)CloseHandle(g_slot.slotMutex);
+        g_slot.slotMutex = NULL;
+    }
+    g_slot.heldDev = -1;
+    g_slot.heldSlot = -1;
+    g_slot.globalSlotIdx = -1;
+}
+
+static int tryClaimGpuSlot(const OclSlotConfig* cfg)
+{
+    int baseGlobal = 0;
+    for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
+        for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
+            char name[96];
+            snprintf(name, sizeof(name), "Local\\MilkyWayNBody_GPU%d_Slot%d", dev, s);
+            HANDLE h = CreateMutexA(NULL, FALSE, name);
+            if (!h) {
+                continue;
+            }
+            DWORD wr = WaitForSingleObject(h, 0);
+            if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+                g_slot.slotMutex = h;
+                g_slot.heldDev = dev;
+                g_slot.heldSlot = s;
+                g_slot.globalSlotIdx = baseGlobal + s;
+                return 0;
+            }
+            (void)CloseHandle(h);
+        }
+        baseGlobal += cfg->gpuSlots[dev];
+    }
+    return -1;
 }
 
 static int ensureBufferCapacity(
@@ -941,34 +1530,60 @@ static int checkedMulSize(size_t a, size_t b, size_t* out)
  * Public API Implementation
  * ============================================================================ */
 
-int nbOclInit(const char* kernelSource)
+static void oclReleaseRuntimeOnly(void)
+{
+    if (g_ocl.queue && g_ocl.api.clFinish) {
+        (void)g_ocl.api.clFinish(g_ocl.queue);
+    }
+
+    if (g_ocl.api.clReleaseMemObject) {
+        if (g_ocl.bufOutAcc4)  { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufOutAcc4); }
+        if (g_ocl.bufBodyType) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyType); }
+        if (g_ocl.bufBodyPos4) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyPos4); }
+        if (g_ocl.bufDfsOrder) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufDfsOrder); }
+        if (g_ocl.bufQuads)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufQuads); }
+        if (g_ocl.bufNodes)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufNodes); }
+    }
+
+    if (g_ocl.kernel && g_ocl.api.clReleaseKernel) {
+        (void)g_ocl.api.clReleaseKernel(g_ocl.kernel);
+    }
+    if (g_ocl.program && g_ocl.api.clReleaseProgram) {
+        (void)g_ocl.api.clReleaseProgram(g_ocl.program);
+    }
+    if (g_ocl.queue && g_ocl.api.clReleaseCommandQueue) {
+        (void)g_ocl.api.clReleaseCommandQueue(g_ocl.queue);
+    }
+    if (g_ocl.context && g_ocl.api.clReleaseContext) {
+        (void)g_ocl.api.clReleaseContext(g_ocl.context);
+    }
+    if (g_ocl.api.dll) {
+        (void)FreeLibrary(g_ocl.api.dll);
+    }
+
+    memset(&g_ocl, 0, sizeof(g_ocl));
+}
+
+static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 {
     if (!kernelSource || kernelSource[0] == '\0') {
         fprintf(stderr, "[nbody_ocl] nbOclInit: NULL or empty kernelSource.\n");
         return -1;
     }
 
-    /* Ensure clean state if re-initialized. */
     if (g_ocl.ready || g_ocl.api.dll != NULL) {
-        nbOclShutdown();
+        oclReleaseRuntimeOnly();
     }
 
-    /*
-     * FUTURE HOOK (BOINC multi-process GPU slot pooling):
-     * Acquire a named Windows semaphore slot per physical GPU here (e.g.,
-     * CreateSemaphoreA("Global\\MilkyWayNBody_GPU_Slot_<idx>", ...)) before
-     * allocating context/queue resources, and release it in nbOclShutdown().
-     */
-
     if (loadOpenClDll(&g_ocl.api) != 0) {
-        nbOclShutdown();
+        oclReleaseRuntimeOnly();
         return -1;
     }
 
     OclGpuCandidate chosen;
     memset(&chosen, 0, sizeof(chosen));
-    if (selectGpuDevice(&g_ocl.api, &chosen) != 0) {
-        nbOclShutdown();
+    if (selectGpuDeviceEx(&g_ocl.api, explicitDevIdx, &chosen) != 0) {
+        oclReleaseRuntimeOnly();
         return -1;
     }
 
@@ -976,7 +1591,7 @@ int nbOclInit(const char* kernelSource)
         fprintf(stderr,
                 "[nbody_ocl] Selected GPU (%s) max work-group size (%" PRIu64 ") is below required %" PRIu64 ".\n",
                 chosen.name, (uint64_t)chosen.maxWorkGroupSize, (uint64_t)NB_OCL_LOCAL_SIZE);
-        nbOclShutdown();
+        oclReleaseRuntimeOnly();
         return -1;
     }
 
@@ -994,7 +1609,7 @@ int nbOclInit(const char* kernelSource)
     if (!g_ocl.context || err != CL_SUCCESS) {
         fprintf(stderr, "[nbody_ocl] clCreateContext failed (%s, %d).\n",
                 oclErrStr(err), (int)err);
-        nbOclShutdown();
+        oclReleaseRuntimeOnly();
         return -1;
     }
 
@@ -1012,32 +1627,55 @@ int nbOclInit(const char* kernelSource)
         if (!g_ocl.queue || err != CL_SUCCESS) {
             fprintf(stderr, "[nbody_ocl] Command queue creation failed (%s, %d).\n",
                     oclErrStr(err), (int)err);
-            nbOclShutdown();
+            oclReleaseRuntimeOnly();
             return -1;
         }
     }
 
-    const char* srcPtrs[1] = { kernelSource };
-    const size_t srcLens[1] = { strlen(kernelSource) };
-    g_ocl.program = g_ocl.api.clCreateProgramWithSource(
-        g_ocl.context, 1u, srcPtrs, srcLens, &err);
-    if (!g_ocl.program || err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] clCreateProgramWithSource failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
-        nbOclShutdown();
-        return -1;
+    /* Try on-disk HSACO binary cache first; fall back to strict IEEE-754 source build. */
+    char cachePath[MAX_PATH];
+    const int haveCachePath = (buildCacheFilePath(&chosen, kernelSource, cachePath, sizeof(cachePath)) == 0);
+    int cacheHit = 0;
+
+    if (haveCachePath) {
+        g_ocl.program = tryLoadCachedProgram(&g_ocl.api, g_ocl.context, g_ocl.device, cachePath);
+        if (g_ocl.program != NULL) {
+            cacheHit = 1;
+        }
     }
 
-    /*
-     * Strict IEEE-754 build flags: -cl-std=CL2.0 ONLY.
-     * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
-     */
-    err = g_ocl.api.clBuildProgram(
-        g_ocl.program, 1u, &g_ocl.device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
-    printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
-    if (err != CL_SUCCESS) {
-        nbOclShutdown();
-        return -1;
+    if (!cacheHit) {
+        const char* srcPtrs[1] = { kernelSource };
+        const size_t srcLens[1] = { strlen(kernelSource) };
+        g_ocl.program = g_ocl.api.clCreateProgramWithSource(
+            g_ocl.context, 1u, srcPtrs, srcLens, &err);
+        if (!g_ocl.program || err != CL_SUCCESS) {
+            fprintf(stderr, "[nbody_ocl] clCreateProgramWithSource failed (%s, %d).\n",
+                    oclErrStr(err), (int)err);
+            oclReleaseRuntimeOnly();
+            return -1;
+        }
+
+        /*
+         * Strict IEEE-754 build flags: -cl-std=CL2.0 ONLY.
+         * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
+         */
+        err = g_ocl.api.clBuildProgram(
+            g_ocl.program, 1u, &g_ocl.device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+        printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
+        if (err != CL_SUCCESS) {
+            oclReleaseRuntimeOnly();
+            return -1;
+        }
+
+        if (haveCachePath) {
+            unsigned char* binBytes = NULL;
+            size_t binSize = 0;
+            if (extractProgramBinary(&g_ocl.api, g_ocl.program, g_ocl.device, &binBytes, &binSize) == 0) {
+                saveBinaryAtomic(cachePath, binBytes, binSize);
+                free(binBytes);
+            }
+        }
     }
 
     dumpProgramBinaryIfRequested(&g_ocl.api, g_ocl.program, g_ocl.device);
@@ -1046,20 +1684,117 @@ int nbOclInit(const char* kernelSource)
     if (!g_ocl.kernel || err != CL_SUCCESS) {
         fprintf(stderr, "[nbody_ocl] clCreateKernel(\"%s\") failed (%s, %d).\n",
                 NB_OCL_KERNEL_NAME, oclErrStr(err), (int)err);
-        nbOclShutdown();
+        oclReleaseRuntimeOnly();
         return -1;
     }
 
     g_ocl.ready = 1;
 
-    fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s\n",
-            chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion);
+    if (g_slot.heldDev >= 0) {
+        fprintf(stderr,
+                "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
+                chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
+                g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
+                cacheHit ? "HIT" : "MISS");
+    } else {
+        fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Cache: %s\n",
+                chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
+                cacheHit ? "HIT" : "MISS");
+    }
 
     return 0;
 }
 
+int nbOclInit(const char* kernelSource)
+{
+    return nbOclInitOnDevice(kernelSource, -1);
+}
+
 int nbOclIsReady(void)
 {
+    return g_ocl.ready;
+}
+
+int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
+{
+    if (!g_slot.firstCallDone) {
+        g_slot.firstCallDone = 1;
+        g_slot.stepCalls = 1u;
+
+        const char* envDev = getenv("NBODY_OCL_DEVICE");
+        if (envDev && envDev[0] != '\0') {
+            g_slot.manualMode = 1;
+            if (nbOclInitOnDevice(kernelSource, -1) == 0) {
+                atexit(nbOclShutdown);
+                return 1;
+            }
+            return 0;
+        }
+
+        g_slot.manualMode = 0;
+        atexit(nbOclShutdown);
+
+        OclSlotConfig cfg;
+        loadSlotConfig(&cfg);
+        if (tryClaimGpuSlot(&cfg) == 0) {
+            /* Keep process affinity unrestricted during OpenCL init, then pin compute thread. */
+            if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
+                applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
+                if (g_slot.pinnedCpu >= 0) {
+                    fprintf(stderr, "[nbody_ocl] Feeder GPU%d#%d pinned compute thread to P-core CPU %d\n",
+                            g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu);
+                }
+                return 1;
+            }
+            releaseHeldSlotMutex();
+        }
+
+        applyECoreQuarantine(&cfg);
+        return 0;
+    }
+
+    if (g_slot.manualMode) {
+        return g_ocl.ready;
+    }
+
+    const unsigned int callIdx = g_slot.stepCalls++;
+    if ((callIdx % NB_OCL_POLL_INTERVAL) == 0u) {
+        OclSlotConfig cfg;
+        loadSlotConfig(&cfg);
+
+        if (g_slot.heldDev >= 0) {
+            int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? cfg.gpuSlots[g_slot.heldDev] : 0;
+            if (g_slot.heldSlot >= limit) {
+                fprintf(stderr,
+                        "[nbody_ocl] Live config release at step %u: GPU%d#%d >= limit %d; releasing GPU and falling back to CPU.\n",
+                        step, g_slot.heldDev, g_slot.heldSlot, limit);
+                oclReleaseRuntimeOnly();
+                releaseHeldSlotMutex();
+                restoreScheduling();
+                applyECoreQuarantine(&cfg);
+                return 0;
+            }
+            /* Re-apply feeder scheduling in case feeder_pcores changed */
+            applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
+            return g_ocl.ready;
+        } else {
+            /* Currently on CPU overflow: try promoting to a newly freed GPU slot */
+            if ((cfg.gpuSlots[0] + cfg.gpuSlots[1]) > 0 && tryClaimGpuSlot(&cfg) == 0) {
+                restoreScheduling();
+                if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
+                    applyFeederScheduling(g_slot.globalSlotIdx, cfg.feederPCores);
+                    fprintf(stderr,
+                            "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
+                            g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu, step);
+                    return 1;
+                }
+                releaseHeldSlotMutex();
+            }
+            applyECoreQuarantine(&cfg);
+            return 0;
+        }
+    }
+
     return g_ocl.ready;
 }
 
@@ -1294,36 +2029,9 @@ int nbOclRunGravity(
 
 void nbOclShutdown(void)
 {
-    if (g_ocl.queue && g_ocl.api.clFinish) {
-        (void)g_ocl.api.clFinish(g_ocl.queue);
-    }
-
-    if (g_ocl.api.clReleaseMemObject) {
-        if (g_ocl.bufOutAcc4)  { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufOutAcc4); }
-        if (g_ocl.bufBodyType) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyType); }
-        if (g_ocl.bufBodyPos4) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyPos4); }
-        if (g_ocl.bufDfsOrder) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufDfsOrder); }
-        if (g_ocl.bufQuads)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufQuads); }
-        if (g_ocl.bufNodes)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufNodes); }
-    }
-
-    if (g_ocl.kernel && g_ocl.api.clReleaseKernel) {
-        (void)g_ocl.api.clReleaseKernel(g_ocl.kernel);
-    }
-    if (g_ocl.program && g_ocl.api.clReleaseProgram) {
-        (void)g_ocl.api.clReleaseProgram(g_ocl.program);
-    }
-    if (g_ocl.queue && g_ocl.api.clReleaseCommandQueue) {
-        (void)g_ocl.api.clReleaseCommandQueue(g_ocl.queue);
-    }
-    if (g_ocl.context && g_ocl.api.clReleaseContext) {
-        (void)g_ocl.api.clReleaseContext(g_ocl.context);
-    }
-    if (g_ocl.api.dll) {
-        (void)FreeLibrary(g_ocl.api.dll);
-    }
-
-    memset(&g_ocl, 0, sizeof(g_ocl));
+    oclReleaseRuntimeOnly();
+    releaseHeldSlotMutex();
+    restoreScheduling();
 }
 
 double nbOclNowMs(void)

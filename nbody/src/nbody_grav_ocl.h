@@ -69,6 +69,7 @@ typedef struct NbGpuBackend {
 
 int  nbOclInit(const char* kernelSource);
 int  nbOclIsReady(void);
+int  nbOclEnsureStepReady(const char* kernelSource, unsigned int step);
 int  nbOclSubmitGravity(
     const void*   flatNodes,
     size_t        nNodes,
