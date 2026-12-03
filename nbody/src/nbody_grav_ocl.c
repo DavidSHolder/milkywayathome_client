@@ -109,6 +109,7 @@ typedef struct _cl_event*         cl_event;
 #define CL_DEVICE_VERSION             0x102Fu
 #define CL_DEVICE_EXTENSIONS          0x1030u
 #define CL_DEVICE_DOUBLE_FP_CONFIG    0x1032u
+#define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035u
 
 /* Device FP Config Bits */
 #define CL_FP_INF_NAN          ((cl_device_fp_config)(1ULL << 1))
@@ -231,9 +232,10 @@ typedef cl_int (CL_API_CALL *PFN_clFinish)(cl_command_queue command_queue);
  * Backend Constants & Internal State
  * ============================================================================ */
 
-#define NB_OCL_KERNEL_NAME     "nbGravity_flat"
-#define NB_OCL_BUILD_OPTIONS   "-cl-std=CL2.0"
-#define NB_OCL_LOCAL_SIZE      ((size_t)64u)
+#define NB_OCL_KERNEL_NAME        "nbGravity_flat"
+#define NB_OCL_BUILD_OPTIONS_AMD  "-cl-std=CL2.0"
+#define NB_OCL_BUILD_OPTIONS_STD  "-cl-std=CL1.2"
+#define NB_OCL_LOCAL_SIZE         ((size_t)64u)
 #define NB_OCL_MIN_BUF_BYTES   ((size_t)64u)
 #define NB_OCL_AMD_VENDOR_ID   0x1002u
 
@@ -301,6 +303,7 @@ typedef struct OclGpuCandidate {
     cl_ulong       globalMemBytes;
     size_t         maxWorkGroupSize;
     int            isAmd;
+    int            isDiscrete;
     int            fp64Ok;
     char           name[256];
     char           vendor[128];
@@ -582,11 +585,14 @@ static int compareGpuCandidatesDesc(const OclGpuCandidate* a, const OclGpuCandid
     if (a->fp64Ok != b->fp64Ok) {
         return b->fp64Ok - a->fp64Ok;
     }
-    if (a->isAmd != b->isAmd) {
-        return b->isAmd - a->isAmd;
+    if (a->isDiscrete != b->isDiscrete) {
+        return b->isDiscrete - a->isDiscrete;
     }
     if (a->computeUnits != b->computeUnits) {
         return (b->computeUnits > a->computeUnits) ? 1 : -1;
+    }
+    if (a->isAmd != b->isAmd) {
+        return b->isAmd - a->isAmd;
     }
     if (a->globalMemBytes != b->globalMemBytes) {
         return (b->globalMemBytes > a->globalMemBytes) ? 1 : -1;
@@ -684,6 +690,14 @@ static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandid
             c->isAmd = (c->vendorId == NB_OCL_AMD_VENDOR_ID) ||
                        containsAsciiCaseInsensitive(c->vendor, "AMD") ||
                        containsAsciiCaseInsensitive(c->vendor, "Advanced Micro Devices");
+            cl_bool unifiedMem = CL_FALSE;
+            if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
+                                     sizeof(unifiedMem), &unifiedMem, NULL) == CL_SUCCESS &&
+                unifiedMem == CL_TRUE) {
+                c->isDiscrete = 0;
+            } else {
+                c->isDiscrete = 1;
+            }
             c->fp64Ok = checkDeviceFp64(api, devs[d]);
         }
 
@@ -737,30 +751,13 @@ static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandid
             }
             chosenIdx = reqIdx;
         } else {
-            /* Prefer FP64-capable AMD GPU with highest CU count (e.g., RX 7900 XTX > RX 9060 XT). */
+            /* Rank FP64 GPUs: discrete first, then highest CUs, then AMD preference. */
             for (size_t i = 0; i < nGpus; ++i) {
-                if (!gpus[i].fp64Ok || !gpus[i].isAmd) {
+                if (!gpus[i].fp64Ok) {
                     continue;
                 }
-                if (chosenIdx < 0 ||
-                    gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
-                    (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
-                     gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
+                if (chosenIdx < 0 || compareGpuCandidatesDesc(&gpus[i], &gpus[chosenIdx]) < 0) {
                     chosenIdx = (int)i;
-                }
-            }
-            /* Fallback to any FP64-capable GPU if no AMD FP64 GPU is present. */
-            if (chosenIdx < 0) {
-                for (size_t i = 0; i < nGpus; ++i) {
-                    if (!gpus[i].fp64Ok) {
-                        continue;
-                    }
-                    if (chosenIdx < 0 ||
-                        gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
-                        (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
-                         gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
-                        chosenIdx = (int)i;
-                    }
                 }
             }
         }
@@ -1054,7 +1051,7 @@ static cl_program tryLoadCachedProgram(
         return NULL;
     }
 
-    err = api->clBuildProgram(prog, 1u, &device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+    err = api->clBuildProgram(prog, 1u, &device, NULL, NULL, NULL);
     if (err != CL_SUCCESS) {
         (void)api->clReleaseProgram(prog);
         return NULL;
@@ -1071,6 +1068,9 @@ static void dumpProgramBinaryIfRequested(
     const char* dumpPath = getenv("NBODY_OCL_DUMP_BIN");
     if (!dumpPath || dumpPath[0] == '\0') {
         return;
+    }
+    if (dumpPath[0] == '1' && dumpPath[1] == '\0') {
+        dumpPath = "nbGravity_flat.bin";
     }
 
     unsigned char* binBytes = NULL;
@@ -1663,11 +1663,12 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         }
 
         /*
-         * Strict IEEE-754 build flags: -cl-std=CL2.0 ONLY.
+         * Strict IEEE-754 build flags: -cl-std=CL2.0 on AMD, -cl-std=CL1.2 on non-AMD (NVIDIA/Intel).
          * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
          */
+        const char* buildOpts = chosen.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD;
         err = g_ocl.api.clBuildProgram(
-            g_ocl.program, 1u, &g_ocl.device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+            g_ocl.program, 1u, &g_ocl.device, buildOpts, NULL, NULL);
         printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
         if (err != CL_SUCCESS) {
             oclReleaseRuntimeOnly();
@@ -1730,6 +1731,9 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
         const char* envDev = getenv("NBODY_OCL_DEVICE");
         if (envDev && envDev[0] != '\0') {
             g_slot.manualMode = 1;
+            if (strcmp(envDev, "-1") == 0) {
+                return 0;
+            }
             if (nbOclInitOnDevice(kernelSource, -1) == 0) {
                 atexit(nbOclShutdown);
                 return 1;

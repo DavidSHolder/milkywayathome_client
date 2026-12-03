@@ -48,6 +48,13 @@
   #else
     #define NB_AVX2_FUNC static inline
   #endif
+  #if defined(__GNUC__) && defined(__x86_64__)
+    #define NB_HAVE_AVX512_KERNEL 1
+    #define NB_AVX512_FUNC static __attribute__((noinline, target("avx512f,no-fma")))
+    #define NB_ALIGN64 __attribute__((aligned(64)))
+  #else
+    #define NB_HAVE_AVX512_KERNEL 0
+  #endif
   #include <immintrin.h>
   static inline double nb_sqrt_ieee(double x)
   {
@@ -59,6 +66,10 @@
     static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
     {
         __cpuidex(regs, leaf, subleaf);
+    }
+    static inline uint64_t nb_xgetbv0(void)
+    {
+        return _xgetbv(0);
     }
   #else
     #include <cpuid.h>
@@ -72,24 +83,114 @@
         regs[2] = (int) ecx;
         regs[3] = (int) edx;
     }
+    static inline uint64_t nb_xgetbv0(void)
+    {
+        unsigned int eax = 0, edx = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+        return ((uint64_t) edx << 32) | (uint64_t) eax;
+    }
   #endif
 
-  static int g_hybridCpuChecked = 0;
-  static int g_isHybridCpu = 0;
-
-  static inline int nbIsRunningOnECore(void)
+  enum
   {
-      if (mw_unlikely(!g_hybridCpuChecked))
+      NB_SIMD_SCALAR = 0,
+      NB_SIMD_AVX2   = 1,
+      NB_SIMD_AVX512 = 2
+  };
+
+  static int g_cpuCapsChecked = 0;
+  static int g_isHybridCpu = 0;
+  static int g_hwAvx2 = 0;
+  static int g_hwAvx512 = 0;
+  static int g_activeCpuSimd = NB_SIMD_SCALAR;
+  static int g_simdLogged = 0;
+
+  static void nbDetectCpuSimdOnce(void)
+  {
+      if (mw_likely(g_cpuCapsChecked))
+          return;
+
+      int regs[4] = { 0, 0, 0, 0 };
+      nb_cpuid(regs, 0, 0);
+      const int maxLeaf = regs[0];
+
+      int osAvx = 0;
+      int osAvx512 = 0;
+      if (maxLeaf >= 1)
       {
-          int regs[4] = { 0, 0, 0, 0 };
-          nb_cpuid(regs, 0, 0);
-          if (regs[0] >= 0x1A)
+          nb_cpuid(regs, 1, 0);
+          const int hasOsxsave = ((regs[2] & (1 << 27)) != 0);
+          const int hasAvx     = ((regs[2] & (1 << 28)) != 0);
+          if (hasOsxsave && hasAvx)
           {
-              nb_cpuid(regs, 7, 0);
+              const uint64_t xcr0 = nb_xgetbv0();
+              osAvx    = ((xcr0 & 0x6ULL)  == 0x6ULL);   /* XCR0 bits 1, 2 */
+              osAvx512 = ((xcr0 & 0xE6ULL) == 0xE6ULL);  /* XCR0 bits 1, 2, 5, 6, 7 */
+          }
+      }
+
+      if (maxLeaf >= 7)
+      {
+          nb_cpuid(regs, 7, 0);
+          g_hwAvx2   = (osAvx    && ((regs[1] & (1 << 5))  != 0));
+          g_hwAvx512 = (osAvx512 && ((regs[1] & (1 << 16)) != 0));
+          if (maxLeaf >= 0x1A)
+          {
               /* CPUID.(EAX=07H, ECX=0):EDX[bit 15] = Hybrid processor */
               g_isHybridCpu = ((regs[3] & (1 << 15)) != 0);
           }
-          g_hybridCpuChecked = 1;
+      }
+
+      g_activeCpuSimd = g_hwAvx512 ? NB_SIMD_AVX512 : (g_hwAvx2 ? NB_SIMD_AVX2 : NB_SIMD_SCALAR);
+
+      const char* envSimd = getenv("NBODY_CPU_SIMD");
+      if (envSimd && envSimd[0] != '\0')
+      {
+          if (strcmp(envSimd, "scalar") == 0)
+          {
+              g_activeCpuSimd = NB_SIMD_SCALAR;
+          }
+          else if (strcmp(envSimd, "avx2") == 0)
+          {
+              g_activeCpuSimd = g_hwAvx2 ? NB_SIMD_AVX2 : NB_SIMD_SCALAR;
+          }
+          else if (strcmp(envSimd, "avx512") == 0)
+          {
+              g_activeCpuSimd = g_hwAvx512 ? NB_SIMD_AVX512 : (g_hwAvx2 ? NB_SIMD_AVX2 : NB_SIMD_SCALAR);
+          }
+      }
+
+      g_cpuCapsChecked = 1;
+  }
+
+  static void nbLogCpuSimdIfRequested(void)
+  {
+      if (mw_likely(g_simdLogged))
+          return;
+      g_simdLogged = 1;
+      nbDetectCpuSimdOnce();
+      const char* eStats = getenv("NBODY_OCL_STATS");
+      const char* eProf  = getenv("NBODY_OCL_PROFILE");
+      const char* eVer   = getenv("NBODY_OCL_VERIFY");
+      const int wantLog =
+          (eStats && eStats[0] == '1' && eStats[1] == '\0') ||
+          (eProf  && eProf[0]  == '1' && eProf[1]  == '\0') ||
+          (eVer   && eVer[0]   == '1' && eVer[1]   == '\0');
+      if (wantLog)
+      {
+          const char* name = (g_activeCpuSimd == NB_SIMD_AVX512) ? "avx512" :
+                             (g_activeCpuSimd == NB_SIMD_AVX2)   ? "avx2"   : "scalar";
+          fprintf(stderr,
+                  "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
+                  g_hwAvx512, g_hwAvx2, g_isHybridCpu, name);
+      }
+  }
+
+  static inline int nbIsRunningOnECore(void)
+  {
+      if (mw_unlikely(!g_cpuCapsChecked))
+      {
+          nbDetectCpuSimdOnce();
       }
       if (!g_isHybridCpu)
           return 0;
@@ -116,6 +217,9 @@
 
 #ifndef NB_HAVE_AVX2_KERNEL
   #define NB_HAVE_AVX2_KERNEL 0
+#endif
+#ifndef NB_HAVE_AVX512_KERNEL
+  #define NB_HAVE_AVX512_KERNEL 0
 #endif
 
 /*
@@ -745,6 +849,223 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
         }
     }
 }
+
+#if NB_HAVE_AVX512_KERNEL
+/*
+ * Gather-free 8-bodies-vs-1-node AVX-512F packet walk over the flattened DFS tree.
+ * Scoped strictly via target("avx512f,no-fma") so ZMM instructions exist ONLY in
+ * this function and zero FMA instructions are emitted. Every lane is bit-identical
+ * to scalar nbGravity and 4-wide nbGravity4.
+ */
+NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
+                               NBodyState* st,
+                               const Body* p[8],
+                               const int32_t bodyIds[8],
+                               mwvector outAcc[8])
+{
+    const __m512d vpx = _mm512_set_pd(
+        X(Pos(p[7])), X(Pos(p[6])), X(Pos(p[5])), X(Pos(p[4])),
+        X(Pos(p[3])), X(Pos(p[2])), X(Pos(p[1])), X(Pos(p[0])));
+    const __m512d vpy = _mm512_set_pd(
+        Y(Pos(p[7])), Y(Pos(p[6])), Y(Pos(p[5])), Y(Pos(p[4])),
+        Y(Pos(p[3])), Y(Pos(p[2])), Y(Pos(p[1])), Y(Pos(p[0])));
+    const __m512d vpz = _mm512_set_pd(
+        Z(Pos(p[7])), Z(Pos(p[6])), Z(Pos(p[5])), Z(Pos(p[4])),
+        Z(Pos(p[3])), Z(Pos(p[2])), Z(Pos(p[1])), Z(Pos(p[0])));
+
+    __m512d vax = _mm512_setzero_pd();
+    __m512d vay = _mm512_setzero_pd();
+    __m512d vaz = _mm512_setzero_pd();
+
+    const double eps0 = ctx->eps2[0];
+    const double eps1 = ctx->eps2[1];
+    const double eps2 = ctx->eps2[2];
+
+    const __m512d vepsCell = _mm512_set1_pd(eps1);
+    const __m512d vepsBaryon = _mm512_set_pd(
+        ((int) p[7]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[6]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[5]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[4]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[3]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[2]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[1]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[0]->bodynode.type == 1) ? eps0 : eps1);
+    const __m512d vepsDM = _mm512_set_pd(
+        ((int) p[7]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[6]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[5]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[4]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[3]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[2]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[1]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[0]->bodynode.type == -1) ? eps2 : eps1);
+
+    const __m512d vone = _mm512_set1_pd(1.0);
+    const __m512d v2p5 = _mm512_set1_pd(2.5);
+    const mwbool useQuad = ctx->useQuad;
+
+    const FlatNode* RESTRICT nodes = g_flatTree.nodes;
+    const FlatQuad* RESTRICT quads = g_flatTree.quads;
+    const int32_t nNodes = g_flatTree.nNodes;
+
+    int32_t stackSkip[128];
+    int stackMask[128];
+    int top = 0;
+
+    int32_t idx = 0;
+    int activeMask = 0xFF;
+    int skipSelfMask = 0;
+
+    while (idx < nNodes)
+    {
+        while (top > 0 && idx >= stackSkip[top - 1])
+        {
+            activeMask = stackMask[--top];
+        }
+
+        const FlatNode* q = &nodes[idx];
+        const __m512d vdx = _mm512_sub_pd(_mm512_set1_pd(q->x), vpx);
+        const __m512d vdy = _mm512_sub_pd(_mm512_set1_pd(q->y), vpy);
+        const __m512d vdz = _mm512_sub_pd(_mm512_set1_pd(q->z), vpz);
+        const __m512d vdrSq = _mm512_add_pd(
+            _mm512_add_pd(_mm512_mul_pd(vdx, vdx), _mm512_mul_pd(vdy, vdy)),
+            _mm512_mul_pd(vdz, vdz));
+
+        if (q->type != 0) /* leaf body */
+        {
+            const int32_t bIdx = q->bodyIdx;
+            int selfMask = 0;
+            for (int lane = 0; lane < 8; ++lane)
+            {
+                if (mw_unlikely(bIdx == bodyIds[lane]))
+                    selfMask |= (1 << lane);
+            }
+
+            skipSelfMask |= (activeMask & selfMask);
+            const int evalMask = activeMask & ~selfMask;
+            if (mw_likely(evalMask != 0))
+            {
+                const __mmask8 kmask = (__mmask8) evalMask;
+                const __m512d veps = (q->type > 0) ? vepsBaryon : vepsDM;
+                const __m512d vdrSqSoft = _mm512_mask_blend_pd(kmask, vone, _mm512_add_pd(vdrSq, veps));
+                const __m512d vdrab = _mm512_sqrt_pd(vdrSqSoft);
+                const __m512d vphii = _mm512_div_pd(_mm512_set1_pd(q->mass), vdrab);
+                const __m512d vmor3 = _mm512_div_pd(vphii, vdrSqSoft);
+
+                vax = _mm512_mask_blend_pd(kmask, vax, _mm512_add_pd(vax, _mm512_mul_pd(vmor3, vdx)));
+                vay = _mm512_mask_blend_pd(kmask, vay, _mm512_add_pd(vay, _mm512_mul_pd(vmor3, vdy)));
+                vaz = _mm512_mask_blend_pd(kmask, vaz, _mm512_add_pd(vaz, _mm512_mul_pd(vmor3, vdz)));
+            }
+
+            ++idx;
+        }
+        else /* internal cell */
+        {
+            const __m512d vrcrit2 = _mm512_set1_pd(q->rcrit2);
+            const int geMask = (int) _mm512_cmp_pd_mask(vdrSq, vrcrit2, _CMP_GE_OQ);
+            const int acceptMask = activeMask & geMask;
+            const int descendMask = activeMask & ~geMask;
+
+            if (acceptMask != 0)
+            {
+                const __mmask8 kmask = (__mmask8) acceptMask;
+                const __m512d vdrSqSoft = _mm512_mask_blend_pd(kmask, vone, _mm512_add_pd(vdrSq, vepsCell));
+                const __m512d vdrab = _mm512_sqrt_pd(vdrSqSoft);
+                const __m512d vphii = _mm512_div_pd(_mm512_set1_pd(q->mass), vdrab);
+                const __m512d vmor3 = _mm512_div_pd(vphii, vdrSqSoft);
+
+                __m512d nax = _mm512_add_pd(vax, _mm512_mul_pd(vmor3, vdx));
+                __m512d nay = _mm512_add_pd(vay, _mm512_mul_pd(vmor3, vdy));
+                __m512d naz = _mm512_add_pd(vaz, _mm512_mul_pd(vmor3, vdz));
+
+                if (useQuad && q->quadIdx >= 0)
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m512d vqxx = _mm512_set1_pd(fq->xx);
+                    const __m512d vqxy = _mm512_set1_pd(fq->xy);
+                    const __m512d vqxz = _mm512_set1_pd(fq->xz);
+                    const __m512d vqyy = _mm512_set1_pd(fq->yy);
+                    const __m512d vqyz = _mm512_set1_pd(fq->yz);
+                    const __m512d vqzz = _mm512_set1_pd(fq->zz);
+
+                    const __m512d vqdrx = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxx, vdx), _mm512_mul_pd(vqxy, vdy)),
+                        _mm512_mul_pd(vqxz, vdz));
+                    const __m512d vqdry = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxy, vdx), _mm512_mul_pd(vqyy, vdy)),
+                        _mm512_mul_pd(vqyz, vdz));
+                    const __m512d vqdrz = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxz, vdx), _mm512_mul_pd(vqyz, vdy)),
+                        _mm512_mul_pd(vqzz, vdz));
+
+                    const __m512d vdrQdr = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqdrx, vdx), _mm512_mul_pd(vqdry, vdy)),
+                        _mm512_mul_pd(vqdrz, vdz));
+
+                    const __m512d vdr5 = _mm512_mul_pd(_mm512_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m512d vdr5inv = _mm512_div_pd(vone, vdr5);
+                    const __m512d vphiQ = _mm512_div_pd(
+                        _mm512_mul_pd(v2p5, _mm512_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm512_add_pd(nax, _mm512_mul_pd(vphiQ, vdx));
+                    nay = _mm512_add_pd(nay, _mm512_mul_pd(vphiQ, vdy));
+                    naz = _mm512_add_pd(naz, _mm512_mul_pd(vphiQ, vdz));
+
+                    nax = _mm512_sub_pd(nax, _mm512_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm512_sub_pd(nay, _mm512_mul_pd(vdr5inv, vqdry));
+                    naz = _mm512_sub_pd(naz, _mm512_mul_pd(vdr5inv, vqdrz));
+                }
+
+                vax = _mm512_mask_blend_pd(kmask, vax, nax);
+                vay = _mm512_mask_blend_pd(kmask, vay, nay);
+                vaz = _mm512_mask_blend_pd(kmask, vaz, naz);
+            }
+
+            if (descendMask == 0)
+            {
+                idx = q->nextIdx;
+            }
+            else if (acceptMask == 0)
+            {
+                ++idx;
+            }
+            else
+            {
+                stackSkip[top] = q->nextIdx;
+                stackMask[top] = activeMask;
+                ++top;
+                activeMask = descendMask;
+                ++idx;
+            }
+        }
+    }
+
+    if (mw_unlikely(skipSelfMask != 0xFF))
+    {
+        for (int k = 0; k < 8; ++k)
+        {
+            if (!(skipSelfMask & (1 << k)))
+                nbReportTreeIncest(ctx, st);
+        }
+    }
+
+    {
+        NB_ALIGN64 double axOut[8], ayOut[8], azOut[8];
+        _mm512_store_pd(axOut, vax);
+        _mm512_store_pd(ayOut, vay);
+        _mm512_store_pd(azOut, vaz);
+        for (int k = 0; k < 8; ++k)
+        {
+            outAcc[k].x = axOut[k];
+            outAcc[k].y = ayOut[k];
+            outAcc[k].z = azOut[k];
+            outAcc[k].w = 0.0;
+        }
+    }
+}
+#endif /* NB_HAVE_AVX512_KERNEL */
 #endif /* NB_HAVE_AVX2_KERNEL */
 
 #if defined(_WIN32) && DOUBLEPREC
@@ -780,8 +1101,11 @@ int nbOclProfileEnabled(void)
 {
     if (mw_unlikely(!g_oclProf.checked))
     {
-        const char* env = getenv("NBODY_OCL_PROFILE");
-        g_oclProf.enabled = (env != NULL && env[0] == '1' && env[1] == '\0');
+        const char* env  = getenv("NBODY_OCL_PROFILE");
+        const char* env2 = getenv("NBODY_OCL_STATS");
+        g_oclProf.enabled =
+            (env  != NULL && env[0]  == '1' && env[1]  == '\0') ||
+            (env2 != NULL && env2[0] == '1' && env2[1] == '\0');
         g_oclProf.checked = 1;
     }
     return g_oclProf.enabled;
@@ -1128,6 +1452,10 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 
     const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
 
+#if NB_HAVE_AVX2_KERNEL && !defined(_OPENMP)
+    nbLogCpuSimdIfRequested();
+#endif
+
 #if defined(_WIN32) && DOUBLEPREC
     if (nbTryMapForceBodyOcl(ctx, st, bodies, accels, dfsOrder,
                              barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2))
@@ -1137,7 +1465,9 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 #endif
 
 #if NB_HAVE_AVX2_KERNEL && !defined(_OPENMP)
+    nbLogCpuSimdIfRequested();
     if (dfsOrder != NULL &&
+        g_activeCpuSimd != NB_SIMD_SCALAR &&
         (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT ||
          ctx->potentialType == EXTERNAL_POTENTIAL_NONE))
     {
@@ -1165,36 +1495,73 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
             }
             else
             {
-                for (; k + 3 < chunkEnd; k += 4)
+#if NB_HAVE_AVX512_KERNEL
+                if (g_activeCpuSimd == NB_SIMD_AVX512)
                 {
-                    const int32_t i0 = dfsOrder[k];
-                    const int32_t i1 = dfsOrder[k + 1];
-                    const int32_t i2 = dfsOrder[k + 2];
-                    const int32_t i3 = dfsOrder[k + 3];
-                    const Body* b0 = &bodies[i0];
-                    const Body* b1 = &bodies[i1];
-                    const Body* b2 = &bodies[i2];
-                    const Body* b3 = &bodies[i3];
-                    mwvector a4[4];
-
-                    nbGravity4(ctx, st, b0, b1, b2, b3, i0, i1, i2, i3, a4);
-
-                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    for (; k + 7 < chunkEnd; k += 8)
                     {
-                        mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
-                        mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
-                        mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
-                        mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
-                        mw_incaddv(a4[0], e0);
-                        mw_incaddv(a4[1], e1);
-                        mw_incaddv(a4[2], e2);
-                        mw_incaddv(a4[3], e3);
-                    }
+                        int32_t ids[8];
+                        const Body* bs[8];
+                        mwvector a8[8];
+                        for (int lane = 0; lane < 8; ++lane)
+                        {
+                            ids[lane] = dfsOrder[k + lane];
+                            bs[lane] = &bodies[ids[lane]];
+                        }
 
-                    accels[i0] = a4[0];
-                    accels[i1] = a4[1];
-                    accels[i2] = a4[2];
-                    accels[i3] = a4[3];
+                        nbGravity8(ctx, st, bs, ids, a8);
+
+                        if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                        {
+                            for (int lane = 0; lane < 8; ++lane)
+                            {
+                                mwvector e = mw_addv(
+                                    nbExtAcceleration(&ctx->pot, Pos(bs[lane]), barTime),
+                                    LMCAcceleration(lmcfunction, Pos(bs[lane]), LMCx, lmcmass, lmcscale, lmcscale2));
+                                mw_incaddv(a8[lane], e);
+                            }
+                        }
+
+                        for (int lane = 0; lane < 8; ++lane)
+                        {
+                            accels[ids[lane]] = a8[lane];
+                        }
+                    }
+                }
+#endif
+                if (g_hwAvx2)
+                {
+                    for (; k + 3 < chunkEnd; k += 4)
+                    {
+                        const int32_t i0 = dfsOrder[k];
+                        const int32_t i1 = dfsOrder[k + 1];
+                        const int32_t i2 = dfsOrder[k + 2];
+                        const int32_t i3 = dfsOrder[k + 3];
+                        const Body* b0 = &bodies[i0];
+                        const Body* b1 = &bodies[i1];
+                        const Body* b2 = &bodies[i2];
+                        const Body* b3 = &bodies[i3];
+                        mwvector a4[4];
+
+                        nbGravity4(ctx, st, b0, b1, b2, b3, i0, i1, i2, i3, a4);
+
+                        if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                        {
+                            mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
+                            mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
+                            mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
+                            mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
+                            mw_incaddv(a4[0], e0);
+                            mw_incaddv(a4[1], e1);
+                            mw_incaddv(a4[2], e2);
+                            mw_incaddv(a4[3], e3);
+                        }
+
+                        accels[i0] = a4[0];
+                        accels[i1] = a4[1];
+                        accels[i2] = a4[2];
+                        accels[i3] = a4[3];
+                    }
                 }
 
                 for (; k < chunkEnd; ++k)
