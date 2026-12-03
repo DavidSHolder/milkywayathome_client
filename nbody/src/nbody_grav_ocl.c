@@ -113,6 +113,7 @@ typedef struct _cl_event*         cl_event;
 #define CL_DEVICE_VERSION             0x102Fu
 #define CL_DEVICE_EXTENSIONS          0x1030u
 #define CL_DEVICE_DOUBLE_FP_CONFIG    0x1032u
+#define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035u
 
 /* Device FP Config Bits */
 #define CL_FP_INF_NAN          ((cl_device_fp_config)(1ULL << 1))
@@ -235,9 +236,10 @@ typedef cl_int (CL_API_CALL *PFN_clFinish)(cl_command_queue command_queue);
  * Backend Constants & Internal State
  * ============================================================================ */
 
-#define NB_OCL_KERNEL_NAME     "nbGravity_flat"
-#define NB_OCL_BUILD_OPTIONS   "-cl-std=CL2.0"
-#define NB_OCL_LOCAL_SIZE      ((size_t)64u)
+#define NB_OCL_KERNEL_NAME        "nbGravity_flat"
+#define NB_OCL_BUILD_OPTIONS_AMD  "-cl-std=CL2.0"
+#define NB_OCL_BUILD_OPTIONS_STD  "-cl-std=CL1.2"
+#define NB_OCL_LOCAL_SIZE         ((size_t)64u)
 #define NB_OCL_MIN_BUF_BYTES   ((size_t)64u)
 #define NB_OCL_AMD_VENDOR_ID   0x1002u
 
@@ -307,6 +309,7 @@ typedef struct OclGpuCandidate {
     cl_ulong       globalMemBytes;
     size_t         maxWorkGroupSize;
     int            isAmd;
+    int            isDiscrete;
     int            fp64Ok;
     char           name[256];
     char           vendor[128];
@@ -583,16 +586,75 @@ static int parseNonNegInt(const char* s, int* outVal)
     return 0;
 }
 
+#define NB_OCL_IGPU_POLICY_OFF   0
+#define NB_OCL_IGPU_POLICY_ON    1
+#define NB_OCL_IGPU_POLICY_AUTO  2
+#define NB_OCL_MIN_AUTO_IGPU_CUS 4u
+
+static int equalsAsciiCaseInsensitive(const char* a, const char* b)
+{
+    if (!a || !b) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int parseAllowIgpuValue(const char* val, int* outPolicy)
+{
+    if (!val || val[0] == '\0' || !outPolicy) {
+        return -1;
+    }
+    if (equalsAsciiCaseInsensitive(val, "auto")) {
+        *outPolicy = NB_OCL_IGPU_POLICY_AUTO;
+        return 0;
+    }
+    if (strcmp(val, "0") == 0 ||
+        equalsAsciiCaseInsensitive(val, "off") ||
+        equalsAsciiCaseInsensitive(val, "false") ||
+        equalsAsciiCaseInsensitive(val, "no")) {
+        *outPolicy = NB_OCL_IGPU_POLICY_OFF;
+        return 0;
+    }
+    if (strcmp(val, "1") == 0 ||
+        equalsAsciiCaseInsensitive(val, "on") ||
+        equalsAsciiCaseInsensitive(val, "true") ||
+        equalsAsciiCaseInsensitive(val, "yes")) {
+        *outPolicy = NB_OCL_IGPU_POLICY_ON;
+        return 0;
+    }
+    return -1;
+}
+
+static int isOclVerboseLogEnabled(void)
+{
+    const char* s = getenv("NBODY_OCL_STATS");
+    const char* v = getenv("NBODY_OCL_VERIFY");
+    const char* p = getenv("NBODY_OCL_PROFILE");
+    return (s && s[0] != '\0' && strcmp(s, "0") != 0) ||
+           (v && v[0] != '\0' && strcmp(v, "0") != 0) ||
+           (p && p[0] != '\0' && strcmp(p, "0") != 0);
+}
+
 static int compareGpuCandidatesDesc(const OclGpuCandidate* a, const OclGpuCandidate* b)
 {
     if (a->fp64Ok != b->fp64Ok) {
         return b->fp64Ok - a->fp64Ok;
     }
-    if (a->isAmd != b->isAmd) {
-        return b->isAmd - a->isAmd;
+    if (a->isDiscrete != b->isDiscrete) {
+        return b->isDiscrete - a->isDiscrete;
     }
     if (a->computeUnits != b->computeUnits) {
         return (b->computeUnits > a->computeUnits) ? 1 : -1;
+    }
+    if (a->isAmd != b->isAmd) {
+        return b->isAmd - a->isAmd;
     }
     if (a->globalMemBytes != b->globalMemBytes) {
         return (b->globalMemBytes > a->globalMemBytes) ? 1 : -1;
@@ -601,10 +663,16 @@ static int compareGpuCandidatesDesc(const OclGpuCandidate* a, const OclGpuCandid
 }
 
 /*
- * If explicitDevIdx >= 0: selects the explicitDevIdx-th sorted FP64 GPU (for slot pool: 0=highest-CU, 1=second).
- * If explicitDevIdx < 0: checks NBODY_OCL_DEVICE (raw index), else picks best FP64 AMD GPU.
+ * If explicitDevIdx >= 0: selects the explicitDevIdx-th policy-filtered sorted FP64 GPU
+ *   (for slot pool: 0 = highest-ranked eligible GPU, 1 = second).
+ * If explicitDevIdx < 0: checks NBODY_OCL_DEVICE (raw index, bypassing iGPU policy),
+ *   else picks the highest-ranked policy-eligible FP64 GPU.
  */
-static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandidate* outChosen)
+static int selectGpuDeviceEx(
+    const OclApi*    api,
+    int              explicitDevIdx,
+    int              allowIgpuPolicy,
+    OclGpuCandidate* outChosen)
 {
     cl_uint nPlatforms = 0;
     cl_int err = api->clGetPlatformIDs(0, NULL, &nPlatforms);
@@ -690,6 +758,14 @@ static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandid
             c->isAmd = (c->vendorId == NB_OCL_AMD_VENDOR_ID) ||
                        containsAsciiCaseInsensitive(c->vendor, "AMD") ||
                        containsAsciiCaseInsensitive(c->vendor, "Advanced Micro Devices");
+            cl_bool unifiedMem = CL_FALSE;
+            if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
+                                     sizeof(unifiedMem), &unifiedMem, NULL) == CL_SUCCESS &&
+                unifiedMem == CL_TRUE) {
+                c->isDiscrete = 0;
+            } else {
+                c->isDiscrete = 1;
+            }
             c->fp64Ok = checkDeviceFp64(api, devs[d]);
         }
 
@@ -704,25 +780,8 @@ static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandid
         return -1;
     }
 
-    int chosenIdx = -1;
-    if (explicitDevIdx >= 0) {
-        /* Sort deterministically: FP64 AMD GPUs highest-CU first (gpu0 = XTX, gpu1 = 9060 XT). */
-        for (size_t i = 0; i < nGpus; ++i) {
-            for (size_t j = i + 1; j < nGpus; ++j) {
-                if (compareGpuCandidatesDesc(&gpus[j], &gpus[i]) < 0) {
-                    OclGpuCandidate tmp = gpus[i];
-                    gpus[i] = gpus[j];
-                    gpus[j] = tmp;
-                }
-            }
-        }
-        if ((size_t)explicitDevIdx < nGpus && gpus[explicitDevIdx].fp64Ok) {
-            chosenIdx = explicitDevIdx;
-        } else {
-            free(gpus);
-            return -1;
-        }
-    } else {
+    /* Manual NBODY_OCL_DEVICE=<idx> override bypasses iGPU policy so testers can force any FP64 GPU. */
+    if (explicitDevIdx < 0) {
         const char* envDev = getenv("NBODY_OCL_DEVICE");
         if (envDev && envDev[0] != '\0') {
             int reqIdx = -1;
@@ -741,46 +800,109 @@ static int selectGpuDeviceEx(const OclApi* api, int explicitDevIdx, OclGpuCandid
                 free(gpus);
                 return -1;
             }
-            chosenIdx = reqIdx;
-        } else {
-            /* Prefer FP64-capable AMD GPU with highest CU count (e.g., RX 7900 XTX > RX 9060 XT). */
-            for (size_t i = 0; i < nGpus; ++i) {
-                if (!gpus[i].fp64Ok || !gpus[i].isAmd) {
-                    continue;
-                }
-                if (chosenIdx < 0 ||
-                    gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
-                    (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
-                     gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
-                    chosenIdx = (int)i;
-                }
-            }
-            /* Fallback to any FP64-capable GPU if no AMD FP64 GPU is present. */
-            if (chosenIdx < 0) {
-                for (size_t i = 0; i < nGpus; ++i) {
-                    if (!gpus[i].fp64Ok) {
-                        continue;
-                    }
-                    if (chosenIdx < 0 ||
-                        gpus[i].computeUnits > gpus[chosenIdx].computeUnits ||
-                        (gpus[i].computeUnits == gpus[chosenIdx].computeUnits &&
-                         gpus[i].globalMemBytes > gpus[chosenIdx].globalMemBytes)) {
-                        chosenIdx = (int)i;
-                    }
-                }
-            }
+            *outChosen = gpus[reqIdx];
+            free(gpus);
+            return 0;
         }
     }
 
-    if (chosenIdx < 0) {
-        fprintf(stderr,
-                "[nbody_ocl] No OpenCL GPU with IEEE-754 FP64 support "
-                "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN) found.\n");
+    /*
+     * Vendor-agnostic integrated GPU policy (CL_DEVICE_HOST_UNIFIED_MEMORY + CL_DEVICE_MAX_COMPUTE_UNITS):
+     *   allow_igpu=0    : exclude all integrated GPUs.
+     *   allow_igpu=auto : exclude integrated GPUs if any discrete FP64 GPU exists;
+     *                     otherwise keep integrated FP64 GPUs with >= 4 CUs.
+     *   allow_igpu=1    : keep all FP64 integrated GPUs ranked after discrete GPUs.
+     */
+    int hasDiscreteFp64 = 0;
+    for (size_t i = 0; i < nGpus; ++i) {
+        if (gpus[i].fp64Ok && gpus[i].isDiscrete) {
+            hasDiscreteFp64 = 1;
+            break;
+        }
+    }
+
+    static int s_loggedIgpuSkip = 0;
+    const int logSkip = isOclVerboseLogEnabled() && !s_loggedIgpuSkip;
+    int didLogSkip = 0;
+
+    size_t nEligible = 0;
+    for (size_t i = 0; i < nGpus; ++i) {
+        if (!gpus[i].fp64Ok) {
+            continue;
+        }
+        const int isIntegrated = (gpus[i].isDiscrete == 0);
+        if (isIntegrated) {
+            if (allowIgpuPolicy == NB_OCL_IGPU_POLICY_OFF) {
+                if (logSkip) {
+                    fprintf(stderr,
+                            "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): allow_igpu=0.\n",
+                            gpus[i].name, (unsigned)gpus[i].computeUnits);
+                    didLogSkip = 1;
+                }
+                continue;
+            }
+            if (allowIgpuPolicy == NB_OCL_IGPU_POLICY_AUTO) {
+                if (hasDiscreteFp64) {
+                    if (logSkip) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): "
+                                "discrete FP64 GPU present (allow_igpu=auto).\n",
+                                gpus[i].name, (unsigned)gpus[i].computeUnits);
+                        didLogSkip = 1;
+                    }
+                    continue;
+                }
+                if (gpus[i].computeUnits < NB_OCL_MIN_AUTO_IGPU_CUS) {
+                    if (logSkip) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): "
+                                "below min_igpu_cus=%u (allow_igpu=auto).\n",
+                                gpus[i].name, (unsigned)gpus[i].computeUnits,
+                                (unsigned)NB_OCL_MIN_AUTO_IGPU_CUS);
+                        didLogSkip = 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        gpus[nEligible++] = gpus[i];
+    }
+    if (didLogSkip) {
+        s_loggedIgpuSkip = 1;
+    }
+
+    if (nEligible == 0) {
+        if (explicitDevIdx < 0) {
+            fprintf(stderr,
+                    "[nbody_ocl] No eligible OpenCL GPU with IEEE-754 FP64 support "
+                    "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN) found.\n");
+        }
         free(gpus);
         return -1;
     }
 
-    *outChosen = gpus[chosenIdx];
+    /* Sort eligible FP64 GPUs: discrete first, then highest CUs, then AMD tie-break, then VRAM. */
+    for (size_t i = 0; i < nEligible; ++i) {
+        for (size_t j = i + 1; j < nEligible; ++j) {
+            if (compareGpuCandidatesDesc(&gpus[j], &gpus[i]) < 0) {
+                OclGpuCandidate tmp = gpus[i];
+                gpus[i] = gpus[j];
+                gpus[j] = tmp;
+            }
+        }
+    }
+
+    if (explicitDevIdx >= 0) {
+        if ((size_t)explicitDevIdx < nEligible) {
+            *outChosen = gpus[explicitDevIdx];
+            free(gpus);
+            return 0;
+        }
+        free(gpus);
+        return -1;
+    }
+
+    *outChosen = gpus[0];
     free(gpus);
     return 0;
 }
@@ -1060,7 +1182,7 @@ static cl_program tryLoadCachedProgram(
         return NULL;
     }
 
-    err = api->clBuildProgram(prog, 1u, &device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+    err = api->clBuildProgram(prog, 1u, &device, NULL, NULL, NULL);
     if (err != CL_SUCCESS) {
         (void)api->clReleaseProgram(prog);
         return NULL;
@@ -1077,6 +1199,9 @@ static void dumpProgramBinaryIfRequested(
     const char* dumpPath = getenv("NBODY_OCL_DUMP_BIN");
     if (!dumpPath || dumpPath[0] == '\0') {
         return;
+    }
+    if (dumpPath[0] == '1' && dumpPath[1] == '\0') {
+        dumpPath = "nbGravity_flat.bin";
     }
 
     unsigned char* binBytes = NULL;
@@ -1117,6 +1242,7 @@ typedef struct OclSlotConfig {
     int  gpuSlots[NB_OCL_MAX_MANAGED_GPUS];
     int  feederPCores;
     int  cpuECores;
+    int  allowIgpu;
     char sourcePath[MAX_PATH];
 } OclSlotConfig;
 
@@ -1148,7 +1274,7 @@ typedef struct OclSlotState {
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
 
 static int lowestBitIndex(DWORD_PTR mask)
 {
@@ -1391,6 +1517,7 @@ static void loadSlotConfig(OclSlotConfig* cfg)
     cfg->gpuSlots[1] = 2;
     cfg->feederPCores = 1;
     cfg->cpuECores = 1;
+    cfg->allowIgpu = NB_OCL_IGPU_POLICY_AUTO;
     cfg->sourcePath[0] = '\0';
 
     const char* envCfg = getenv("NBODY_OCL_CONFIG");
@@ -1410,38 +1537,63 @@ static void loadSlotConfig(OclSlotConfig* cfg)
             break;
         }
     }
-    if (!fp) {
-        return;
+    if (fp) {
+        char line[256];
+        while (fgets(line, (int)sizeof(line), fp) != NULL) {
+            char* p = trimAscii(line);
+            if (*p == '\0' || *p == '#' || *p == ';') {
+                continue;
+            }
+            char* eq = strchr(p, '=');
+            if (!eq) {
+                continue;
+            }
+            *eq = '\0';
+            char* key = trimAscii(p);
+            char* val = trimAscii(eq + 1);
+            if (strcmp(key, "allow_igpu") == 0) {
+                int pol = NB_OCL_IGPU_POLICY_AUTO;
+                if (parseAllowIgpuValue(val, &pol) == 0) {
+                    cfg->allowIgpu = pol;
+                }
+                continue;
+            }
+            int iv = 0;
+            if (parseNonNegInt(val, &iv) != 0) {
+                continue;
+            }
+            if (strcmp(key, "gpu0") == 0) {
+                cfg->gpuSlots[0] = (iv > 32) ? 32 : iv;
+            } else if (strcmp(key, "gpu1") == 0) {
+                cfg->gpuSlots[1] = (iv > 32) ? 32 : iv;
+            } else if (strcmp(key, "feeder_pcores") == 0) {
+                cfg->feederPCores = (iv != 0) ? 1 : 0;
+            } else if (strcmp(key, "cpu_ecores") == 0) {
+                cfg->cpuECores = (iv != 0) ? 1 : 0;
+            }
+        }
+        fclose(fp);
     }
 
-    char line[256];
-    while (fgets(line, (int)sizeof(line), fp) != NULL) {
-        char* p = trimAscii(line);
-        if (*p == '\0' || *p == '#' || *p == ';') {
-            continue;
-        }
-        char* eq = strchr(p, '=');
-        if (!eq) {
-            continue;
-        }
-        *eq = '\0';
-        char* key = trimAscii(p);
-        char* val = trimAscii(eq + 1);
-        int iv = 0;
-        if (parseNonNegInt(val, &iv) != 0) {
-            continue;
-        }
-        if (strcmp(key, "gpu0") == 0) {
-            cfg->gpuSlots[0] = (iv > 32) ? 32 : iv;
-        } else if (strcmp(key, "gpu1") == 0) {
-            cfg->gpuSlots[1] = (iv > 32) ? 32 : iv;
-        } else if (strcmp(key, "feeder_pcores") == 0) {
-            cfg->feederPCores = (iv != 0) ? 1 : 0;
-        } else if (strcmp(key, "cpu_ecores") == 0) {
-            cfg->cpuECores = (iv != 0) ? 1 : 0;
+    const char* envAllowIgpu = getenv("NBODY_OCL_ALLOW_IGPU");
+    if (envAllowIgpu && envAllowIgpu[0] != '\0') {
+        int pol = NB_OCL_IGPU_POLICY_AUTO;
+        if (parseAllowIgpuValue(envAllowIgpu, &pol) == 0) {
+            cfg->allowIgpu = pol;
         }
     }
-    fclose(fp);
+}
+
+static int getEffectiveAllowIgpuPolicy(void)
+{
+    const char* envAllowIgpu = getenv("NBODY_OCL_ALLOW_IGPU");
+    if (envAllowIgpu && envAllowIgpu[0] != '\0') {
+        int pol = NB_OCL_IGPU_POLICY_AUTO;
+        if (parseAllowIgpuValue(envAllowIgpu, &pol) == 0) {
+            return pol;
+        }
+    }
+    return g_slot.cachedCfg.allowIgpu;
 }
 
 static void releaseHeldSlotMutex(void)
@@ -1595,7 +1747,7 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 
     OclGpuCandidate chosen;
     memset(&chosen, 0, sizeof(chosen));
-    if (selectGpuDeviceEx(&g_ocl.api, explicitDevIdx, &chosen) != 0) {
+    if (selectGpuDeviceEx(&g_ocl.api, explicitDevIdx, getEffectiveAllowIgpuPolicy(), &chosen) != 0) {
         oclReleaseRuntimeOnly();
         return -1;
     }
@@ -1670,11 +1822,12 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         }
 
         /*
-         * Strict IEEE-754 build flags: -cl-std=CL2.0 ONLY.
+         * Strict IEEE-754 build flags: -cl-std=CL2.0 on AMD, -cl-std=CL1.2 on non-AMD (NVIDIA/Intel).
          * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
          */
+        const char* buildOpts = chosen.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD;
         err = g_ocl.api.clBuildProgram(
-            g_ocl.program, 1u, &g_ocl.device, NB_OCL_BUILD_OPTIONS, NULL, NULL);
+            g_ocl.program, 1u, &g_ocl.device, buildOpts, NULL, NULL);
         printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
         if (err != CL_SUCCESS) {
             oclReleaseRuntimeOnly();
@@ -1737,6 +1890,9 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
         const char* envDev = getenv("NBODY_OCL_DEVICE");
         if (envDev && envDev[0] != '\0') {
             g_slot.manualMode = 1;
+            if (strcmp(envDev, "-1") == 0) {
+                return 0;
+            }
             if (nbOclInitOnDevice(kernelSource, -1) == 0) {
                 atexit(nbOclShutdown);
                 return 1;
