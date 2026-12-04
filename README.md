@@ -9,6 +9,31 @@
 - **Source Branches:** [`v1.96-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.96-ocl-simd) (N-Body v1.96, default) · [`v1.97-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.97-ocl-simd) (N-Body Orbit Fitting v1.97, current branch)
 - **Support & Feedback:** Please report any issues or cross-hardware `test_report.txt` results in [this fork's Issues](https://github.com/DavidSHolder/milkywayathome_client/issues) rather than official MilkyWay@home support threads.
 
+### Quick Install (Windows x64 BOINC)
+
+1. **Download a kit** from the [Latest Release](https://github.com/DavidSHolder/milkywayathome_client/releases/latest) and extract it:
+   - **`milkyway_nbody_win64_ocl_kit.zip`** — Unified OpenCL FP64 GPU + runtime CPU SIMD (`AVX-512` / `AVX2` / `SSE2` automatic fallback).
+   - **`milkyway_nbody_win64_cpu_kit.zip`** — Pure CPU runtime SIMD only (zero OpenCL probing).
+   - **`milkyway_cross_hw_test_kit.zip`** — Optional standalone benchmark & exact-validation kit (no BOINC changes; just extract and run `run_test.bat`).
+2. **Drain existing stock tasks first:** In BOINC Manager, set MilkyWay@home to **No new tasks** and let queued stock workunits finish and report (installing `app_info.xml` while stock tasks are queued causes BOINC to discard them).
+3. **Exit BOINC completely:** *File → Exit BOINC* (check **Stop running tasks**).
+4. **Run the installer** from an Administrator PowerShell prompt inside the extracted kit folder (backs up existing files and verifies SHA-256 automatically):
+   ```powershell
+   # Unified GPU + CPU SIMD kit (v1.96 only):
+   powershell -ExecutionPolicy Bypass -File .\install_ocl.ps1
+
+   # Or install both v1.96 and v1.97 Orbit Fitting:
+   powershell -ExecutionPolicy Bypass -File .\install_ocl.ps1 -Include197
+
+   # (For the Pure CPU kit, use .\install_cpu.ps1 instead.)
+   ```
+5. **Restart BOINC Manager** and click **Allow new tasks**.
+6. **Optional live GPU toggle / uninstall:**
+   - Release GPUs without restarting BOINC (e.g., while gaming): `.\gpu_mode.ps1 gaming` (restore with `.\gpu_mode.ps1 crunch`).
+   - Uninstall and return to stock BOINC apps: exit BOINC and run `.\install_ocl.ps1 -Uninstall` (or `.\install_cpu.ps1 -Uninstall`).
+
+*Note: Prebuilt binaries are unsigned (Windows SmartScreen may prompt on first run). You can verify every `.exe` against `SHA256SUMS.txt` on the release page or compile from source using the exact GPL-3.0 instructions in [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md).*
+
 ---
 
 # Milkyway@Home Client
