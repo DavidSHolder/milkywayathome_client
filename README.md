@@ -1,3 +1,16 @@
+# MilkyWay@home N-Body — Unofficial Zero-FMA OpenCL & Runtime SIMD Fork
+
+> **Unofficial community fork** of [`Milkyway-at-home/milkywayathome_client`](https://github.com/Milkyway-at-home/milkywayathome_client) implementing **bit-identical (`0.0`-drift, `0`-FMA)** CPU runtime SIMD (`SSE2` / `AVX2` / `AVX-512`) and OpenCL GPU offload for MilkyWay@home N-Body **`v1.96`** (`milkyway_nbody`) and **`v1.97`** (`milkyway_nbody_orbit_fitting`), plus six upstream bugfixes.
+>
+> Originally started as a personal custom-app optimization project for a single machine, and published openly after uncovering broader CPU/GPU speedups and upstream bugs that may be useful to other volunteers and developers.
+
+- **Prebuilt Windows x64 Kits, Standalone Test Kit & 10-Page Technical Report (PDF):** [Latest Release (`v1.96-1.97-ocl-r1`)](https://github.com/DavidSHolder/milkywayathome_client/releases/latest)
+- **Fork Architecture, Three-Tier Portability Split & Exact Build Flags:** [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md)
+- **Source Branches:** [`v1.96-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.96-ocl-simd) (N-Body v1.96, default) · [`v1.97-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.97-ocl-simd) (N-Body Orbit Fitting v1.97, current branch)
+- **Support & Feedback:** Please report any issues or cross-hardware `test_report.txt` results in [this fork's Issues](https://github.com/DavidSHolder/milkywayathome_client/issues) rather than official MilkyWay@home support threads.
+
+---
+
 # Milkyway@Home Client
 
 [![Linux Build](https://travis-ci.org/Milkyway-at-home/milkywayathome_client.svg?branch=master)](https://travis-ci.org/Milkyway-at-home/milkywayathome_client)
