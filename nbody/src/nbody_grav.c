@@ -30,6 +30,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef _MSC_VER
   #include <malloc.h>
 #endif
@@ -41,6 +42,12 @@
   #else
     #define NB_AVX2_FUNC static inline
   #endif
+  #if defined(__GNUC__) && defined(__x86_64__)
+    #define NB_HAVE_AVX512_KERNEL 1
+    #define NB_AVX512_FUNC static __attribute__((noinline, target("avx512f,no-fma")))
+  #else
+    #define NB_HAVE_AVX512_KERNEL 0
+  #endif
   #include <immintrin.h>
   static inline double nb_sqrt_ieee(double x)
   {
@@ -49,13 +56,19 @@
   #ifdef _MSC_VER
     #include <intrin.h>
     #define NB_ALIGN32 __declspec(align(32))
+    #define NB_ALIGN64 __declspec(align(64))
     static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
     {
         __cpuidex(regs, leaf, subleaf);
     }
+    static inline uint64_t nb_xgetbv(unsigned int xcr)
+    {
+        return _xgetbv(xcr);
+    }
   #else
     #include <cpuid.h>
     #define NB_ALIGN32 __attribute__((aligned(32)))
+    #define NB_ALIGN64 __attribute__((aligned(64)))
     static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
     {
         unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -65,26 +78,124 @@
         regs[2] = (int) ecx;
         regs[3] = (int) edx;
     }
+    static inline uint64_t nb_xgetbv(unsigned int xcr)
+    {
+        unsigned int eax = 0, edx = 0;
+        __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(xcr));
+        return ((uint64_t) edx << 32) | (uint64_t) eax;
+    }
   #endif
 
-  static int g_hybridCpuChecked = 0;
-  static int g_isHybridCpu = 0;
-
-  static inline int nbIsRunningOnECore(void)
+  typedef enum
   {
-      if (mw_unlikely(!g_hybridCpuChecked))
+      NB_SIMD_SCALAR = 0,
+      NB_SIMD_AVX2   = 1,
+      NB_SIMD_AVX512 = 2
+  } NbCpuSimdMode;
+
+  typedef struct
+  {
+      int           initialized;
+      int           hasAvx2;
+      int           hasAvx512;
+      int           isHybrid;
+      NbCpuSimdMode activeMode;
+  } NbCpuSimdCaps;
+
+  static NbCpuSimdCaps g_cpuSimdCaps = { 0, 0, 0, 0, NB_SIMD_SCALAR };
+
+  static const char* nbCpuSimdModeName(NbCpuSimdMode m)
+  {
+      switch (m)
+      {
+          case NB_SIMD_AVX512: return "avx512";
+          case NB_SIMD_AVX2:   return "avx2";
+          case NB_SIMD_SCALAR:
+          default:             return "scalar";
+      }
+  }
+
+  static int nbSimdLogEnabled(void)
+  {
+      const char* s = getenv("NBODY_OCL_STATS");
+      const char* v = getenv("NBODY_OCL_VERIFY");
+      const char* p = getenv("NBODY_OCL_PROFILE");
+      return (s && s[0] != '\0' && strcmp(s, "0") != 0) ||
+             (v && v[0] != '\0' && strcmp(v, "0") != 0) ||
+             (p && p[0] != '\0' && strcmp(p, "0") != 0);
+  }
+
+  static const NbCpuSimdCaps* nbGetCpuSimdCaps(void)
+  {
+      if (mw_unlikely(!g_cpuSimdCaps.initialized))
       {
           int regs[4] = { 0, 0, 0, 0 };
           nb_cpuid(regs, 0, 0);
-          if (regs[0] >= 0x1A)
+          const int maxLeaf = regs[0];
+
+          int osXsave = 0;
+          if (maxLeaf >= 1)
+          {
+              nb_cpuid(regs, 1, 0);
+              /* CPUID.01H:ECX[bit 27] = OSXSAVE */
+              osXsave = ((regs[2] & (1 << 27)) != 0);
+          }
+
+          uint64_t xcr0 = 0;
+          if (osXsave)
+          {
+              xcr0 = nb_xgetbv(0u);
+          }
+          /* XCR0[1:2] = XMM + YMM state; XCR0[5:7] = opmask + ZMM_Hi256 + Hi16_ZMM */
+          const int osAvxOk    = ((xcr0 & 0x6ULL) == 0x6ULL);
+          const int osAvx512Ok = ((xcr0 & 0xE6ULL) == 0xE6ULL);
+
+          if (maxLeaf >= 7)
           {
               nb_cpuid(regs, 7, 0);
-              /* CPUID.(EAX=07H, ECX=0):EDX[bit 15] = Hybrid processor */
-              g_isHybridCpu = ((regs[3] & (1 << 15)) != 0);
+              /* EBX[bit 5] = AVX2, EBX[bit 16] = AVX512F, EDX[bit 15] = Hybrid */
+              g_cpuSimdCaps.hasAvx2   = osAvxOk && ((regs[1] & (1 << 5)) != 0);
+              g_cpuSimdCaps.hasAvx512 = NB_HAVE_AVX512_KERNEL && osAvx512Ok && ((regs[1] & (1 << 16)) != 0);
+              g_cpuSimdCaps.isHybrid  = (maxLeaf >= 0x1A) && ((regs[3] & (1 << 15)) != 0);
           }
-          g_hybridCpuChecked = 1;
+
+          if (g_cpuSimdCaps.hasAvx512)
+              g_cpuSimdCaps.activeMode = NB_SIMD_AVX512;
+          else if (g_cpuSimdCaps.hasAvx2)
+              g_cpuSimdCaps.activeMode = NB_SIMD_AVX2;
+          else
+              g_cpuSimdCaps.activeMode = NB_SIMD_SCALAR;
+
+          const char* envSimd = getenv("NBODY_CPU_SIMD");
+          if (envSimd && envSimd[0] != '\0')
+          {
+              if (strcmp(envSimd, "scalar") == 0)
+                  g_cpuSimdCaps.activeMode = NB_SIMD_SCALAR;
+              else if (strcmp(envSimd, "avx2") == 0 && g_cpuSimdCaps.hasAvx2)
+                  g_cpuSimdCaps.activeMode = NB_SIMD_AVX2;
+              else if (strcmp(envSimd, "avx512") == 0 && g_cpuSimdCaps.hasAvx512)
+                  g_cpuSimdCaps.activeMode = NB_SIMD_AVX512;
+          }
+
+          if (nbSimdLogEnabled())
+          {
+              fprintf(stderr,
+                      "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
+                      g_cpuSimdCaps.hasAvx512,
+                      g_cpuSimdCaps.hasAvx2,
+                      g_cpuSimdCaps.isHybrid,
+                      nbCpuSimdModeName(g_cpuSimdCaps.activeMode));
+          }
+
+          g_cpuSimdCaps.initialized = 1;
       }
-      if (!g_isHybridCpu)
+      return &g_cpuSimdCaps;
+  }
+
+  static inline int nbIsRunningOnECore(void)
+  {
+      const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
+      if (!caps->isHybrid)
           return 0;
 
       {
@@ -109,6 +220,9 @@
 
 #ifndef NB_HAVE_AVX2_KERNEL
   #define NB_HAVE_AVX2_KERNEL 0
+#endif
+#ifndef NB_HAVE_AVX512_KERNEL
+  #define NB_HAVE_AVX512_KERNEL 0
 #endif
 
 /*
@@ -713,9 +827,226 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
         }
     }
 }
+
+#if NB_HAVE_AVX512_KERNEL
+/*
+ * Gather-free 8-bodies-vs-1-node AVX-512F packet walk over the flattened DFS tree.
+ * Scoped strictly via target("avx512f,no-fma") so ZMM instructions exist ONLY in
+ * this function and zero FMA instructions are emitted. Every lane is bit-identical
+ * to scalar nbGravity and 4-wide nbGravity4.
+ */
+NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
+                               NBodyState* st,
+                               const Body* p[8],
+                               const int32_t bodyIds[8],
+                               mwvector outAcc[8])
+{
+    const __m512d vpx = _mm512_set_pd(
+        X(Pos(p[7])), X(Pos(p[6])), X(Pos(p[5])), X(Pos(p[4])),
+        X(Pos(p[3])), X(Pos(p[2])), X(Pos(p[1])), X(Pos(p[0])));
+    const __m512d vpy = _mm512_set_pd(
+        Y(Pos(p[7])), Y(Pos(p[6])), Y(Pos(p[5])), Y(Pos(p[4])),
+        Y(Pos(p[3])), Y(Pos(p[2])), Y(Pos(p[1])), Y(Pos(p[0])));
+    const __m512d vpz = _mm512_set_pd(
+        Z(Pos(p[7])), Z(Pos(p[6])), Z(Pos(p[5])), Z(Pos(p[4])),
+        Z(Pos(p[3])), Z(Pos(p[2])), Z(Pos(p[1])), Z(Pos(p[0])));
+
+    __m512d vax = _mm512_setzero_pd();
+    __m512d vay = _mm512_setzero_pd();
+    __m512d vaz = _mm512_setzero_pd();
+
+    const double eps0 = ctx->eps2[0];
+    const double eps1 = ctx->eps2[1];
+    const double eps2 = ctx->eps2[2];
+
+    const __m512d vepsCell = _mm512_set1_pd(eps1);
+    const __m512d vepsBaryon = _mm512_set_pd(
+        ((int) p[7]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[6]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[5]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[4]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[3]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[2]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[1]->bodynode.type == 1) ? eps0 : eps1,
+        ((int) p[0]->bodynode.type == 1) ? eps0 : eps1);
+    const __m512d vepsDM = _mm512_set_pd(
+        ((int) p[7]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[6]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[5]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[4]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[3]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[2]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[1]->bodynode.type == -1) ? eps2 : eps1,
+        ((int) p[0]->bodynode.type == -1) ? eps2 : eps1);
+
+    const __m512d vone = _mm512_set1_pd(1.0);
+    const __m512d v2p5 = _mm512_set1_pd(2.5);
+    const mwbool useQuad = ctx->useQuad;
+
+    const FlatNode* RESTRICT nodes = g_flatTree.nodes;
+    const FlatQuad* RESTRICT quads = g_flatTree.quads;
+    const int32_t nNodes = g_flatTree.nNodes;
+
+    int32_t stackSkip[128];
+    int stackMask[128];
+    int top = 0;
+
+    int32_t idx = 0;
+    int activeMask = 0xFF;
+    int skipSelfMask = 0;
+
+    while (idx < nNodes)
+    {
+        while (top > 0 && idx >= stackSkip[top - 1])
+        {
+            activeMask = stackMask[--top];
+        }
+
+        const FlatNode* q = &nodes[idx];
+        const __m512d vdx = _mm512_sub_pd(_mm512_set1_pd(q->x), vpx);
+        const __m512d vdy = _mm512_sub_pd(_mm512_set1_pd(q->y), vpy);
+        const __m512d vdz = _mm512_sub_pd(_mm512_set1_pd(q->z), vpz);
+        const __m512d vdrSq = _mm512_add_pd(
+            _mm512_add_pd(_mm512_mul_pd(vdx, vdx), _mm512_mul_pd(vdy, vdy)),
+            _mm512_mul_pd(vdz, vdz));
+
+        if (q->type != 0) /* leaf body */
+        {
+            const int32_t bIdx = q->bodyIdx;
+            int selfMask = 0;
+            for (int lane = 0; lane < 8; ++lane)
+            {
+                if (mw_unlikely(bIdx == bodyIds[lane]))
+                    selfMask |= (1 << lane);
+            }
+
+            skipSelfMask |= (activeMask & selfMask);
+            const int evalMask = activeMask & ~selfMask;
+            if (mw_likely(evalMask != 0))
+            {
+                const __mmask8 kmask = (__mmask8) evalMask;
+                const __m512d veps = (q->type > 0) ? vepsBaryon : vepsDM;
+                const __m512d vdrSqSoft = _mm512_mask_blend_pd(kmask, vone, _mm512_add_pd(vdrSq, veps));
+                const __m512d vdrab = _mm512_sqrt_pd(vdrSqSoft);
+                const __m512d vphii = _mm512_div_pd(_mm512_set1_pd(q->mass), vdrab);
+                const __m512d vmor3 = _mm512_div_pd(vphii, vdrSqSoft);
+
+                vax = _mm512_mask_blend_pd(kmask, vax, _mm512_add_pd(vax, _mm512_mul_pd(vmor3, vdx)));
+                vay = _mm512_mask_blend_pd(kmask, vay, _mm512_add_pd(vay, _mm512_mul_pd(vmor3, vdy)));
+                vaz = _mm512_mask_blend_pd(kmask, vaz, _mm512_add_pd(vaz, _mm512_mul_pd(vmor3, vdz)));
+            }
+
+            ++idx;
+        }
+        else /* internal cell */
+        {
+            const __m512d vrcrit2 = _mm512_set1_pd(q->rcrit2);
+            const int geMask = (int) _mm512_cmp_pd_mask(vdrSq, vrcrit2, _CMP_GE_OQ);
+            const int acceptMask = activeMask & geMask;
+            const int descendMask = activeMask & ~geMask;
+
+            if (acceptMask != 0)
+            {
+                const __mmask8 kmask = (__mmask8) acceptMask;
+                const __m512d vdrSqSoft = _mm512_mask_blend_pd(kmask, vone, _mm512_add_pd(vdrSq, vepsCell));
+                const __m512d vdrab = _mm512_sqrt_pd(vdrSqSoft);
+                const __m512d vphii = _mm512_div_pd(_mm512_set1_pd(q->mass), vdrab);
+                const __m512d vmor3 = _mm512_div_pd(vphii, vdrSqSoft);
+
+                __m512d nax = _mm512_add_pd(vax, _mm512_mul_pd(vmor3, vdx));
+                __m512d nay = _mm512_add_pd(vay, _mm512_mul_pd(vmor3, vdy));
+                __m512d naz = _mm512_add_pd(vaz, _mm512_mul_pd(vmor3, vdz));
+
+                if (useQuad && q->quadIdx >= 0)
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m512d vqxx = _mm512_set1_pd(fq->xx);
+                    const __m512d vqxy = _mm512_set1_pd(fq->xy);
+                    const __m512d vqxz = _mm512_set1_pd(fq->xz);
+                    const __m512d vqyy = _mm512_set1_pd(fq->yy);
+                    const __m512d vqyz = _mm512_set1_pd(fq->yz);
+                    const __m512d vqzz = _mm512_set1_pd(fq->zz);
+
+                    const __m512d vqdrx = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxx, vdx), _mm512_mul_pd(vqxy, vdy)),
+                        _mm512_mul_pd(vqxz, vdz));
+                    const __m512d vqdry = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxy, vdx), _mm512_mul_pd(vqyy, vdy)),
+                        _mm512_mul_pd(vqyz, vdz));
+                    const __m512d vqdrz = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqxz, vdx), _mm512_mul_pd(vqyz, vdy)),
+                        _mm512_mul_pd(vqzz, vdz));
+
+                    const __m512d vdrQdr = _mm512_add_pd(
+                        _mm512_add_pd(_mm512_mul_pd(vqdrx, vdx), _mm512_mul_pd(vqdry, vdy)),
+                        _mm512_mul_pd(vqdrz, vdz));
+
+                    const __m512d vdr5 = _mm512_mul_pd(_mm512_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m512d vdr5inv = _mm512_div_pd(vone, vdr5);
+                    const __m512d vphiQ = _mm512_div_pd(
+                        _mm512_mul_pd(v2p5, _mm512_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm512_add_pd(nax, _mm512_mul_pd(vphiQ, vdx));
+                    nay = _mm512_add_pd(nay, _mm512_mul_pd(vphiQ, vdy));
+                    naz = _mm512_add_pd(naz, _mm512_mul_pd(vphiQ, vdz));
+
+                    nax = _mm512_sub_pd(nax, _mm512_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm512_sub_pd(nay, _mm512_mul_pd(vdr5inv, vqdry));
+                    naz = _mm512_sub_pd(naz, _mm512_mul_pd(vdr5inv, vqdrz));
+                }
+
+                vax = _mm512_mask_blend_pd(kmask, vax, nax);
+                vay = _mm512_mask_blend_pd(kmask, vay, nay);
+                vaz = _mm512_mask_blend_pd(kmask, vaz, naz);
+            }
+
+            if (descendMask == 0)
+            {
+                idx = q->nextIdx;
+            }
+            else if (acceptMask == 0)
+            {
+                ++idx;
+            }
+            else
+            {
+                stackSkip[top] = q->nextIdx;
+                stackMask[top] = activeMask;
+                ++top;
+                activeMask = descendMask;
+                ++idx;
+            }
+        }
+    }
+
+    if (mw_unlikely(skipSelfMask != 0xFF))
+    {
+        for (int k = 0; k < 8; ++k)
+        {
+            if (!(skipSelfMask & (1 << k)))
+                nbReportTreeIncest(ctx, st);
+        }
+    }
+
+    {
+        NB_ALIGN64 double axOut[8], ayOut[8], azOut[8];
+        _mm512_store_pd(axOut, vax);
+        _mm512_store_pd(ayOut, vay);
+        _mm512_store_pd(azOut, vaz);
+        for (int k = 0; k < 8; ++k)
+        {
+            outAcc[k].x = axOut[k];
+            outAcc[k].y = ayOut[k];
+            outAcc[k].z = azOut[k];
+            outAcc[k].w = 0.0;
+        }
+    }
+}
+#endif /* NB_HAVE_AVX512_KERNEL */
 #endif /* NB_HAVE_AVX2_KERNEL */
 
-static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
+static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 {
     int i;
     const int nbody = st->nbody;  /* Prevent reload on each loop */
@@ -751,10 +1082,12 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
     const int32_t* RESTRICT dfsOrder = (g_flatTree.nDfsBodies == nbody) ? g_flatTree.dfsBodyOrder : NULL;
 
 #if NB_HAVE_AVX2_KERNEL && !defined(_OPENMP)
+    const NbCpuSimdCaps* simdCaps = nbGetCpuSimdCaps();
     if (dfsOrder != NULL &&
         (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT ||
          ctx->potentialType == EXTERNAL_POTENTIAL_NONE))
     {
+        const NbCpuSimdMode simdMode = simdCaps->activeMode;
         int k = 0;
         while (k < nbody)
         {
@@ -762,7 +1095,7 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
             if (chunkEnd > nbody)
                 chunkEnd = nbody;
 
-            if (nbIsRunningOnECore())
+            if (simdMode == NB_SIMD_SCALAR || nbIsRunningOnECore())
             {
                 for (; k < chunkEnd; ++k)
                 {
@@ -777,6 +1110,52 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
                     accels[i] = a;
                 }
             }
+#if NB_HAVE_AVX512_KERNEL
+            else if (simdMode == NB_SIMD_AVX512)
+            {
+                for (; k + 7 < chunkEnd; k += 8)
+                {
+                    int32_t idx8[8];
+                    const Body* b8[8];
+                    mwvector a8[8];
+
+                    for (int m = 0; m < 8; ++m)
+                    {
+                        idx8[m] = dfsOrder[k + m];
+                        b8[m] = &bodies[idx8[m]];
+                    }
+
+                    nbGravity8(ctx, st, b8, idx8, a8);
+
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        for (int m = 0; m < 8; ++m)
+                        {
+                            mwvector em = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b8[m]), barTime), LMCAcceleration(lmcfunction, Pos(b8[m]), LMCx, lmcmass, lmcscale, lmcscale2));
+                            mw_incaddv(a8[m], em);
+                        }
+                    }
+
+                    for (int m = 0; m < 8; ++m)
+                    {
+                        accels[idx8[m]] = a8[m];
+                    }
+                }
+
+                for (; k < chunkEnd; ++k)
+                {
+                    i = dfsOrder[k];
+                    b = &bodies[i];
+                    a = nbGravity(ctx, st, b);
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a, externAcc);
+                    }
+                    accels[i] = a;
+                }
+            }
+#endif
             else
             {
                 for (; k + 3 < chunkEnd; k += 4)
