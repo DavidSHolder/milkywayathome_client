@@ -17,20 +17,15 @@
    - **`milkyway_cross_hw_test_kit.zip`** — Optional standalone benchmark & exact-validation kit (no BOINC changes; just extract and run `run_test.bat`).
 2. **Drain existing stock tasks first:** In BOINC Manager, set MilkyWay@home to **No new tasks** and let queued stock workunits finish and report (installing `app_info.xml` while stock tasks are queued causes BOINC to discard them).
 3. **Exit BOINC completely:** *File → Exit BOINC* (check **Stop running tasks**).
-4. **Run the installer** from an Administrator PowerShell prompt inside the extracted kit folder (backs up existing files and verifies SHA-256 automatically):
-   ```powershell
-   # Unified GPU + CPU SIMD kit (v1.96 only):
-   powershell -ExecutionPolicy Bypass -File .\install_ocl.ps1
-
-   # Or install both v1.96 and v1.97 Orbit Fitting:
-   powershell -ExecutionPolicy Bypass -File .\install_ocl.ps1 -Include197
-
-   # (For the Pure CPU kit, use .\install_cpu.ps1 instead.)
-   ```
+4. **Run the 1-click installer:** Right-click **`install_ocl.bat`** (or **`install_cpu.bat`** for the Pure CPU kit) inside the extracted folder → **Run as administrator**, and pick:
+   - **`[1]`** Install `v1.96` only *(recommended default)*
+   - **`[2]`** Install both `v1.96` and `v1.97` Orbit Fitting
+   - **`[3]`** Uninstall *(restore stock BOINC apps)*
+   *(It backs up existing files and verifies every binary's SHA-256 automatically.)*
 5. **Restart BOINC Manager** and click **Allow new tasks**.
 6. **Optional live GPU toggle / uninstall:**
-   - Release GPUs without restarting BOINC (e.g., while gaming): `.\gpu_mode.ps1 gaming` (restore with `.\gpu_mode.ps1 crunch`).
-   - Uninstall and return to stock BOINC apps: exit BOINC and run `.\install_ocl.ps1 -Uninstall` (or `.\install_cpu.ps1 -Uninstall`).
+   - Release GPUs without restarting BOINC (e.g., while gaming): run `.\gpu_mode.ps1 gaming` (restore with `.\gpu_mode.ps1 crunch`).
+   - To uninstall later: exit BOINC, right-click `install_ocl.bat` (or `install_cpu.bat`) → **Run as administrator**, and pick **`[3]`**.
 
 *Note: Prebuilt binaries are unsigned (Windows SmartScreen may prompt on first run). You can verify every `.exe` against `SHA256SUMS.txt` on the release page or compile from source using the exact GPL-3.0 instructions in [`README_OCL.md`](README_OCL.md).*
 
