@@ -46,6 +46,9 @@ typedef char ocl_flat_quad_size_check[(sizeof(OclFlatQuad) == 48) ? 1 : -1];
  * Lane .w of outAcc4[selfIdx] encodes skipSelf (1.0 if self encountered,
  * 0.0 if tree incest occurred) without altering the 13-argument ABI.
  */
+#define NB_OCL_WG_SIZE   64
+#define NB_OCL_ILIST_CAP 32
+
 __kernel __attribute__((reqd_work_group_size(64, 1, 1)))
 void nbGravity_flat(
     __global const OclFlatNode* restrict flatNodes,
@@ -62,6 +65,8 @@ void nbGravity_flat(
     const int                            useQuad,
     __global double4*           restrict outAcc4)
 {
+    __local int ilist[NB_OCL_WG_SIZE * NB_OCL_ILIST_CAP];
+    const int lid = (int)get_local_id(0);
     const int gid = (int)get_global_id(0);
     if (gid >= nBodies) {
         return;
@@ -89,66 +94,82 @@ void nbGravity_flat(
 
     int idx = 0;
     while (idx < nNodes) {
-        __global const OclFlatNode* q = &flatNodes[idx];
+        /* Phase 1: decoupled lightweight tree walk fills per-lane LDS interaction list. */
+        int nList = 0;
+        while (idx < nNodes && nList < NB_OCL_ILIST_CAP) {
+            __global const OclFlatNode* q = &flatNodes[idx];
 
-        const double dx = q->x - px;
-        const double dy = q->y - py;
-        const double dz = q->z - pz;
-        double drSq = ((dx * dx) + (dy * dy)) + (dz * dz);
+            const double dx = q->x - px;
+            const double dy = q->y - py;
+            const double dz = q->z - pz;
+            const double drSq = ((dx * dx) + (dy * dy)) + (dz * dz);
 
-        if (drSq >= q->rcrit2) {
-            if (q->bodyIdx != selfIdx) {
-                const int eps2_val = q->type + ptype;
-                double eps2_use = eps1;
-                if (eps2_val == -2) {
-                    eps2_use = eps2;
-                } else if (eps2_val == 2) {
-                    eps2_use = eps0;
+            if (drSq >= q->rcrit2) {
+                if (q->bodyIdx != selfIdx) {
+                    ilist[lid + nList * NB_OCL_WG_SIZE] = idx;
+                    nList = nList + 1;
+                } else {
+                    skipSelf = 1;
                 }
-
-                drSq = drSq + eps2_use;
-                const double drab = sqrt(drSq);
-                const double phii = q->mass / drab;
-                const double mor3 = phii / drSq;
-
-                ax = ax + (mor3 * dx);
-                ay = ay + (mor3 * dy);
-                az = az + (mor3 * dz);
-
-                const int qIdx = q->quadIdx;
-                if (doQuad && qIdx >= 0 && qIdx < nQuads) {
-                    __global const OclFlatQuad* fq = &flatQuads[qIdx];
-                    const double qxx = fq->xx;
-                    const double qxy = fq->xy;
-                    const double qxz = fq->xz;
-                    const double qyy = fq->yy;
-                    const double qyz = fq->yz;
-                    const double qzz = fq->zz;
-
-                    const double qdrx = ((qxx * dx) + (qxy * dy)) + (qxz * dz);
-                    const double qdry = ((qxy * dx) + (qyy * dy)) + (qyz * dz);
-                    const double qdrz = ((qxz * dx) + (qyz * dy)) + (qzz * dz);
-
-                    const double drQdr = ((qdrx * dx) + (qdry * dy)) + (qdrz * dz);
-
-                    const double dr5inv = 1.0 / ((drSq * drSq) * drab);
-                    const double phiQ   = (2.5 * (dr5inv * drQdr)) / drSq;
-
-                    ax = ax + (phiQ * dx);
-                    ay = ay + (phiQ * dy);
-                    az = az + (phiQ * dz);
-
-                    ax = ax - (dr5inv * qdrx);
-                    ay = ay - (dr5inv * qdry);
-                    az = az - (dr5inv * qdrz);
-                }
+                idx = q->nextIdx;
             } else {
-                skipSelf = 1;
+                idx = idx + 1;
+            }
+        }
+
+        /* Phase 2: lockstep FP64 evaluation in exact original DFS order (0.0 drift). */
+        for (int k = 0; k < nList; ++k) {
+            __global const OclFlatNode* q = &flatNodes[ilist[lid + k * NB_OCL_WG_SIZE]];
+
+            const double dx = q->x - px;
+            const double dy = q->y - py;
+            const double dz = q->z - pz;
+            double drSq = ((dx * dx) + (dy * dy)) + (dz * dz);
+
+            const int eps2_val = q->type + ptype;
+            double eps2_use = eps1;
+            if (eps2_val == -2) {
+                eps2_use = eps2;
+            } else if (eps2_val == 2) {
+                eps2_use = eps0;
             }
 
-            idx = q->nextIdx;
-        } else {
-            idx = idx + 1;
+            drSq = drSq + eps2_use;
+            const double drab = sqrt(drSq);
+            const double phii = q->mass / drab;
+            const double mor3 = phii / drSq;
+
+            ax = ax + (mor3 * dx);
+            ay = ay + (mor3 * dy);
+            az = az + (mor3 * dz);
+
+            const int qIdx = q->quadIdx;
+            if (doQuad && qIdx >= 0 && qIdx < nQuads) {
+                __global const OclFlatQuad* fq = &flatQuads[qIdx];
+                const double qxx = fq->xx;
+                const double qxy = fq->xy;
+                const double qxz = fq->xz;
+                const double qyy = fq->yy;
+                const double qyz = fq->yz;
+                const double qzz = fq->zz;
+
+                const double qdrx = ((qxx * dx) + (qxy * dy)) + (qxz * dz);
+                const double qdry = ((qxy * dx) + (qyy * dy)) + (qyz * dz);
+                const double qdrz = ((qxz * dx) + (qyz * dy)) + (qzz * dz);
+
+                const double drQdr = ((qdrx * dx) + (qdry * dy)) + (qdrz * dz);
+
+                const double dr5inv = 1.0 / ((drSq * drSq) * drab);
+                const double phiQ   = (2.5 * (dr5inv * drQdr)) / drSq;
+
+                ax = ax + (phiQ * dx);
+                ay = ay + (phiQ * dy);
+                az = az + (phiQ * dz);
+
+                ax = ax - (dr5inv * qdrx);
+                ay = ay - (dr5inv * qdry);
+                az = az - (dr5inv * qdrz);
+            }
         }
     }
 
