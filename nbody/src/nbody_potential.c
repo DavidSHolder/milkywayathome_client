@@ -149,7 +149,7 @@ static inline mwvector plummerLmcAccel(const mwvector pos, const mwvector pos1, 
 {
     mwvector v = mw_subv(pos1, pos);
     real dist = mw_distv(pos, pos1);
-    real tmp = mw_sqrt(mw_pow(scale,2.0) + mw_pow(dist,2.0));
+    real tmp = mw_sqrt(sqr(scale) + sqr(dist));
     mw_incmulvs(v, mass/mw_pow(tmp,3.0));
     return v;
 }
@@ -158,7 +158,7 @@ static inline mwvector hernquistLmcAccel(const mwvector pos, const mwvector pos1
 {
     mwvector v = mw_subv(pos1, pos);
     real dist = mw_distv(pos, pos1);
-    real tmp = mw_pow((scale + dist), 2.0);
+    real tmp = sqr(scale + dist);
     mw_incmulvs(v, mass/(tmp*dist));
     return v;
 }
@@ -210,10 +210,10 @@ static inline mwvector miyamotoNagaiDiskAccel(const Disk* disk, mwvector pos, re
     mwvector acc = ZERO_VECTOR;
     const real a   = disk->scaleLength;
     const real b   = disk->scaleHeight;
-    const real zp  = mw_pow(mw_pow(Z(pos),2.0) + mw_pow(b,2.0), 0.5);
+    const real zp  = mw_sqrt(sqr(Z(pos)) + sqr(b));
     const real azp = a + zp;
 
-    const real rp  = mw_pow(X(pos),2.0) + mw_pow(Y(pos),2.0) + mw_pow(azp,2.0);
+    const real rp  = sqr(X(pos)) + sqr(Y(pos)) + sqr(azp);
     const real rth = mw_pow(rp,1.5);  /* rp ^ (3/2) */
 
     X(acc) = -disk->mass * X(pos) / rth;
@@ -674,10 +674,11 @@ static inline mwvector ninkovicHaloAccel(const Halo* h, mwvector pos, real r)   
 mwvector nbExtAcceleration(const Potential* pot, mwvector pos, real time)
 {
     mwvector acc = ZERO_VECTOR, acctmp = ZERO_VECTOR;
-    real limit = mw_pow(2.0,-8.0);
+    const real limit = 0.00390625; /* exact 2.0^-8 */
 
-    /* Change r if less than limit. Done this way to pipeline this step*/
-    real r = (mw_absv(pos) <= limit)*limit + (mw_absv(pos) > limit)*mw_absv(pos);
+    /* Change r if less than limit. */
+    const real posAbs = mw_absv(pos);
+    const real r = (posAbs <= limit) ? limit : posAbs;
 
     /*Calculate the Disk Accelerations*/
     switch (pot->disk.type)
