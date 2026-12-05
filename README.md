@@ -23,8 +23,8 @@
    - **`[3]`** Uninstall *(restore stock BOINC apps)*
    *(It backs up existing files and verifies every binary's SHA-256 automatically.)*
 5. **Restart BOINC Manager** and click **Allow new tasks**.
-6. **Optional live GPU toggle / uninstall:**
-   - Release GPUs without restarting BOINC (e.g., while gaming): run `.\gpu_mode.ps1 gaming` (restore with `.\gpu_mode.ps1 crunch`).
+6. **Optional live GPU toggle / multi-GPU / uninstall:**
+   - Right-click **`gpu_mode.bat`** → **Run as administrator** to check status, switch between default crunch (`gpu0=2`), custom multi-GPU slot counts (`gpu0` / `gpu1`), or gaming / CPU-only mode without restarting BOINC.
    - To uninstall later: exit BOINC, right-click `install_ocl.bat` (or `install_cpu.bat`) → **Run as administrator**, and pick **`[3]`**.
 
 *Note: Prebuilt binaries are unsigned (Windows SmartScreen may prompt on first run). You can verify every `.exe` against `SHA256SUMS.txt` on the release page or compile from source using the exact GPL-3.0 instructions in [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md).*
