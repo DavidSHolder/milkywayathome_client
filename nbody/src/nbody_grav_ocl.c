@@ -1271,10 +1271,11 @@ typedef struct OclSlotState {
     DWORD_PTR      origThreadAffinity;
     int            pinMode;        /* 0 = none/restored, 1 = feeder P-core, 2 = E-core quarantine */
     int            pinnedCpu;
+    int            noGpuOnHost;    /* 1 if GPU0 init failed (no eligible FP64 GPU): keep full P+E scheduling */
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
 
 static int lowestBitIndex(DWORD_PTR mask)
 {
@@ -1905,8 +1906,9 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
 
         loadSlotConfig(&g_slot.cachedCfg);
         if (tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
+            const int claimedDev = g_slot.heldDev;
             /* Keep process affinity unrestricted during OpenCL init, then pin compute thread. */
-            if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
+            if (nbOclInitOnDevice(kernelSource, claimedDev) == 0) {
                 applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
                 if (g_slot.pinnedCpu >= 0) {
                     fprintf(stderr, "[nbody_ocl] Feeder GPU%d#%d pinned compute thread to P-core CPU %d\n",
@@ -1915,6 +1917,12 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
                 return 1;
             }
             releaseHeldSlotMutex();
+            if (claimedDev == 0) {
+                /* No eligible FP64 GPU on host: keep full P+E OS scheduling (no E-core quarantine). */
+                g_slot.noGpuOnHost = 1;
+                restoreScheduling();
+                return 0;
+            }
         }
 
         applyECoreQuarantine(&g_slot.cachedCfg);
@@ -1923,6 +1931,10 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
 
     if (g_slot.manualMode) {
         return g_ocl.ready;
+    }
+
+    if (g_slot.noGpuOnHost) {
+        return 0;
     }
 
     const unsigned int callIdx = g_slot.stepCalls++;
@@ -1958,8 +1970,9 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
     /* Currently on CPU overflow: check every 16 steps against cached config (reloaded every 64 steps). */
     if ((g_slot.cachedCfg.gpuSlots[0] + g_slot.cachedCfg.gpuSlots[1]) > 0 &&
         tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
+        const int claimedDev = g_slot.heldDev;
         restoreScheduling();
-        if (nbOclInitOnDevice(kernelSource, g_slot.heldDev) == 0) {
+        if (nbOclInitOnDevice(kernelSource, claimedDev) == 0) {
             applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
             fprintf(stderr,
                     "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
@@ -1967,6 +1980,11 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
             return 1;
         }
         releaseHeldSlotMutex();
+        if (claimedDev == 0) {
+            g_slot.noGpuOnHost = 1;
+            restoreScheduling();
+            return 0;
+        }
     }
 
     if (isConfigPoll) {
