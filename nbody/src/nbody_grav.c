@@ -253,16 +253,17 @@ typedef struct
 {
     FlatNode* nodes;
     FlatQuad* quads;
-    int32_t*  dfsBodyOrder;
-    int32_t   nNodes;
-    int32_t   capNodes;
-    int32_t   nQuads;
-    int32_t   capQuads;
-    int32_t   nDfsBodies;
-    int32_t   capDfsBodies;
+    int32_t*    dfsBodyOrder;
+    const Body* lastBodytab;
+    int32_t     nNodes;
+    int32_t     capNodes;
+    int32_t     nQuads;
+    int32_t     capQuads;
+    int32_t     nDfsBodies;
+    int32_t     capDfsBodies;
 } FlatTreeBuf;
 
-static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, 0, 0, 0, 0, 0, 0 };
+static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0 };
 
 static void* nbAllocAligned64(size_t bytes)
 {
@@ -1410,9 +1411,19 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     if (mw_likely(ctx->criterion != Exact))
     {
-        rc = nbMakeTreeNoThread(ctx, st);
+        if (g_flatTree.dfsBodyOrder != NULL &&
+            g_flatTree.lastBodytab == st->bodytab &&
+            g_flatTree.nDfsBodies == st->nbody)
+        {
+            rc = nbMakeTreeNoThreadOrdered(ctx, st, g_flatTree.dfsBodyOrder, g_flatTree.nDfsBodies);
+        }
+        else
+        {
+            rc = nbMakeTreeNoThread(ctx, st);
+        }
         if (nbStatusIsFatal(rc))
             return rc;
+        g_flatTree.lastBodytab = st->bodytab;
 
         nbBuildFlatTreeAndQuad(ctx, st);
         nbMapForceBody(ctx, st);
