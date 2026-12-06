@@ -161,29 +161,23 @@
       }
 
       g_cpuCapsChecked = 1;
+
+      if (!g_simdLogged)
+      {
+          const char* name = (g_activeCpuSimd == NB_SIMD_AVX512) ? "avx512" :
+                             (g_activeCpuSimd == NB_SIMD_AVX2)   ? "avx2"   : "scalar";
+          g_simdLogged = 1;
+          fprintf(stderr,
+                  "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
+                  g_hwAvx512, g_hwAvx2, g_isHybridCpu, name);
+      }
   }
 
   static void nbLogCpuSimdIfRequested(void)
   {
       if (mw_likely(g_simdLogged))
           return;
-      g_simdLogged = 1;
       nbDetectCpuSimdOnce();
-      const char* eStats = getenv("NBODY_OCL_STATS");
-      const char* eProf  = getenv("NBODY_OCL_PROFILE");
-      const char* eVer   = getenv("NBODY_OCL_VERIFY");
-      const int wantLog =
-          (eStats && eStats[0] == '1' && eStats[1] == '\0') ||
-          (eProf  && eProf[0]  == '1' && eProf[1]  == '\0') ||
-          (eVer   && eVer[0]   == '1' && eVer[1]   == '\0');
-      if (wantLog)
-      {
-          const char* name = (g_activeCpuSimd == NB_SIMD_AVX512) ? "avx512" :
-                             (g_activeCpuSimd == NB_SIMD_AVX2)   ? "avx2"   : "scalar";
-          fprintf(stderr,
-                  "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
-                  g_hwAvx512, g_hwAvx2, g_isHybridCpu, name);
-      }
   }
 
   static inline int nbIsRunningOnECore(void)
