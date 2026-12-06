@@ -403,7 +403,7 @@ add_subdirectory(lua)
 add_subdirectory(dSFMT)
 add_definitions("${DSFMT_FLAGS}")
 
-#add_subdirectory(openpa)
+add_subdirectory(openpa)
 
 if(NBODY_GL)
   if(NOT APPLE)
@@ -439,10 +439,7 @@ if(NBODY_GL)
   if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/glm/CMakeLists.txt)
     message(FATAL_ERROR "GLM submodule is missing. Did you forget to git submodule init; git submodule update?")
   endif()
-  find_package(GLM)
-  include_directories(${GLM_INCLUDE_DIRECTORIES})
-  link_directories(${GLM_LIBRARY_DIRS})
-  add_definitions(${GLM_DEFINITIONS})
+  include_directories(${CMAKE_CURRENT_SOURCE_DIR}/glm)
 endif()
 
 

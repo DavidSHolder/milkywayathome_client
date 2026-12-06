@@ -559,7 +559,8 @@ static int nbPushCircularQueue(NBodyCircularQueue* queue, const NBodyCtx* ctx, N
     if (nextTail != head)
     {
         nbWriteSnapshot(queue, tail, ctx, st, cmPos);
-        nbUpdateDisplayedOrbitTrace(nbSceneGetOrbitTrace(st->scene), st->orbitTrace, st->step);
+        nbUpdateDisplayedOrbitTrace(nbSceneGetOrbitTrace(st->scene), st->orbitTrace,
+                                    (st->step <= st->scene->nSteps) ? (int) st->step : (int) st->scene->nSteps);
 
         OPA_store_int(&queue->tail, nextTail);
         return TRUE;
@@ -624,7 +625,7 @@ NBodyStatus nbUpdateDisplayedBodies(const NBodyCtx* ctx, NBodyState* st)
         return NBODY_ERROR;
     }
 
-    if (st->orbitTrace)
+    if (st->orbitTrace && st->step < st->nOrbitTrace)
     {
         st->orbitTrace[st->step] = cmPos;
     }
@@ -738,7 +739,7 @@ NBodyStatus nbForceUpdateDisplayedBodies(const NBodyCtx* ctx, NBodyState* st)
         return NBODY_ERROR;
     }
 
-    if (st->orbitTrace)
+    if (st->orbitTrace && st->step < st->nOrbitTrace)
     {
         st->orbitTrace[st->step] = cmPos;
     }

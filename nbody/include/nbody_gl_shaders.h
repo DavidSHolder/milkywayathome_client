@@ -27,41 +27,41 @@
 #endif
 
 EXTERNC unsigned char particle_vertex_glsl[];
-EXTERNC size_t particle_vertex_glsl_len;
+EXTERNC unsigned int particle_vertex_glsl_len;
 
 EXTERNC unsigned char particle_texture_fragment_glsl[];
-EXTERNC size_t particle_texture_fragment_glsl_len;
+EXTERNC unsigned int particle_texture_fragment_glsl_len;
 
 EXTERNC unsigned char particle_point_fragment_glsl[];
-EXTERNC size_t particle_point_fragment_glsl_len;
+EXTERNC unsigned int particle_point_fragment_glsl_len;
 
 
 EXTERNC unsigned char axes_vertex_glsl[];
-EXTERNC size_t axes_vertex_glsl_len;
+EXTERNC unsigned int axes_vertex_glsl_len;
 
 EXTERNC unsigned char axes_fragment_glsl[];
-EXTERNC size_t axes_fragment_glsl_len;
+EXTERNC unsigned int axes_fragment_glsl_len;
 
 
 EXTERNC unsigned char orbit_trace_vertex_glsl[];
-EXTERNC size_t orbit_trace_vertex_glsl_len;
+EXTERNC unsigned int orbit_trace_vertex_glsl_len;
 
 EXTERNC unsigned char orbit_trace_fragment_glsl[];
-EXTERNC size_t orbit_trace_fragment_glsl_len;
+EXTERNC unsigned int orbit_trace_fragment_glsl_len;
 
 
 EXTERNC unsigned char galaxy_vertex_glsl[];
-EXTERNC size_t galaxy_vertex_glsl_len;
+EXTERNC unsigned int galaxy_vertex_glsl_len;
 
 EXTERNC unsigned char galaxy_fragment_glsl[];
-EXTERNC size_t galaxy_fragment_glsl_len;
+EXTERNC unsigned int galaxy_fragment_glsl_len;
 
 
 EXTERNC unsigned char text_vertex_glsl[];
-EXTERNC size_t text_vertex_glsl_len;
+EXTERNC unsigned int text_vertex_glsl_len;
 
 EXTERNC unsigned char text_fragment_glsl[];
-EXTERNC size_t text_fragment_glsl_len;
+EXTERNC unsigned int text_fragment_glsl_len;
 
 #undef EXTERNC
 
