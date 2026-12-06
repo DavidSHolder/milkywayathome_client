@@ -225,6 +225,16 @@
   #define NB_HAVE_AVX512_KERNEL 0
 #endif
 
+int nbCpuUseAvx2(void)
+{
+#if NB_HAVE_AVX2_KERNEL
+    const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
+    return (caps->hasAvx2 && caps->activeMode != NB_SIMD_SCALAR);
+#else
+    return 0;
+#endif
+}
+
 /*
  * Compact 64-byte (1 cache line) DFS-flattened octree node.
  * For bodies, rcrit2 is set to -1.0 so (drSq >= node->rcrit2) is always true,

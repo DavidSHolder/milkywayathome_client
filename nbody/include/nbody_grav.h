@@ -29,6 +29,7 @@ extern "C" {
 
 /* compute force on all the bodies */
 NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st);
+int nbCpuUseAvx2(void);
 
 #ifdef __cplusplus
 }
