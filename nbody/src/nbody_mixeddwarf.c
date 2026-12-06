@@ -36,6 +36,7 @@ their copyright to their programs which execute similar algorithms.
 #include "nbody_potential_types.h"
 #include "nbody_io.h"
 #include "nbody_king_model.h"
+#include "nbody_grav.h"
 
 #if DOUBLEPREC && (defined(__AVX2__) || (defined(__GNUC__) && defined(__x86_64__)))
   #define NB_HAVE_PLUMMER_AVX2 1
@@ -537,38 +538,47 @@ static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mw
     real pot_sum;
 
 #ifdef NB_HAVE_PLUMMER_AVX2
-    if (comp1->type == Plummer && comp2->type == Plummer)
+    static int s_usePlummerAvx2 = -1;
+    if (mw_unlikely(s_usePlummerAvx2 < 0))
     {
-        eval_plummer_pair_avx2(ri, comp1, comp2, isDark,
-                               &first_deriv_psi, &second_deriv_psi, &pot_sum,
-                               &first_deriv_density, &second_deriv_density);
+        s_usePlummerAvx2 = nbCpuUseAvx2();
+    }
+    if (mw_likely(s_usePlummerAvx2))
+    {
+        if (comp1->type == Plummer && comp2->type == Plummer)
+        {
+            eval_plummer_pair_avx2(ri, comp1, comp2, isDark,
+                                   &first_deriv_psi, &second_deriv_psi, &pot_sum,
+                                   &first_deriv_density, &second_deriv_density);
+        }
+        else
+        {
+            real d1_pot1, d2_pot1, pot1_0;
+            real d1_pot2, d2_pot2, pot2_0;
+
+            if (comp1->type == Plummer)
+                eval_plummer_pot_stencil_avx2(comp1, ri, &d1_pot1, &d2_pot1, &pot1_0);
+            else
+                eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
+
+            if (comp2->type == Plummer)
+                eval_plummer_pot_stencil_avx2(comp2, ri, &d1_pot2, &d2_pot2, &pot2_0);
+            else
+                eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
+
+            first_deriv_psi  = d1_pot1 + d1_pot2;
+            second_deriv_psi = d2_pot1 + d2_pot2;
+            pot_sum = pot1_0 + pot2_0;
+
+            const Dwarf* den_comp = !isDark ? comp1 : comp2;
+            if (den_comp->type == Plummer)
+                eval_plummer_den_stencil_avx2(den_comp, ri, &first_deriv_density, &second_deriv_density);
+            else
+                eval_derivs_and_val(get_density, ri, den_comp, &first_deriv_density, &second_deriv_density, NULL);
+        }
     }
     else
-    {
-        real d1_pot1, d2_pot1, pot1_0;
-        real d1_pot2, d2_pot2, pot2_0;
-
-        if (comp1->type == Plummer)
-            eval_plummer_pot_stencil_avx2(comp1, ri, &d1_pot1, &d2_pot1, &pot1_0);
-        else
-            eval_derivs_and_val(get_potential, ri, comp1, &d1_pot1, &d2_pot1, &pot1_0);
-
-        if (comp2->type == Plummer)
-            eval_plummer_pot_stencil_avx2(comp2, ri, &d1_pot2, &d2_pot2, &pot2_0);
-        else
-            eval_derivs_and_val(get_potential, ri, comp2, &d1_pot2, &d2_pot2, &pot2_0);
-
-        first_deriv_psi  = d1_pot1 + d1_pot2;
-        second_deriv_psi = d2_pot1 + d2_pot2;
-        pot_sum = pot1_0 + pot2_0;
-
-        const Dwarf* den_comp = !isDark ? comp1 : comp2;
-        if (den_comp->type == Plummer)
-            eval_plummer_den_stencil_avx2(den_comp, ri, &first_deriv_density, &second_deriv_density);
-        else
-            eval_derivs_and_val(get_density, ri, den_comp, &first_deriv_density, &second_deriv_density, NULL);
-    }
-#else
+#endif
     {
         real d1_pot1, d2_pot1, pot1_0;
         real d1_pot2, d2_pot2, pot2_0;
@@ -587,7 +597,6 @@ static real fun(real ri, const Dwarf* comp1, const Dwarf* comp2, real energy, mw
             eval_derivs_and_val(get_density, ri, comp2, &first_deriv_density, &second_deriv_density, NULL);
         }
     }
-#endif
 
     /*
     * Instead of calculating the second derivative of density with respect to -pot directly,
