@@ -121,16 +121,6 @@
       }
   }
 
-  static int nbSimdLogEnabled(void)
-  {
-      const char* s = getenv("NBODY_OCL_STATS");
-      const char* v = getenv("NBODY_OCL_VERIFY");
-      const char* p = getenv("NBODY_OCL_PROFILE");
-      return (s && s[0] != '\0' && strcmp(s, "0") != 0) ||
-             (v && v[0] != '\0' && strcmp(v, "0") != 0) ||
-             (p && p[0] != '\0' && strcmp(p, "0") != 0);
-  }
-
   static const NbCpuSimdCaps* nbGetCpuSimdCaps(void)
   {
       if (mw_unlikely(!g_cpuSimdCaps.initialized))
@@ -183,15 +173,12 @@
                   g_cpuSimdCaps.activeMode = NB_SIMD_AVX512;
           }
 
-          if (nbSimdLogEnabled())
-          {
-              fprintf(stderr,
-                      "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
-                      g_cpuSimdCaps.hasAvx512,
-                      g_cpuSimdCaps.hasAvx2,
-                      g_cpuSimdCaps.isHybrid,
-                      nbCpuSimdModeName(g_cpuSimdCaps.activeMode));
-          }
+          fprintf(stderr,
+                  "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
+                  g_cpuSimdCaps.hasAvx512,
+                  g_cpuSimdCaps.hasAvx2,
+                  g_cpuSimdCaps.isHybrid,
+                  nbCpuSimdModeName(g_cpuSimdCaps.activeMode));
 
           g_cpuSimdCaps.initialized = 1;
       }
