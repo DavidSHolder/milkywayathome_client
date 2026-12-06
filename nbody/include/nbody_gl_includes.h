@@ -47,6 +47,9 @@ GCC_DIAG_OFF(unused-parameter)
 GCC_DIAG_OFF(switch-default)
 /* GCC_DIAG_OFF(unknown-pragmas) */
 
+#ifndef GLM_FORCE_PURE
+  #define GLM_FORCE_PURE
+#endif
 #include <glm/glm.hpp>
 #include <glm/ext.hpp>
 #include <glm/gtc/random.hpp>
