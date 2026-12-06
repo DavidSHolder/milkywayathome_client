@@ -1275,7 +1275,7 @@ typedef struct OclSlotState {
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{4, 2}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
 
 static int lowestBitIndex(DWORD_PTR mask)
 {
@@ -1514,8 +1514,8 @@ static char* trimAscii(char* s)
 
 static void loadSlotConfig(OclSlotConfig* cfg)
 {
-    cfg->gpuSlots[0] = 4;
-    cfg->gpuSlots[1] = 2;
+    cfg->gpuSlots[0] = 2;
+    cfg->gpuSlots[1] = 0;
     cfg->feederPCores = 1;
     cfg->cpuECores = 1;
     cfg->allowIgpu = NB_OCL_IGPU_POLICY_AUTO;
