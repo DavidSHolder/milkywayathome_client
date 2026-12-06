@@ -61,6 +61,7 @@
   }
   #ifdef _MSC_VER
     #include <intrin.h>
+    #define NB_ALIGN16 __declspec(align(16))
     #define NB_ALIGN32 __declspec(align(32))
     #define NB_ALIGN64 __declspec(align(64))
     static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
@@ -73,6 +74,7 @@
     }
   #else
     #include <cpuid.h>
+    #define NB_ALIGN16 __attribute__((aligned(16)))
     #define NB_ALIGN32 __attribute__((aligned(32)))
     #define NB_ALIGN64 __attribute__((aligned(64)))
     static inline void nb_cpuid(int regs[4], int leaf, int subleaf)
@@ -95,8 +97,9 @@
   typedef enum
   {
       NB_SIMD_SCALAR = 0,
-      NB_SIMD_AVX2   = 1,
-      NB_SIMD_AVX512 = 2
+      NB_SIMD_SSE2   = 1,
+      NB_SIMD_AVX2   = 2,
+      NB_SIMD_AVX512 = 3
   } NbCpuSimdMode;
 
   typedef struct
@@ -116,6 +119,7 @@
       {
           case NB_SIMD_AVX512: return "avx512";
           case NB_SIMD_AVX2:   return "avx2";
+          case NB_SIMD_SSE2:   return "sse2";
           case NB_SIMD_SCALAR:
           default:             return "scalar";
       }
@@ -160,13 +164,15 @@
           else if (g_cpuSimdCaps.hasAvx2)
               g_cpuSimdCaps.activeMode = NB_SIMD_AVX2;
           else
-              g_cpuSimdCaps.activeMode = NB_SIMD_SCALAR;
+              g_cpuSimdCaps.activeMode = NB_SIMD_SSE2;
 
           const char* envSimd = getenv("NBODY_CPU_SIMD");
           if (envSimd && envSimd[0] != '\0')
           {
               if (strcmp(envSimd, "scalar") == 0)
                   g_cpuSimdCaps.activeMode = NB_SIMD_SCALAR;
+              else if (strcmp(envSimd, "sse2") == 0)
+                  g_cpuSimdCaps.activeMode = NB_SIMD_SSE2;
               else if (strcmp(envSimd, "avx2") == 0 && g_cpuSimdCaps.hasAvx2)
                   g_cpuSimdCaps.activeMode = NB_SIMD_AVX2;
               else if (strcmp(envSimd, "avx512") == 0 && g_cpuSimdCaps.hasAvx512)
@@ -222,7 +228,7 @@ int nbCpuUseAvx2(void)
 {
 #if NB_HAVE_AVX2_KERNEL
     const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
-    return (caps->hasAvx2 && caps->activeMode != NB_SIMD_SCALAR);
+    return (caps->hasAvx2 && caps->activeMode >= NB_SIMD_AVX2);
 #else
     return 0;
 #endif
@@ -701,6 +707,215 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
 }
 
 #if NB_HAVE_AVX2_KERNEL
+static const NB_ALIGN16 uint64_t g_sse2MaskTable[4][2] = {
+    { 0ULL,  0ULL  },
+    { ~0ULL, 0ULL  },
+    { 0ULL,  ~0ULL },
+    { ~0ULL, ~0ULL }
+};
+
+static inline __m128d nb_sse2_select(__m128d a, __m128d b, __m128d mask)
+{
+    return _mm_or_pd(_mm_and_pd(mask, b), _mm_andnot_pd(mask, a));
+}
+
+/*
+ * Gather-free 2-bodies-vs-1-node baseline SSE2 packet walk over the flattened DFS tree
+ * for v1.97 (generalized eps2 softening matrix + eps2_min for cells).
+ * Targets pre-AVX2 x86-64 CPUs. Strictly non-FMA and bit-identical to scalar nbGravity.
+ */
+#if defined(__GNUC__)
+static __attribute__((noinline)) void nbGravity2(const NBodyCtx* ctx,
+#else
+static void nbGravity2(const NBodyCtx* ctx,
+#endif
+                       NBodyState* st,
+                       const Body* p0,
+                       const Body* p1,
+                       int32_t i0,
+                       int32_t i1,
+                       mwvector outAcc[2])
+{
+    const __m128d vpx = _mm_set_pd(X(Pos(p1)), X(Pos(p0)));
+    const __m128d vpy = _mm_set_pd(Y(Pos(p1)), Y(Pos(p0)));
+    const __m128d vpz = _mm_set_pd(Z(Pos(p1)), Z(Pos(p0)));
+
+    __m128d vax = _mm_setzero_pd();
+    __m128d vay = _mm_setzero_pd();
+    __m128d vaz = _mm_setzero_pd();
+
+    const real* RESTRICT eps2_array = ctx->eps2;
+    const int eps2_size = (int) ctx->eps2_size;
+    const __m128d vepsCell = _mm_set1_pd(ctx->eps2_min);
+    const int pi0 = p0->eps2Index;
+    const int pi1 = p1->eps2Index;
+    const int sameEpsIdx = (pi0 == pi1);
+
+    const __m128d vone = _mm_set1_pd(1.0);
+    const __m128d v2p5 = _mm_set1_pd(2.5);
+    const mwbool useQuad = ctx->useQuad;
+
+    const FlatNode* RESTRICT nodes = g_flatTree.nodes;
+    const FlatQuad* RESTRICT quads = g_flatTree.quads;
+    const int32_t nNodes = g_flatTree.nNodes;
+
+    int32_t stackSkip[128];
+    int stackMask[128];
+    int top = 0;
+
+    int32_t idx = 0;
+    int activeMask = 0x3;
+    int skipSelfMask = 0;
+
+    while (idx < nNodes)
+    {
+        while (top > 0 && idx >= stackSkip[top - 1])
+        {
+            activeMask = stackMask[--top];
+        }
+
+        const FlatNode* q = &nodes[idx];
+        const __m128d vdx = _mm_sub_pd(_mm_set1_pd(q->x), vpx);
+        const __m128d vdy = _mm_sub_pd(_mm_set1_pd(q->y), vpy);
+        const __m128d vdz = _mm_sub_pd(_mm_set1_pd(q->z), vpz);
+        const __m128d vdrSq = _mm_add_pd(
+            _mm_add_pd(_mm_mul_pd(vdx, vdx), _mm_mul_pd(vdy, vdy)),
+            _mm_mul_pd(vdz, vdz));
+
+        if (q->eps2Idx >= 0) /* leaf body */
+        {
+            const int32_t bIdx = q->bodyIdx;
+            int selfMask = 0;
+            if (mw_unlikely(bIdx == i0)) selfMask |= 1;
+            if (mw_unlikely(bIdx == i1)) selfMask |= 2;
+
+            skipSelfMask |= (activeMask & selfMask);
+            const int evalMask = activeMask & ~selfMask;
+            if (mw_likely(evalMask != 0))
+            {
+                const __m128d vmask = _mm_load_pd((const double*) g_sse2MaskTable[evalMask]);
+                const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
+                const __m128d veps = sameEpsIdx
+                    ? _mm_set1_pd(qrow[pi0])
+                    : _mm_set_pd(qrow[pi1], qrow[pi0]);
+                const __m128d vdrSqSoft = nb_sse2_select(vone, _mm_add_pd(vdrSq, veps), vmask);
+                const __m128d vdrab = _mm_sqrt_pd(vdrSqSoft);
+                const __m128d vphii = _mm_div_pd(_mm_set1_pd(q->mass), vdrab);
+                const __m128d vmor3 = _mm_div_pd(vphii, vdrSqSoft);
+
+                vax = nb_sse2_select(vax, _mm_add_pd(vax, _mm_mul_pd(vmor3, vdx)), vmask);
+                vay = nb_sse2_select(vay, _mm_add_pd(vay, _mm_mul_pd(vmor3, vdy)), vmask);
+                vaz = nb_sse2_select(vaz, _mm_add_pd(vaz, _mm_mul_pd(vmor3, vdz)), vmask);
+            }
+
+            ++idx;
+        }
+        else /* internal cell */
+        {
+            const __m128d vrcrit2 = _mm_set1_pd(q->rcrit2);
+            const int geMask = _mm_movemask_pd(_mm_cmpge_pd(vdrSq, vrcrit2));
+            const int acceptMask = activeMask & geMask;
+            const int descendMask = activeMask & ~geMask;
+
+            if (acceptMask != 0)
+            {
+                const __m128d vmask = _mm_load_pd((const double*) g_sse2MaskTable[acceptMask]);
+                const __m128d vdrSqSoft = nb_sse2_select(vone, _mm_add_pd(vdrSq, vepsCell), vmask);
+                const __m128d vdrab = _mm_sqrt_pd(vdrSqSoft);
+                const __m128d vphii = _mm_div_pd(_mm_set1_pd(q->mass), vdrab);
+                const __m128d vmor3 = _mm_div_pd(vphii, vdrSqSoft);
+
+                __m128d nax = _mm_add_pd(vax, _mm_mul_pd(vmor3, vdx));
+                __m128d nay = _mm_add_pd(vay, _mm_mul_pd(vmor3, vdy));
+                __m128d naz = _mm_add_pd(vaz, _mm_mul_pd(vmor3, vdz));
+
+                if (useQuad && q->quadIdx >= 0)
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m128d vqxx = _mm_set1_pd(fq->xx);
+                    const __m128d vqxy = _mm_set1_pd(fq->xy);
+                    const __m128d vqxz = _mm_set1_pd(fq->xz);
+                    const __m128d vqyy = _mm_set1_pd(fq->yy);
+                    const __m128d vqyz = _mm_set1_pd(fq->yz);
+                    const __m128d vqzz = _mm_set1_pd(fq->zz);
+
+                    const __m128d vqdrx = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxx, vdx), _mm_mul_pd(vqxy, vdy)),
+                        _mm_mul_pd(vqxz, vdz));
+                    const __m128d vqdry = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxy, vdx), _mm_mul_pd(vqyy, vdy)),
+                        _mm_mul_pd(vqyz, vdz));
+                    const __m128d vqdrz = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxz, vdx), _mm_mul_pd(vqyz, vdy)),
+                        _mm_mul_pd(vqzz, vdz));
+
+                    const __m128d vdrQdr = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqdrx, vdx), _mm_mul_pd(vqdry, vdy)),
+                        _mm_mul_pd(vqdrz, vdz));
+
+                    const __m128d vdr5 = _mm_mul_pd(_mm_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m128d vdr5inv = _mm_div_pd(vone, vdr5);
+                    const __m128d vphiQ = _mm_div_pd(
+                        _mm_mul_pd(v2p5, _mm_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm_add_pd(nax, _mm_mul_pd(vphiQ, vdx));
+                    nay = _mm_add_pd(nay, _mm_mul_pd(vphiQ, vdy));
+                    naz = _mm_add_pd(naz, _mm_mul_pd(vphiQ, vdz));
+
+                    nax = _mm_sub_pd(nax, _mm_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm_sub_pd(nay, _mm_mul_pd(vdr5inv, vqdry));
+                    naz = _mm_sub_pd(naz, _mm_mul_pd(vdr5inv, vqdrz));
+                }
+
+                vax = nb_sse2_select(vax, nax, vmask);
+                vay = nb_sse2_select(vay, nay, vmask);
+                vaz = nb_sse2_select(vaz, naz, vmask);
+            }
+
+            if (descendMask == 0)
+            {
+                idx = q->nextIdx;
+            }
+            else if (acceptMask == 0)
+            {
+                ++idx;
+            }
+            else
+            {
+                stackSkip[top] = q->nextIdx;
+                stackMask[top] = activeMask;
+                ++top;
+                activeMask = descendMask;
+                ++idx;
+            }
+        }
+    }
+
+    if (mw_unlikely(skipSelfMask != 0x3))
+    {
+        for (int k = 0; k < 2; ++k)
+        {
+            if (!(skipSelfMask & (1 << k)))
+                nbReportTreeIncest(ctx, st);
+        }
+    }
+
+    {
+        NB_ALIGN16 double axOut[2], ayOut[2], azOut[2];
+        _mm_store_pd(axOut, vax);
+        _mm_store_pd(ayOut, vay);
+        _mm_store_pd(azOut, vaz);
+        for (int k = 0; k < 2; ++k)
+        {
+            outAcc[k].x = axOut[k];
+            outAcc[k].y = ayOut[k];
+            outAcc[k].z = azOut[k];
+            outAcc[k].w = 0.0;
+        }
+    }
+}
+
 static const NB_ALIGN32 uint64_t g_avx2MaskTable[16][4] = {
     { 0ULL,                0ULL,                0ULL,                0ULL                },
     { ~0ULL,               0ULL,                0ULL,                0ULL                },
@@ -1539,6 +1754,42 @@ static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 
             if (simdMode == NB_SIMD_SCALAR || nbIsRunningOnECore())
             {
+                for (; k < chunkEnd; ++k)
+                {
+                    i = dfsOrder[k];
+                    b = &bodies[i];
+                    a = nbGravity(ctx, st, b);
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        externAcc = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b), barTime), LMCAcceleration(lmcfunction, Pos(b), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a, externAcc);
+                    }
+                    accels[i] = a;
+                }
+            }
+            else if (simdMode == NB_SIMD_SSE2)
+            {
+                for (; k + 1 < chunkEnd; k += 2)
+                {
+                    const int32_t i0 = dfsOrder[k];
+                    const int32_t i1 = dfsOrder[k + 1];
+                    const Body* b0 = &bodies[i0];
+                    const Body* b1 = &bodies[i1];
+                    mwvector a2[2];
+
+                    nbGravity2(ctx, st, b0, b1, i0, i1, a2);
+
+                    if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
+                    {
+                        mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
+                        mw_incaddv(a2[0], e0);
+                        mw_incaddv(a2[1], e1);
+                    }
+
+                    accels[i0] = a2[0];
+                    accels[i1] = a2[1];
+                }
                 for (; k < chunkEnd; ++k)
                 {
                     i = dfsOrder[k];
