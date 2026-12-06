@@ -444,6 +444,11 @@ static void errorHandler(int errorCode, const char* msg)
 
 static void resizeHandler(GLFWwindow* window, int w, int h)
 {
+    if (w <= 0 || h <= 0)
+    {
+        return;
+    }
+
     float wf = (float) w;
     float hf = (float) h;
     float aspectRatio = wf / hf;
@@ -1603,6 +1608,14 @@ int nbglRunGraphics(scene_t* scene, const VisArgs* args)
         NBodyGraphics graphicsContext(scene, window, args);
         globalGraphicsContext = &graphicsContext;
         nbglSetHandlers(window);
+        {
+            int initW = 0, initH = 0;
+            glfwGetWindowSize(window, &initW, &initH);
+            if (initW > 0 && initH > 0)
+            {
+                resizeHandler(window, initW, initH);
+            }
+        }
         graphicsContext.mainLoop();
     }
     catch (const std::exception& e)

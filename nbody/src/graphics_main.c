@@ -703,7 +703,7 @@ static scene_t* nbglConnectSharedScene(int instanceId)
     /* Because this API sucks and doesn't give us a way to find the size of a
        paging file backed shared mapped file use the size we stored ourselves. */
     size = scene->sceneSize;
-    if (size < sizeof(scene_t) || size != nbFindShmemSize(scene->nbody))
+    if (size < sizeof(scene_t) || size != nbFindShmemSize(scene->nbody, scene->nSteps))
     {
         mw_printf("Shared memory segment '%s' is impossibly small (%u)\n", name, size);
         UnmapViewOfFile((LPCVOID) scene);
@@ -768,8 +768,11 @@ static void nbglUnmapScene(scene_t* scene)
 
 static int nbglCheckConnectedVersion(const scene_t* scene)
 {
-    if (   scene->nbodyMajorVersion != NBODY_VERSION_MAJOR
-        || scene->nbodyMinorVersion != NBODY_VERSION_MINOR)
+    int minorOk = (scene->nbodyMinorVersion == NBODY_VERSION_MINOR)
+                  || (scene->nbodyMinorVersion == 96)
+                  || (scene->nbodyMinorVersion == 97);
+
+    if (scene->nbodyMajorVersion != NBODY_VERSION_MAJOR || !minorOk)
     {
         mw_printf("Graphics version (%d.%d) does not match application version (%d.%d)\n",
                   NBODY_VERSION_MAJOR,

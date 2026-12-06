@@ -147,7 +147,7 @@ set(nbody_lib_src ${NBODY_SRC_DIR}/nbody_chisq.c
                   ${NBODY_SRC_DIR}/nbody_checkpoint.c
                   ${NBODY_SRC_DIR}/nbody_defaults.c
                   ${NBODY_SRC_DIR}/nbody_coordinates.c
-                  #${NBODY_SRC_DIR}/nbody_shmem.c
+                  ${NBODY_SRC_DIR}/nbody_shmem.c
                   ${NBODY_SRC_DIR}/nbody_util.c
                   ${NBODY_SRC_DIR}/nbody_emd.c
                   ${NBODY_SRC_DIR}/nbody_mass.c
@@ -188,9 +188,9 @@ set(nbody_lib_headers ${NBODY_INCLUDE_DIR}/nbody_chisq.h
                       ${NBODY_INCLUDE_DIR}/nbody_checkpoint.h
                       ${NBODY_INCLUDE_DIR}/nbody_defaults.h
                       ${NBODY_INCLUDE_DIR}/nbody_coordinates.h
-                      #${NBODY_INCLUDE_DIR}/nbody_shmem.h
+                      ${NBODY_INCLUDE_DIR}/nbody_shmem.h
                       ${NBODY_INCLUDE_DIR}/nbody_util.h
-                      #${NBODY_INCLUDE_DIR}/nbody_graphics.h
+                      ${NBODY_INCLUDE_DIR}/nbody_graphics.h
                       ${NBODY_INCLUDE_DIR}/nbody_emd.h
                       ${NBODY_INCLUDE_DIR}/nbody_mass.h
                       ${NBODY_INCLUDE_DIR}/nbody_devoptions.h
@@ -325,6 +325,7 @@ set(nbody_exe_link_libs nbody
 
                         ${POPT_LIBRARY}
                         ${LUA_LIBRARIES}
+                        ${OPA_LIBRARY}
                         ${OS_SPECIFIC_LIBS}
                         ${nbody_link_libs})
 
@@ -355,9 +356,9 @@ macro(add_inline_shader inline_src_list name type)
   set(inline_src "${LIBRARY_OUTPUT_PATH}/nbody_${name}_${type}_shaders_inline.c")
   add_custom_command(
     OUTPUT "${inline_src}"
-    COMMAND xxd -i "${name}_${type}.glsl" ${inline_src}
+    COMMAND $<TARGET_FILE:xxd> -i "${name}_${type}.glsl" ${inline_src}
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/shaders"
-    DEPENDS "${PROJECT_SOURCE_DIR}/shaders/${name}_${type}.glsl"
+    DEPENDS xxd "${PROJECT_SOURCE_DIR}/shaders/${name}_${type}.glsl"
     MAIN_DEPENDENCY "${PROJECT_SOURCE_DIR}/shaders/${name}_${type}.glsl"
     COMMENT "Inlining N-body GL ${type} shader source")
 
@@ -404,9 +405,9 @@ if(NBODY_GL)
   endif()
 
   set(vis_link_libs milkyway ${OPA_LIBRARY} ${POPT_LIBRARY} ${GLFW_LIBRARY} ${GLFW_LIBRARIES} ${OPENGL_LIBRARIES})
-  #if(BOINC_APPLICATION)
-  #  list(APPEND vis_link_libs ${BOINC_GRAPHICS_LIBRARY})
-  #endif()
+  if(BOINC_APPLICATION)
+    list(APPEND vis_link_libs ${BOINC_LIBRARIES} ${OS_SPECIFIC_LIBS})
+  endif()
 
   if(HAVE_LIBRT)
     list(APPEND vis_link_libs rt)
@@ -440,9 +441,9 @@ if(NBODY_GL)
   set(milkyway_image_src "${LIBRARY_OUTPUT_PATH}/nbody_milkyway_image.c")
   add_custom_command(
     OUTPUT ${milkyway_image_src}
-    COMMAND xxd -i "nbody_milkyway_image.bin" ${milkyway_image_src}
+    COMMAND $<TARGET_FILE:xxd> -i "nbody_milkyway_image.bin" ${milkyway_image_src}
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/images"
-    DEPENDS "${PROJECT_SOURCE_DIR}/images/nbody_milkyway_image.bin"
+    DEPENDS xxd "${PROJECT_SOURCE_DIR}/images/nbody_milkyway_image.bin"
     MAIN_DEPENDENCY "${PROJECT_SOURCE_DIR}/images/nbody_milkyway_image.bin"
     COMMENT "Inlining N-body Milkyway image")
   add_library(milkyway_image STATIC ${milkyway_image_src})
@@ -455,12 +456,12 @@ if(NBODY_GL)
 
   #add_executable(milkyway_nbody_graphics MACOSX_BUNDLE ${nbody_screensaver_src} ${nbody_screensaver_headers} )
 
-  #if(WIN32)
-  #  list(APPEND nbody_screensaver_src ${NBODY_SRC_DIR}/graphics_main_win.c)
-  #endif()
+  if(WIN32)
+    list(APPEND nbody_screensaver_src ${NBODY_SRC_DIR}/graphics_main_win.c)
+  endif()
 
-  #add_executable(milkyway_nbody_graphics  ${nbody_screensaver_src} ${nbody_screensaver_headers} )
-  #target_link_libraries(milkyway_nbody_graphics nbody_shaders milkyway_image ${vis_link_libs})
+  add_executable(milkyway_nbody_graphics ${nbody_screensaver_src} ${nbody_screensaver_headers})
+  target_link_libraries(milkyway_nbody_graphics nbody_shaders milkyway_image ${vis_link_libs})
 endif()
 
 
@@ -497,7 +498,9 @@ else()
             RUNTIME DESTINATION bin)
 endif()
 
-set(NBODY_BIN_NAME "$<TARGET_FILE_NAME:milkyway_nbody>")
+if(NOT BOINC_RELEASE_NAMES)
+  set(NBODY_BIN_NAME "milkyway_nbody")
+endif()
 
 if(SYSTEM_IS_X86)
   enable_sse2(milkyway_nbody)
@@ -512,10 +515,10 @@ if(NBODY_GL)
 #              RUNTIME DESTINATION bin)
   endif()
 
-  set(NBODY_GRAPHICS_BIN_NAME "$<TARGET_FILE_NAME:milkyway_nbody_graphics>")
+  if(NOT BOINC_RELEASE_NAMES)
+    set(NBODY_GRAPHICS_BIN_NAME "milkyway_nbody_graphics")
+  endif()
 
-  set_target_properties(milkyway_nbody_graphics PROPERTIES
-                          COMPILE_FLAGS "${FAST_MATH_FLAGS}")
   if(MINGW)
     set_target_properties(milkyway_nbody_graphics
                           PROPERTIES
