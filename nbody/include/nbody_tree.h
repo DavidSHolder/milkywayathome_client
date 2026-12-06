@@ -29,6 +29,7 @@ extern "C" {
 
 NBodyStatus nbMakeTree(const NBodyCtx*, NBodyState*);         /* construct threaded tree + quads */
 NBodyStatus nbMakeTreeNoThread(const NBodyCtx*, NBodyState*); /* construct octree + CofM without threading/quads */
+NBodyStatus nbMakeTreeNoThreadOrdered(const NBodyCtx*, NBodyState*, const int32_t* insertOrder, int32_t orderCount);
 void nbFreeCellSlabPool(void);                                /* release persistent NBodyCell slab pool */
 
 #if 0

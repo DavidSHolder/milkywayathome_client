@@ -459,10 +459,16 @@ static void hackCofM(const NBodyCtx* ctx, NBodyTree* tree, NBodyCell* p, real ps
     Pos(p) = cmpos;             /* and center-of-mass pos */
 }
 
-/* nbMakeTreeNoThread: build octree + CofM without threading Next/More links or
+/* nbMakeTreeNoThreadOrdered: build octree + CofM without threading Next/More links or
  * computing quads (consumed directly by fused nbBuildFlatTreeAndQuad).
+ * When insertOrder contains a valid spatial permutation of all nbody indices (e.g.
+ * previous step's DFS leaf order), inserting in spatial order produces the exact same
+ * octree while improving L1/L2 locality in nbLoadBody, hackCofM, and nbBuildFlatTree.
  */
-NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
+NBodyStatus nbMakeTreeNoThreadOrdered(const NBodyCtx* ctx,
+                                      NBodyState* st,
+                                      const int32_t* insertOrder,
+                                      int32_t orderCount)
 {
     Body* p;
     const Body* endp = st->bodytab + st->nbody;
@@ -471,10 +477,23 @@ NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
     nbNewTree(st, t);                                /* flush existing tree in O(1) */
 
     expandBox(t, st->bodytab, st->nbody);            /* and expand cell to fit */
-    for (p = st->bodytab; p < endp; p++)             /* loop over bodies... */
+    if (insertOrder != NULL && orderCount == st->nbody)
     {
-        if (Mass(p) != 0.0)                  /* exclude test particles */
-            nbLoadBody(st, t, p);              /* and insert into tree */
+        Body* btab = st->bodytab;
+        for (int32_t k = 0; k < orderCount; ++k)
+        {
+            p = &btab[insertOrder[k]];
+            if (Mass(p) != 0.0)                      /* exclude test particles */
+                nbLoadBody(st, t, p);                /* and insert into tree */
+        }
+    }
+    else
+    {
+        for (p = st->bodytab; p < endp; p++)         /* loop over bodies... */
+        {
+            if (Mass(p) != 0.0)                      /* exclude test particles */
+                nbLoadBody(st, t, p);                /* and insert into tree */
+        }
     }
 
     /* Check if tree structure error occured */
@@ -488,6 +507,14 @@ NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
         return NBODY_TREE_STRUCTURE_ERROR;
 
     return NBODY_SUCCESS;
+}
+
+/* nbMakeTreeNoThread: build octree + CofM without threading Next/More links or
+ * computing quads (consumed directly by fused nbBuildFlatTreeAndQuad).
+ */
+NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
+{
+    return nbMakeTreeNoThreadOrdered(ctx, st, NULL, 0);
 }
 
 /* nbMakeTree: initialize tree structure for hierarchical force calculation
