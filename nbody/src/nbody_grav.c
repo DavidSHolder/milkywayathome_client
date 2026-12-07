@@ -33,7 +33,7 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include <string.h>
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
   #include "nbody_grav_ocl.h"
   #include "nbody_grav_kernel_src.h" /* CMake-generated header defining g_nbOclKernelSrc */
 #endif
@@ -255,7 +255,7 @@ typedef struct
     real yy, yz, zz;
 } FlatQuad;
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
 _Static_assert(sizeof(real) == sizeof(double), "OpenCL kernel requires FP64 real == double");
 _Static_assert(sizeof(int) == sizeof(int32_t), "OpenCL int32_t <-> int ABI mismatch");
 
@@ -1136,7 +1136,7 @@ NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
 #endif /* NB_HAVE_AVX512_KERNEL */
 #endif /* NB_HAVE_AVX2_KERNEL */
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
 typedef struct
 {
     double*   bodyPos4;
@@ -1515,7 +1515,7 @@ static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
     const NbCpuSimdCaps* simdCaps = nbGetCpuSimdCaps();
 #endif
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (nbTryMapForceBodyOcl(ctx, st, bodies, accels, dfsOrder,
                              barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2))
     {
@@ -1793,7 +1793,7 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     if (mw_likely(ctx->criterion != Exact))
     {
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
         const int doProf = nbOclProfileEnabled();
         double t0 = 0.0, t1 = 0.0;
         if (mw_unlikely(doProf))
@@ -1806,7 +1806,7 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
         if (nbStatusIsFatal(rc))
             return rc;
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
         if (mw_unlikely(doProf))
         {
             t1 = nbOclNowMs();
@@ -1814,7 +1814,7 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
         }
 #endif
         nbBuildFlatTreeAndQuad(ctx, st);
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
         if (mw_unlikely(doProf))
         {
             g_oclProf.treeFlatMs += (nbOclNowMs() - t1);

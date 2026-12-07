@@ -209,7 +209,7 @@ if(NBODY_OPENCL)
   list(APPEND nbody_lib_headers ${NBODY_INCLUDE_DIR}/nbody_cl.h)
 endif()
 
-if(WIN32)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(NBODY_OCL_KERNEL_CL  "${NBODY_SRC_DIR}/nbody_grav_kernel.cl")
   set(NBODY_OCL_KERNEL_HDR "${CMAKE_CURRENT_BINARY_DIR}/nbody_grav_kernel_src.h")
   add_custom_command(
@@ -325,6 +325,10 @@ endif()
 
 if(HAVE_LIBRT)
   list(APPEND nbody_link_libs rt)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND HAVE_LIBDL)
+  list(APPEND nbody_link_libs dl)
 endif()
 
 

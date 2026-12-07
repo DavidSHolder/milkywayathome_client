@@ -31,7 +31,7 @@ extern "C" {
 NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st);
 int nbCpuUseAvx2(void);
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
 int nbOclProfileEnabled(void);
 double nbOclProfileNowMs(void);
 void nbOclProfileAddLeapfrogMs(double ms);

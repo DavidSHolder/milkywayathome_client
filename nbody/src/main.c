@@ -33,7 +33,7 @@
 #include "nbody_likelihood.h"
 #include "nbody_defaults.h"
 #include "milkyway_git_version.h"
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
   #include "nbody_grav.h"
   #include "nbody_grav_ocl.h"
 #endif
@@ -676,7 +676,7 @@ int main(int argc, const char* argv[])
         }
     }
 
-#if defined(_WIN32) && DOUBLEPREC
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     nbOclProfileReport();
     nbOclShutdown();
 #endif
