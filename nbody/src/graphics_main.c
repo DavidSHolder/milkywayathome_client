@@ -697,7 +697,6 @@ static scene_t* nbglConnectSharedScene(int instanceId)
     if (!scene)
     {
         mwPerrorW32("Could not map view of file mapping object '%s'", name);
-        UnmapViewOfFile((LPCVOID) scene);
         return NULL;
     }
 
@@ -707,7 +706,6 @@ static scene_t* nbglConnectSharedScene(int instanceId)
     if (size < sizeof(scene_t) || size != nbFindShmemSize(scene->nbody, scene->nSteps))
     {
         mw_printf("Shared memory segment '%s' is impossibly small (%u)\n", name, size);
-        CloseHandle(mapFile);
         UnmapViewOfFile((LPCVOID) scene);
         return NULL;
     }

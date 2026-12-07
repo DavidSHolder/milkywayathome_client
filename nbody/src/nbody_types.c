@@ -63,9 +63,21 @@ int nbDetachSharedScene(NBodyState* st)
   #if USE_POSIX_SHMEM
     if (st->scene)
     {
-        if (shm_unlink(st->scene->shmemName) < 0)
+        size_t sz = st->scene->sceneSize;
+        int unlinkFailed = (shm_unlink(st->scene->shmemName) < 0);
+        if (unlinkFailed)
         {
             mwPerror("Closing shared scene memory '%s'", st->scene->shmemName);
+        }
+        if (sz > 0 && munmap(st->scene, sz) < 0)
+        {
+            mwPerror("Unmapping shared scene memory");
+            st->scene = NULL;
+            return 1;
+        }
+        if (unlinkFailed)
+        {
+            st->scene = NULL;
             return 1;
         }
     }
