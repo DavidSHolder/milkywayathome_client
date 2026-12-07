@@ -1,14 +1,42 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 
 #include "nbody_grav_ocl.h"
 
-#if !defined(_WIN32)
-#error "nbody_grav_ocl.c requires Windows (OpenCL.dll dynamic loading)."
+#if !defined(_WIN32) && !defined(__linux__)
+#error "nbody_grav_ocl.c requires Windows (OpenCL.dll) or Linux (libOpenCL.so.1)."
 #endif
 
+#if defined(_WIN32)
 #include <windows.h>
+#define CL_API_CALL __stdcall
+#define CL_CALLBACK __stdcall
+#define NB_OCL_PATH_MAX MAX_PATH
+typedef HMODULE NbDynLibHandle;
+typedef HANDLE  NbSlotLockHandle;
+#define NB_SLOT_LOCK_INVALID NULL
+#else
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define CL_API_CALL
+#define CL_CALLBACK
+#define NB_OCL_PATH_MAX 4096
+typedef void* NbDynLibHandle;
+typedef int   NbSlotLockHandle;
+#define NB_SLOT_LOCK_INVALID (-1)
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -21,9 +49,6 @@
 /* ============================================================================
  * Minimal Self-Contained OpenCL 1.2 / 2.0 ABI Declarations (Zero CL/cl.h)
  * ============================================================================ */
-
-#define CL_API_CALL __stdcall
-#define CL_CALLBACK __stdcall
 
 typedef int32_t  cl_int;
 typedef uint32_t cl_uint;
@@ -240,7 +265,7 @@ typedef cl_int (CL_API_CALL *PFN_clFinish)(cl_command_queue command_queue);
 #define NB_OCL_AMD_VENDOR_ID   0x1002u
 
 typedef struct OclApi {
-    HMODULE                                dll;
+    NbDynLibHandle                         dll;
     PFN_clGetPlatformIDs                   clGetPlatformIDs;
     PFN_clGetPlatformInfo                  clGetPlatformInfo;
     PFN_clGetDeviceIDs                     clGetDeviceIDs;
@@ -374,13 +399,17 @@ static void CL_CALLBACK oclContextNotify(
  * Load symbol via memcpy to avoid GCC -Wcast-function-type under -Wall -Wextra.
  */
 static int loadOclSymbol(
-    HMODULE     dll,
-    const char* name,
-    void*       outFnPtr,
-    size_t      outFnPtrSize,
-    int         required)
+    NbDynLibHandle dll,
+    const char*    name,
+    void*          outFnPtr,
+    size_t         outFnPtrSize,
+    int            required)
 {
+#if defined(_WIN32)
     FARPROC sym = GetProcAddress(dll, name);
+#else
+    void* sym = dlsym(dll, name);
+#endif
     if (!sym) {
         if (required) {
             fprintf(stderr, "[nbody_ocl] Missing required OpenCL symbol: %s\n", name);
@@ -413,12 +442,25 @@ static int loadOclSymbol(
 
 static int loadOpenClDll(OclApi* api)
 {
+#if defined(_WIN32)
     api->dll = LoadLibraryA("OpenCL.dll");
     if (!api->dll) {
         fprintf(stderr, "[nbody_ocl] Could not load OpenCL.dll (Win32 error %lu); falling back to CPU.\n",
                 (unsigned long)GetLastError());
         return -1;
     }
+#else
+    api->dll = dlopen("libOpenCL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!api->dll) {
+        api->dll = dlopen("libOpenCL.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!api->dll) {
+        const char* dlErr = dlerror();
+        fprintf(stderr, "[nbody_ocl] Could not load libOpenCL.so.1 (%s); falling back to CPU.\n",
+                dlErr ? dlErr : "unknown error");
+        return -1;
+    }
+#endif
 
     LOAD_REQ_SYM(api, clGetPlatformIDs);
     LOAD_REQ_SYM(api, clGetPlatformInfo);
@@ -984,7 +1026,7 @@ static int buildCacheFilePath(
     char*                  outPath,
     size_t                 outPathCap)
 {
-    char cacheDir[MAX_PATH];
+    char cacheDir[NB_OCL_PATH_MAX];
     const char* envDir = getenv("NBODY_OCL_CACHE_DIR");
     if (envDir && envDir[0] != '\0') {
         int n = snprintf(cacheDir, sizeof(cacheDir), "%s", envDir);
@@ -992,6 +1034,7 @@ static int buildCacheFilePath(
             return -1;
         }
     } else {
+#if defined(_WIN32)
         const char* base = getenv("LOCALAPPDATA");
         if (!base || base[0] == '\0') {
             base = getenv("TEMP");
@@ -1003,6 +1046,27 @@ static int buildCacheFilePath(
         if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
             return -1;
         }
+#else
+        const char* xdg = getenv("XDG_CACHE_HOME");
+        const char* home = getenv("HOME");
+        int n = 0;
+        if (xdg && xdg[0] != '\0') {
+            (void)mkdir(xdg, 0755);
+            n = snprintf(cacheDir, sizeof(cacheDir), "%s/milkyway_nbody_ocl_cache", xdg);
+        } else if (home && home[0] != '\0') {
+            char parentDir[NB_OCL_PATH_MAX];
+            int pn = snprintf(parentDir, sizeof(parentDir), "%s/.cache", home);
+            if (pn > 0 && (size_t)pn < sizeof(parentDir)) {
+                (void)mkdir(parentDir, 0755);
+            }
+            n = snprintf(cacheDir, sizeof(cacheDir), "%s/.cache/milkyway_nbody_ocl_cache", home);
+        } else {
+            n = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache");
+        }
+        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+            return -1;
+        }
+#endif
     }
 
     /* Strip trailing slashes */
@@ -1011,12 +1075,25 @@ static int buildCacheFilePath(
         cacheDir[--dlen] = '\0';
     }
 
+#if defined(_WIN32)
     if (!CreateDirectoryA(cacheDir, NULL)) {
         DWORD e = GetLastError();
         if (e != ERROR_ALREADY_EXISTS) {
             return -1;
         }
     }
+#else
+    if (mkdir(cacheDir, 0755) != 0 && errno != EEXIST) {
+        /* Fallback to /tmp if $HOME/.cache is read-only (e.g., sandboxed systemd BOINC service) */
+        int fn = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache");
+        if (fn <= 0 || (size_t)fn >= sizeof(cacheDir)) {
+            return -1;
+        }
+        if (mkdir(cacheDir, 0777) != 0 && errno != EEXIST) {
+            return -1;
+        }
+    }
+#endif
 
     char devSan[96];
     char drvSan[96];
@@ -1024,8 +1101,13 @@ static int buildCacheFilePath(
     sanitizeForFilename(chosen->driverVersion, drvSan, sizeof(drvSan));
     uint64_t hash = fnv1a64(kernelSource);
 
+#if defined(_WIN32)
     int n = snprintf(outPath, outPathCap, "%s\\nbGravity_%s_%s_%016" PRIx64 ".hsaco",
                      cacheDir, devSan, drvSan, hash);
+#else
+    int n = snprintf(outPath, outPathCap, "%s/nbGravity_%s_%s_%016" PRIx64 ".hsaco",
+                     cacheDir, devSan, drvSan, hash);
+#endif
     return (n > 0 && (size_t)n < outPathCap) ? 0 : -1;
 }
 
@@ -1106,9 +1188,13 @@ cleanup:
 
 static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_t size)
 {
-    char tmpPath[MAX_PATH + 32];
-    int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%lu",
-                     path, (unsigned long)GetCurrentProcessId());
+    char tmpPath[NB_OCL_PATH_MAX + 32];
+#if defined(_WIN32)
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%lu", path, pid);
     if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
         return;
     }
@@ -1120,12 +1206,22 @@ static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_
     size_t written = fwrite(bytes, 1u, size, fp);
     int closeRc = fclose(fp);
     if (written != size || closeRc != 0) {
+#if defined(_WIN32)
         (void)DeleteFileA(tmpPath);
+#else
+        (void)unlink(tmpPath);
+#endif
         return;
     }
+#if defined(_WIN32)
     if (!MoveFileExA(tmpPath, path, MOVEFILE_REPLACE_EXISTING)) {
         (void)DeleteFileA(tmpPath);
     }
+#else
+    if (rename(tmpPath, path) != 0) {
+        (void)unlink(tmpPath);
+    }
+#endif
 }
 
 static cl_program tryLoadCachedProgram(
@@ -1237,7 +1333,7 @@ typedef struct OclSlotConfig {
     int  feederPCores;
     int  cpuECores;
     int  allowIgpu;
-    char sourcePath[MAX_PATH];
+    char sourcePath[NB_OCL_PATH_MAX];
 } OclSlotConfig;
 
 typedef struct OclCpuTopology {
@@ -1245,32 +1341,48 @@ typedef struct OclCpuTopology {
     int       isHybrid;
     int       nPhysPCores;
     int       pcorePrimary[64];
+#if defined(_WIN32)
     DWORD_PTR ecoreMask;
+#else
+    int       hasECores;
+    cpu_set_t ecoreMask;
+#endif
 } OclCpuTopology;
 
 typedef struct OclSlotState {
-    int            manualMode;
-    int            firstCallDone;
-    unsigned int   stepCalls;
-    int            heldDev;        /* -1 if none, else 0 or 1 */
-    int            heldSlot;       /* 0..gpuSlots[heldDev]-1 */
-    int            globalSlotIdx;  /* 0..5 across gpu0 + gpu1 */
-    HANDLE         slotMutex;
-    OclSlotConfig  cachedCfg;
+    int              manualMode;
+    int              firstCallDone;
+    unsigned int     stepCalls;
+    int              heldDev;        /* -1 if none, else 0 or 1 */
+    int              heldSlot;       /* 0..gpuSlots[heldDev]-1 */
+    int              globalSlotIdx;  /* 0..5 across gpu0 + gpu1 */
+    NbSlotLockHandle slotMutex;
+    OclSlotConfig    cachedCfg;
 
     /* Saved original scheduling state */
-    int            origSaved;
-    DWORD          origProcPrio;
-    int            origThreadPrio;
-    DWORD_PTR      origThreadAffinity;
-    int            pinMode;        /* 0 = none/restored, 1 = feeder P-core, 2 = E-core quarantine */
-    int            pinnedCpu;
-    int            noGpuOnHost;    /* 1 if GPU0 init failed (no eligible FP64 GPU): keep full P+E scheduling */
+    int              origSaved;
+#if defined(_WIN32)
+    DWORD            origProcPrio;
+    int              origThreadPrio;
+    DWORD_PTR        origThreadAffinity;
+#else
+    int              origNice;
+    cpu_set_t        origThreadAffinity;
+    int              origAffinityValid;
+#endif
+    int              pinMode;        /* 0 = none/restored, 1 = feeder P-core, 2 = E-core quarantine */
+    int              pinnedCpu;
+    int              noGpuOnHost;    /* 1 if GPU0 init failed (no eligible FP64 GPU): keep full P+E scheduling */
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NULL, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
+#if defined(_WIN32)
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
+#else
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, 0, {{0}}, 0, 0, -1, 0 };
+#endif
 
+#if defined(_WIN32)
 static int lowestBitIndex(DWORD_PTR mask)
 {
     int idx = 0;
@@ -1493,6 +1605,204 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
         restoreScheduling();
     }
 }
+#else /* __linux__ */
+static int parseLinuxCpuListFile(const char* path, cpu_set_t* outSet, int* outCount)
+{
+    CPU_ZERO(outSet);
+    *outCount = 0;
+
+    FILE* fp = fopen(path, "r");
+    if (!fp) {
+        return -1;
+    }
+    char buf[512];
+    if (!fgets(buf, (int)sizeof(buf), fp)) {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    const char* p = buf;
+    while (*p != '\0') {
+        while (*p != '\0' && (isspace((unsigned char)*p) || *p == ',')) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char* end1 = NULL;
+        long a = strtol(p, &end1, 10);
+        if (end1 == p || a < 0) {
+            break;
+        }
+        long b = a;
+        if (*end1 == '-') {
+            char* end2 = NULL;
+            b = strtol(end1 + 1, &end2, 10);
+            if (end2 == end1 + 1 || b < a) {
+                break;
+            }
+            p = end2;
+        } else {
+            p = end1;
+        }
+        for (long c = a; c <= b && c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET((int)c, outSet)) {
+                CPU_SET((int)c, outSet);
+                (*outCount)++;
+            }
+        }
+    }
+    return (*outCount > 0) ? 0 : -1;
+}
+
+static int getPrimarySiblingCpu(int cpu)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    cpu_set_t sibs;
+    int nSibs = 0;
+    if (parseLinuxCpuListFile(path, &sibs, &nSibs) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &sibs)) {
+                return c;
+            }
+        }
+    }
+    return cpu;
+}
+
+static void addUniquePCorePrimary(int prim)
+{
+    if (prim < 0 || g_cpuTopo.nPhysPCores >= 64) {
+        return;
+    }
+    for (int i = 0; i < g_cpuTopo.nPhysPCores; ++i) {
+        if (g_cpuTopo.pcorePrimary[i] == prim) {
+            return;
+        }
+    }
+    g_cpuTopo.pcorePrimary[g_cpuTopo.nPhysPCores++] = prim;
+}
+
+static void detectCpuTopologyOnce(void)
+{
+    if (g_cpuTopo.detected) {
+        return;
+    }
+    g_cpuTopo.detected = 1;
+    CPU_ZERO(&g_cpuTopo.ecoreMask);
+    g_cpuTopo.hasECores = 0;
+
+    cpu_set_t pcoreSet;
+    int nPCoreCpus = 0;
+    cpu_set_t ecoreSet;
+    int nECoreCpus = 0;
+
+    const int haveHybridP = (parseLinuxCpuListFile("/sys/devices/cpu_core/cpus", &pcoreSet, &nPCoreCpus) == 0);
+    const int haveHybridE = (parseLinuxCpuListFile("/sys/devices/cpu_atom/cpus", &ecoreSet, &nECoreCpus) == 0);
+
+    if (haveHybridP && haveHybridE) {
+        g_cpuTopo.isHybrid = 1;
+        g_cpuTopo.ecoreMask = ecoreSet;
+        g_cpuTopo.hasECores = 1;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &pcoreSet)) {
+                addUniquePCorePrimary(getPrimarySiblingCpu(c));
+            }
+        }
+    } else {
+        long nOnline = sysconf(_SC_NPROCESSORS_ONLN);
+        if (nOnline < 1) {
+            nOnline = 1;
+        }
+        if (nOnline > CPU_SETSIZE) {
+            nOnline = CPU_SETSIZE;
+        }
+        for (int c = 0; c < (int)nOnline; ++c) {
+            addUniquePCorePrimary(getPrimarySiblingCpu(c));
+        }
+    }
+
+    for (int i = 0; i < g_cpuTopo.nPhysPCores; ++i) {
+        for (int j = i + 1; j < g_cpuTopo.nPhysPCores; ++j) {
+            if (g_cpuTopo.pcorePrimary[j] < g_cpuTopo.pcorePrimary[i]) {
+                int tmp = g_cpuTopo.pcorePrimary[i];
+                g_cpuTopo.pcorePrimary[i] = g_cpuTopo.pcorePrimary[j];
+                g_cpuTopo.pcorePrimary[j] = tmp;
+            }
+        }
+    }
+}
+
+static void saveOriginalSchedulingOnce(void)
+{
+    if (g_slot.origSaved) {
+        return;
+    }
+    errno = 0;
+    int niceVal = getpriority(PRIO_PROCESS, 0);
+    g_slot.origNice = (errno == 0) ? niceVal : 0;
+    CPU_ZERO(&g_slot.origThreadAffinity);
+    g_slot.origAffinityValid = (sched_getaffinity(0, sizeof(g_slot.origThreadAffinity), &g_slot.origThreadAffinity) == 0);
+    g_slot.origSaved = 1;
+}
+
+static void restoreScheduling(void)
+{
+    if (!g_slot.origSaved || g_slot.pinMode == 0) {
+        return;
+    }
+    (void)setpriority(PRIO_PROCESS, 0, g_slot.origNice);
+    if (g_slot.origAffinityValid) {
+        (void)sched_setaffinity(0, sizeof(g_slot.origThreadAffinity), &g_slot.origThreadAffinity);
+    }
+    g_slot.pinMode = 0;
+    g_slot.pinnedCpu = -1;
+}
+
+static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
+{
+    detectCpuTopologyOnce();
+    saveOriginalSchedulingOnce();
+
+    /* Best-effort priority boost (silently ignored if unprivileged) */
+    (void)setpriority(PRIO_PROCESS, 0, -5);
+
+    g_slot.pinnedCpu = -1;
+    if (feederPCores && g_cpuTopo.nPhysPCores > 0) {
+        int cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpu, &set);
+            if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+                g_slot.pinnedCpu = cpu;
+            }
+        }
+    } else if (g_slot.origAffinityValid) {
+        (void)sched_setaffinity(0, sizeof(g_slot.origThreadAffinity), &g_slot.origThreadAffinity);
+    }
+    g_slot.pinMode = 1;
+}
+
+static void applyECoreQuarantine(const OclSlotConfig* cfg)
+{
+    detectCpuTopologyOnce();
+    saveOriginalSchedulingOnce();
+
+    if ((cfg->gpuSlots[0] + cfg->gpuSlots[1]) > 0 && cfg->cpuECores && g_cpuTopo.hasECores) {
+        if (g_slot.pinMode != 2) {
+            (void)setpriority(PRIO_PROCESS, 0, g_slot.origNice);
+            (void)sched_setaffinity(0, sizeof(g_cpuTopo.ecoreMask), &g_cpuTopo.ecoreMask);
+            g_slot.pinMode = 2;
+            g_slot.pinnedCpu = -1;
+        }
+    } else {
+        restoreScheduling();
+    }
+}
+#endif /* _WIN32 / __linux__ */
 
 static char* trimAscii(char* s)
 {
@@ -1521,8 +1831,8 @@ static void loadSlotConfig(OclSlotConfig* cfg)
     if (envCfg && envCfg[0] != '\0') {
         candidates[nCand++] = envCfg;
     }
-    candidates[nCand++] = ".\\gpu_slots.cfg";
-    candidates[nCand++] = "..\\..\\projects\\milkyway.cs.rpi.edu_milkyway\\gpu_slots.cfg";
+    candidates[nCand++] = "./gpu_slots.cfg";
+    candidates[nCand++] = "../../projects/milkyway.cs.rpi.edu_milkyway/gpu_slots.cfg";
 
     FILE* fp = NULL;
     for (int i = 0; i < nCand; ++i) {
@@ -1593,10 +1903,15 @@ static int getEffectiveAllowIgpuPolicy(void)
 
 static void releaseHeldSlotMutex(void)
 {
-    if (g_slot.slotMutex != NULL) {
+    if (g_slot.slotMutex != NB_SLOT_LOCK_INVALID) {
+#if defined(_WIN32)
         (void)ReleaseMutex(g_slot.slotMutex);
         (void)CloseHandle(g_slot.slotMutex);
-        g_slot.slotMutex = NULL;
+#else
+        (void)flock(g_slot.slotMutex, LOCK_UN);
+        (void)close(g_slot.slotMutex);
+#endif
+        g_slot.slotMutex = NB_SLOT_LOCK_INVALID;
     }
     g_slot.heldDev = -1;
     g_slot.heldSlot = -1;
@@ -1605,6 +1920,7 @@ static void releaseHeldSlotMutex(void)
 
 static int tryClaimGpuSlot(const OclSlotConfig* cfg)
 {
+#if defined(_WIN32)
     const char* prefix = getenv("NBODY_OCL_MUTEX_PREFIX");
     if (!prefix || prefix[0] == '\0') {
         prefix = "Local\\MilkyWayNBody";
@@ -1631,6 +1947,37 @@ static int tryClaimGpuSlot(const OclSlotConfig* cfg)
         baseGlobal += cfg->gpuSlots[dev];
     }
     return -1;
+#else
+    const char* rawPrefix = getenv("NBODY_OCL_MUTEX_PREFIX");
+    char prefix[96];
+    if (rawPrefix && rawPrefix[0] != '\0') {
+        sanitizeForFilename(rawPrefix, prefix, sizeof(prefix));
+    } else {
+        snprintf(prefix, sizeof(prefix), "MilkyWayNBody");
+    }
+    int baseGlobal = 0;
+    for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
+        for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
+            char lockPath[256];
+            snprintf(lockPath, sizeof(lockPath), "/tmp/%s_GPU%d_Slot%d.lock", prefix, dev, s);
+            int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+            if (fd < 0) {
+                continue;
+            }
+            (void)fchmod(fd, 0666);
+            if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                g_slot.slotMutex = fd;
+                g_slot.heldDev = dev;
+                g_slot.heldSlot = s;
+                g_slot.globalSlotIdx = baseGlobal + s;
+                return 0;
+            }
+            (void)close(fd);
+        }
+        baseGlobal += cfg->gpuSlots[dev];
+    }
+    return -1;
+#endif
 }
 
 static int ensureBufferCapacity(
@@ -1717,7 +2064,11 @@ static void oclReleaseRuntimeOnly(void)
         (void)g_ocl.api.clReleaseContext(g_ocl.context);
     }
     if (g_ocl.api.dll) {
+#if defined(_WIN32)
         (void)FreeLibrary(g_ocl.api.dll);
+#else
+        (void)dlclose(g_ocl.api.dll);
+#endif
     }
 
     memset(&g_ocl, 0, sizeof(g_ocl));
@@ -1792,7 +2143,7 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     }
 
     /* Try on-disk HSACO binary cache first; fall back to strict IEEE-754 source build. */
-    char cachePath[MAX_PATH];
+    char cachePath[NB_OCL_PATH_MAX];
     const int haveCachePath = (buildCacheFilePath(&chosen, kernelSource, cachePath, sizeof(cachePath)) == 0);
     int cacheHit = 0;
 
@@ -2224,6 +2575,7 @@ void nbOclShutdown(void)
 
 double nbOclNowMs(void)
 {
+#if defined(_WIN32)
     static int g_freqInit = 0;
     static double g_invFreqMs = 0.0;
     LARGE_INTEGER counter;
@@ -2236,6 +2588,13 @@ double nbOclNowMs(void)
     }
     QueryPerformanceCounter(&counter);
     return (double)counter.QuadPart * g_invFreqMs;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
 }
 
 static const NbGpuBackend g_nbOclBackend = {
