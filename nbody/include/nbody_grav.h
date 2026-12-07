@@ -30,6 +30,7 @@ extern "C" {
 /* compute force on all the bodies */
 NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st);
 int nbCpuUseAvx2(void);
+void nbResetFlatTree(void);
 
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
 int nbOclProfileEnabled(void);

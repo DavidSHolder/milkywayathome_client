@@ -136,7 +136,7 @@
       {
           nb_cpuid(regs, 7, 0);
           g_hwAvx2   = (osAvx    && ((regs[1] & (1 << 5))  != 0));
-          g_hwAvx512 = (osAvx512 && ((regs[1] & (1 << 16)) != 0));
+          g_hwAvx512 = (NB_HAVE_AVX512_KERNEL && osAvx512 && ((regs[1] & (1 << 16)) != 0));
           if (maxLeaf >= 0x1A)
           {
               /* CPUID.(EAX=07H, ECX=0):EDX[bit 15] = Hybrid processor */
@@ -330,6 +330,23 @@ static void nbFreeAligned64(void* ptr)
 #endif
 }
 
+void nbResetFlatTree(void)
+{
+    nbFreeAligned64(g_flatTree.nodes);
+    nbFreeAligned64(g_flatTree.quads);
+    nbFreeAligned64(g_flatTree.dfsBodyOrder);
+    g_flatTree.nodes = NULL;
+    g_flatTree.quads = NULL;
+    g_flatTree.dfsBodyOrder = NULL;
+    g_flatTree.lastBodytab = NULL;
+    g_flatTree.nNodes = 0;
+    g_flatTree.nQuads = 0;
+    g_flatTree.nDfsBodies = 0;
+    g_flatTree.capNodes = 0;
+    g_flatTree.capQuads = 0;
+    g_flatTree.capDfsBodies = 0;
+}
+
 typedef struct
 {
     FlatNode* RESTRICT nodes;
@@ -475,6 +492,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = maxNodes + (maxNodes >> 2) + 64;
         nbFreeAligned64(g_flatTree.nodes);
         g_flatTree.nodes = (FlatNode*) nbAllocAligned64((size_t) newCap * sizeof(FlatNode));
+        if (!g_flatTree.nodes)
+        {
+            mw_panic("Failed to allocate flat tree node buffer (%d nodes)\n", newCap);
+        }
         g_flatTree.capNodes = newCap;
     }
     if (ctx->useQuad && maxQuads > g_flatTree.capQuads)
@@ -482,6 +503,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = maxQuads + (maxQuads >> 2) + 64;
         nbFreeAligned64(g_flatTree.quads);
         g_flatTree.quads = (FlatQuad*) nbAllocAligned64((size_t) newCap * sizeof(FlatQuad));
+        if (!g_flatTree.quads)
+        {
+            mw_panic("Failed to allocate flat tree quad buffer (%d quads)\n", newCap);
+        }
         g_flatTree.capQuads = newCap;
     }
     if ((int32_t) st->nbody > g_flatTree.capDfsBodies)
@@ -489,6 +514,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = (int32_t) st->nbody + 64;
         nbFreeAligned64(g_flatTree.dfsBodyOrder);
         g_flatTree.dfsBodyOrder = (int32_t*) nbAllocAligned64((size_t) newCap * sizeof(int32_t));
+        if (!g_flatTree.dfsBodyOrder)
+        {
+            mw_panic("Failed to allocate flat tree DFS body order buffer (%d bodies)\n", newCap);
+        }
         g_flatTree.capDfsBodies = newCap;
     }
 
@@ -652,8 +681,8 @@ static inline __m128d nb_sse2_select(__m128d a, __m128d b, __m128d mask)
 
 /*
  * Gather-free 2-bodies-vs-1-node baseline SSE2 packet walk over the flattened DFS tree.
- * Targets Intel hybrid E-cores (native 128-bit FP64 pipe, avoiding double-pumped 256-bit
- * vdivpd/vsqrtpd) and pre-AVX2 x86-64 CPUs. Strictly non-FMA and bit-identical to scalar.
+ * Targets pre-AVX2 x86-64 CPUs (and NBODY_CPU_SIMD=sse2); Intel hybrid E-cores remain on
+ * scalar nbGravity. Strictly non-FMA and bit-identical to scalar.
  */
 #if defined(__GNUC__)
 static __attribute__((noinline)) void nbGravity2(const NBodyCtx* ctx,
