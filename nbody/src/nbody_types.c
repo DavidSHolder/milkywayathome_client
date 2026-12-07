@@ -35,6 +35,7 @@ along with Milkyway@Home.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 #include "nbody_tree.h"
+#include "nbody_grav.h"
 
 static void freeNBodyTree(NBodyTree* t)
 {
@@ -93,6 +94,7 @@ int destroyNBodyState(NBodyState* st)
     //mw_printf("After Initial\n");
 
     freeNBodyTree(&st->tree);
+    nbResetFlatTree();
     //mw_printf("After Free Tree\n");
     freeFreeCells(st->freeCell);
     //mw_printf("After Free Cells\n");

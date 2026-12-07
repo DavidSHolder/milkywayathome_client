@@ -296,6 +296,23 @@ static void nbFreeAligned64(void* ptr)
 #endif
 }
 
+void nbResetFlatTree(void)
+{
+    nbFreeAligned64(g_flatTree.nodes);
+    nbFreeAligned64(g_flatTree.quads);
+    nbFreeAligned64(g_flatTree.dfsBodyOrder);
+    g_flatTree.nodes = NULL;
+    g_flatTree.quads = NULL;
+    g_flatTree.dfsBodyOrder = NULL;
+    g_flatTree.lastBodytab = NULL;
+    g_flatTree.nNodes = 0;
+    g_flatTree.nQuads = 0;
+    g_flatTree.nDfsBodies = 0;
+    g_flatTree.capNodes = 0;
+    g_flatTree.capQuads = 0;
+    g_flatTree.capDfsBodies = 0;
+}
+
 typedef struct
 {
     FlatNode* RESTRICT nodes;
@@ -441,6 +458,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = maxNodes + (maxNodes >> 2) + 64;
         nbFreeAligned64(g_flatTree.nodes);
         g_flatTree.nodes = (FlatNode*) nbAllocAligned64((size_t) newCap * sizeof(FlatNode));
+        if (!g_flatTree.nodes)
+        {
+            mw_panic("Failed to allocate flat tree node buffer (%d nodes)\n", newCap);
+        }
         g_flatTree.capNodes = newCap;
     }
     if (ctx->useQuad && maxQuads > g_flatTree.capQuads)
@@ -448,6 +469,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = maxQuads + (maxQuads >> 2) + 64;
         nbFreeAligned64(g_flatTree.quads);
         g_flatTree.quads = (FlatQuad*) nbAllocAligned64((size_t) newCap * sizeof(FlatQuad));
+        if (!g_flatTree.quads)
+        {
+            mw_panic("Failed to allocate flat tree quad buffer (%d quads)\n", newCap);
+        }
         g_flatTree.capQuads = newCap;
     }
     if ((int32_t) st->nbody > g_flatTree.capDfsBodies)
@@ -455,6 +480,10 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
         int32_t newCap = (int32_t) st->nbody + 64;
         nbFreeAligned64(g_flatTree.dfsBodyOrder);
         g_flatTree.dfsBodyOrder = (int32_t*) nbAllocAligned64((size_t) newCap * sizeof(int32_t));
+        if (!g_flatTree.dfsBodyOrder)
+        {
+            mw_panic("Failed to allocate flat tree DFS body order buffer (%d bodies)\n", newCap);
+        }
         g_flatTree.capDfsBodies = newCap;
     }
 
