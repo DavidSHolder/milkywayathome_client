@@ -330,6 +330,23 @@ static void nbFreeAligned64(void* ptr)
 #endif
 }
 
+void nbResetFlatTree(void)
+{
+    nbFreeAligned64(g_flatTree.nodes);
+    nbFreeAligned64(g_flatTree.quads);
+    nbFreeAligned64(g_flatTree.dfsBodyOrder);
+    g_flatTree.nodes = NULL;
+    g_flatTree.quads = NULL;
+    g_flatTree.dfsBodyOrder = NULL;
+    g_flatTree.lastBodytab = NULL;
+    g_flatTree.nNodes = 0;
+    g_flatTree.nQuads = 0;
+    g_flatTree.nDfsBodies = 0;
+    g_flatTree.capNodes = 0;
+    g_flatTree.capQuads = 0;
+    g_flatTree.capDfsBodies = 0;
+}
+
 static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32_t needBodies,
                                      int32_t preserveNodes, int32_t preserveQuads, int32_t preserveBodies)
 {
