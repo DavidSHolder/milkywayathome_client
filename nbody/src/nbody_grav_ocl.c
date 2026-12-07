@@ -652,26 +652,6 @@ static int equalsAsciiCaseInsensitive(const char* a, const char* b)
     return (*a == '\0' && *b == '\0');
 }
 
-static int containsAsciiCaseInsensitive(const char* haystack, const char* needle)
-{
-    if (!haystack || !needle || *needle == '\0') {
-        return 0;
-    }
-    for (const char* h = haystack; *h != '\0'; ++h) {
-        const char* p = h;
-        const char* q = needle;
-        while (*p != '\0' && *q != '\0' &&
-               tolower((unsigned char)*p) == tolower((unsigned char)*q)) {
-            ++p;
-            ++q;
-        }
-        if (*q == '\0') {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static int parseAllowIgpuValue(const char* val, int* outPolicy)
 {
     if (!val || val[0] == '\0' || !outPolicy) {
