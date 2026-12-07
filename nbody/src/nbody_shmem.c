@@ -173,7 +173,7 @@ static scene_t* nbOpenMappedSharedSegment(const char* name, size_t size)
 
     if (nbSegmentIsOwned(shmId))
     {
-        shm_unlink(name);
+        close(shmId);
         return NULL;
     }
 
