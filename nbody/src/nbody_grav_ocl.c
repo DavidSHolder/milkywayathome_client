@@ -1076,7 +1076,7 @@ static int buildCacheFilePath(
             }
             n = snprintf(cacheDir, sizeof(cacheDir), "%s/.cache/milkyway_nbody_ocl_cache", home);
         } else {
-            n = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache");
+            n = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
         }
         if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
             return -1;
@@ -1099,12 +1099,12 @@ static int buildCacheFilePath(
     }
 #else
     if (mkdir(cacheDir, 0755) != 0 && errno != EEXIST) {
-        /* Fallback to /tmp if $HOME/.cache is read-only (e.g., sandboxed systemd BOINC service) */
-        int fn = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache");
+        /* Fallback to per-UID /tmp dir if $HOME/.cache is read-only (e.g., sandboxed systemd BOINC service) */
+        int fn = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
         if (fn <= 0 || (size_t)fn >= sizeof(cacheDir)) {
             return -1;
         }
-        if (mkdir(cacheDir, 0777) != 0 && errno != EEXIST) {
+        if (mkdir(cacheDir, 0700) != 0 && errno != EEXIST) {
             return -1;
         }
     }
@@ -1974,12 +1974,12 @@ static int tryClaimGpuSlot(const OclSlotConfig* cfg)
     for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
         for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
             char lockPath[256];
-            snprintf(lockPath, sizeof(lockPath), "/tmp/%s_GPU%d_Slot%d.lock", prefix, dev, s);
-            int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+            snprintf(lockPath, sizeof(lockPath), "/tmp/%s_u%u_GPU%d_Slot%d.lock",
+                     prefix, (unsigned)getuid(), dev, s);
+            int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
             if (fd < 0) {
                 continue;
             }
-            (void)fchmod(fd, 0666);
             if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
                 g_slot.slotMutex = fd;
                 g_slot.heldDev = dev;
