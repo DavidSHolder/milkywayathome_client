@@ -741,7 +741,22 @@ static int selectGpuDeviceEx(
     size_t nGpus = 0;
     size_t capGpus = 0;
 
+    const char* envRusticl = getenv("NBODY_OCL_ALLOW_RUSTICL");
+    const int allowRusticl = (envRusticl && envRusticl[0] != '\0' && strcmp(envRusticl, "0") != 0);
+
     for (cl_uint p = 0; p < nPlatforms; ++p) {
+        if (!allowRusticl) {
+            char platName[128];
+            memset(platName, 0, sizeof(platName));
+            if (api->clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(platName) - 1u, platName, NULL) == CL_SUCCESS &&
+                equalsAsciiCaseInsensitive(platName, "rusticl")) {
+                fprintf(stderr,
+                        "[nbody_ocl] Skipping Mesa rusticl platform (non-IEEE FP64 rounding); "
+                        "install ROCm or NVIDIA OpenCL ICD, or set NBODY_OCL_ALLOW_RUSTICL=1 to override.\n");
+                continue;
+            }
+        }
+
         cl_uint nDevs = 0;
         err = api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nDevs);
         if (err == CL_DEVICE_NOT_FOUND || nDevs == 0) {
