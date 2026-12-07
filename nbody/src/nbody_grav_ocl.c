@@ -2,6 +2,10 @@
 #define _GNU_SOURCE
 #endif
 
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0601
+#endif
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -642,6 +646,26 @@ static int equalsAsciiCaseInsensitive(const char* a, const char* b)
     return (*a == '\0' && *b == '\0');
 }
 
+static int containsAsciiCaseInsensitive(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle || *needle == '\0') {
+        return 0;
+    }
+    for (const char* h = haystack; *h != '\0'; ++h) {
+        const char* p = h;
+        const char* q = needle;
+        while (*p != '\0' && *q != '\0' &&
+               tolower((unsigned char)*p) == tolower((unsigned char)*q)) {
+            ++p;
+            ++q;
+        }
+        if (*q == '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int parseAllowIgpuValue(const char* val, int* outPolicy)
 {
     if (!val || val[0] == '\0' || !outPolicy) {
@@ -743,7 +767,7 @@ static int selectGpuDeviceEx(
             char platName[128];
             memset(platName, 0, sizeof(platName));
             if (api->clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(platName) - 1u, platName, NULL) == CL_SUCCESS &&
-                equalsAsciiCaseInsensitive(platName, "rusticl")) {
+                containsAsciiCaseInsensitive(platName, "rusticl")) {
                 fprintf(stderr,
                         "[nbody_ocl] Skipping Mesa rusticl platform (non-IEEE FP64 rounding); "
                         "install ROCm or NVIDIA OpenCL ICD, or set NBODY_OCL_ALLOW_RUSTICL=1 to override.\n");
@@ -1387,15 +1411,26 @@ typedef struct OclSlotState {
 #endif
     int              pinMode;        /* 0 = none/restored, 1 = feeder P-core, 2 = E-core quarantine */
     int              pinnedCpu;
-    int              noGpuOnHost;    /* 1 if GPU0 init failed (no eligible FP64 GPU): keep full P+E scheduling */
+    int              noGpuOnHost;    /* 1 if no configured FP64 GPU is available: keep full P+E scheduling */
+    int              devUnavailable[NB_OCL_MAX_MANAGED_GPUS];
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
 #if defined(_WIN32)
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0, {0, 0} };
 #else
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, 0, {{0}}, 0, 0, -1, 0 };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, 0, {{0}}, 0, 0, -1, 0, {0, 0} };
 #endif
+
+static int hasAnyAvailableConfiguredGpu(const OclSlotConfig* cfg)
+{
+    for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
+        if (cfg->gpuSlots[dev] > 0 && !g_slot.devUnavailable[dev]) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 #if defined(_WIN32)
 static int lowestBitIndex(DWORD_PTR mask)
@@ -1590,10 +1625,12 @@ static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
         int cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
         DWORD_PTR mask = ((DWORD_PTR)1u) << (unsigned)cpu;
         DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), mask);
-        if (prev != 0 && g_slot.origThreadAffinity == 0) {
-            g_slot.origThreadAffinity = prev;
+        if (prev != 0) {
+            if (g_slot.origThreadAffinity == 0) {
+                g_slot.origThreadAffinity = prev;
+            }
+            g_slot.pinnedCpu = cpu;
         }
-        g_slot.pinnedCpu = cpu;
     } else if (g_slot.origThreadAffinity != 0) {
         (void)SetThreadAffinityMask(GetCurrentThread(), g_slot.origThreadAffinity);
     }
@@ -1605,11 +1642,18 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
     detectCpuTopologyOnce();
     saveOriginalSchedulingOnce();
 
-    if ((cfg->gpuSlots[0] + cfg->gpuSlots[1]) > 0 && cfg->cpuECores && g_cpuTopo.ecoreMask != 0) {
+    if (hasAnyAvailableConfiguredGpu(cfg) && cfg->cpuECores && g_cpuTopo.ecoreMask != 0) {
+        DWORD_PTR targetMask = (g_slot.origThreadAffinity != 0)
+                                   ? (g_cpuTopo.ecoreMask & g_slot.origThreadAffinity)
+                                   : g_cpuTopo.ecoreMask;
+        if (targetMask == 0) {
+            restoreScheduling();
+            return;
+        }
         if (g_slot.pinMode != 2) {
             (void)SetPriorityClass(GetCurrentProcess(), g_slot.origProcPrio);
             (void)SetThreadPriority(GetCurrentThread(), g_slot.origThreadPrio);
-            DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), g_cpuTopo.ecoreMask);
+            DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), targetMask);
             if (prev != 0 && g_slot.origThreadAffinity == 0) {
                 g_slot.origThreadAffinity = prev;
             }
@@ -1806,10 +1850,18 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
     detectCpuTopologyOnce();
     saveOriginalSchedulingOnce();
 
-    if ((cfg->gpuSlots[0] + cfg->gpuSlots[1]) > 0 && cfg->cpuECores && g_cpuTopo.hasECores) {
+    if (hasAnyAvailableConfiguredGpu(cfg) && cfg->cpuECores && g_cpuTopo.hasECores) {
+        cpu_set_t targetSet = g_cpuTopo.ecoreMask;
+        if (g_slot.origAffinityValid) {
+            CPU_AND(&targetSet, &g_cpuTopo.ecoreMask, &g_slot.origThreadAffinity);
+            if (CPU_COUNT(&targetSet) == 0) {
+                restoreScheduling();
+                return;
+            }
+        }
         if (g_slot.pinMode != 2) {
             (void)setpriority(PRIO_PROCESS, 0, g_slot.origNice);
-            (void)sched_setaffinity(0, sizeof(g_cpuTopo.ecoreMask), &g_cpuTopo.ecoreMask);
+            (void)sched_setaffinity(0, sizeof(targetSet), &targetSet);
             g_slot.pinMode = 2;
             g_slot.pinnedCpu = -1;
         }
@@ -1942,6 +1994,10 @@ static int tryClaimGpuSlot(const OclSlotConfig* cfg)
     }
     int baseGlobal = 0;
     for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
+        if (g_slot.devUnavailable[dev]) {
+            baseGlobal += cfg->gpuSlots[dev];
+            continue;
+        }
         for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
             char name[160];
             snprintf(name, sizeof(name), "%s_GPU%d_Slot%d", prefix, dev, s);
@@ -1972,6 +2028,10 @@ static int tryClaimGpuSlot(const OclSlotConfig* cfg)
     }
     int baseGlobal = 0;
     for (int dev = 0; dev < NB_OCL_MAX_MANAGED_GPUS; ++dev) {
+        if (g_slot.devUnavailable[dev]) {
+            baseGlobal += cfg->gpuSlots[dev];
+            continue;
+        }
         for (int s = 0; s < cfg->gpuSlots[dev]; ++s) {
             char lockPath[256];
             snprintf(lockPath, sizeof(lockPath), "/tmp/%s_u%u_GPU%d_Slot%d.lock",
@@ -2217,11 +2277,19 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     g_ocl.ready = 1;
 
     if (g_slot.heldDev >= 0) {
-        fprintf(stderr,
-                "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
-                chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
-                g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
-                cacheHit ? "HIT" : "MISS");
+        if (g_slot.pinnedCpu >= 0) {
+            fprintf(stderr,
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
+                    chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
+                    g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
+                    cacheHit ? "HIT" : "MISS");
+        } else {
+            fprintf(stderr,
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d | Cache: %s\n",
+                    chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
+                    g_slot.heldDev, g_slot.heldSlot,
+                    cacheHit ? "HIT" : "MISS");
+        }
     } else {
         fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Cache: %s\n",
                 chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
@@ -2276,7 +2344,10 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
                 return 1;
             }
             releaseHeldSlotMutex();
-            if (claimedDev == 0) {
+            if (claimedDev >= 0 && claimedDev < NB_OCL_MAX_MANAGED_GPUS) {
+                g_slot.devUnavailable[claimedDev] = 1;
+            }
+            if (claimedDev == 0 || !hasAnyAvailableConfiguredGpu(&g_slot.cachedCfg)) {
                 /* No eligible FP64 GPU on host: keep full P+E OS scheduling (no E-core quarantine). */
                 g_slot.noGpuOnHost = 1;
                 restoreScheduling();
@@ -2327,23 +2398,34 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
     }
 
     /* Currently on CPU overflow: check every 16 steps against cached config (reloaded every 64 steps). */
-    if ((g_slot.cachedCfg.gpuSlots[0] + g_slot.cachedCfg.gpuSlots[1]) > 0 &&
+    if (hasAnyAvailableConfiguredGpu(&g_slot.cachedCfg) &&
         tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
         const int claimedDev = g_slot.heldDev;
         restoreScheduling();
         if (nbOclInitOnDevice(kernelSource, claimedDev) == 0) {
             applyFeederScheduling(g_slot.globalSlotIdx, g_slot.cachedCfg.feederPCores);
-            fprintf(stderr,
-                    "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
-                    g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu, step);
+            if (g_slot.pinnedCpu >= 0) {
+                fprintf(stderr,
+                        "[nbody_ocl] Promoted overflow task to GPU%d#%d (P-core CPU %d) at step %u.\n",
+                        g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu, step);
+            } else {
+                fprintf(stderr,
+                        "[nbody_ocl] Promoted overflow task to GPU%d#%d at step %u.\n",
+                        g_slot.heldDev, g_slot.heldSlot, step);
+            }
             return 1;
         }
         releaseHeldSlotMutex();
-        if (claimedDev == 0) {
+        if (claimedDev >= 0 && claimedDev < NB_OCL_MAX_MANAGED_GPUS) {
+            g_slot.devUnavailable[claimedDev] = 1;
+        }
+        if (claimedDev == 0 || !hasAnyAvailableConfiguredGpu(&g_slot.cachedCfg)) {
             g_slot.noGpuOnHost = 1;
             restoreScheduling();
             return 0;
         }
+        applyECoreQuarantine(&g_slot.cachedCfg);
+        return 0;
     }
 
     if (isConfigPoll) {
