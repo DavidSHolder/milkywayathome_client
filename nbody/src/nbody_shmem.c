@@ -559,8 +559,14 @@ static int nbPushCircularQueue(NBodyCircularQueue* queue, const NBodyCtx* ctx, N
     if (nextTail != head)
     {
         nbWriteSnapshot(queue, tail, ctx, st, cmPos);
-        nbUpdateDisplayedOrbitTrace(nbSceneGetOrbitTrace(st->scene), st->orbitTrace,
-                                    (st->step <= st->scene->nSteps) ? (int) st->step : (int) st->scene->nSteps);
+        if (st->orbitTrace)
+        {
+            size_t maxTrace = (st->nOrbitTrace < (size_t) st->scene->nSteps)
+                              ? st->nOrbitTrace
+                              : (size_t) st->scene->nSteps;
+            size_t traceCount = ((size_t) st->step <= maxTrace) ? (size_t) st->step : maxTrace;
+            nbUpdateDisplayedOrbitTrace(nbSceneGetOrbitTrace(st->scene), st->orbitTrace, (int) traceCount);
+        }
 
         OPA_store_int(&queue->tail, nextTail);
         return TRUE;

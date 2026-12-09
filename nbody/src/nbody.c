@@ -482,11 +482,15 @@ int nbMain(const NBodyFlags* nbf)
             mw_printf("Failed to create shared scene\n");
         }
 
+        if (st->scene)
+        {
+            /* Make sure the first scene is available immediately for both BOINC
+             * "Show Graphics" and --visualizer launches */
+            nbForceUpdateDisplayedBodies(ctx, st);
+        }
+
         if (nbf->visualizer && st->scene)
         {
-            /* Make sure the first scene is available for the launched graphics */
-            nbForceUpdateDisplayedBodies(ctx, st);
-
             /* Launch graphics and make sure we are sure the graphics is
             * attached in case we are using blocking mode */
             nbLaunchVisualizer(st, nbf->graphicsBin, nbf->visArgs);

@@ -89,6 +89,12 @@ void OrbitTrace::updatePoints(const FloatPos* cmList, GLuint step)
     if (step >= this->maxPoints)
         return;
 
+    if (step < this->nPoints)
+        this->nPoints = 0;
+
+    if (step == this->nPoints)
+        return;
+
     glBindBuffer(GL_ARRAY_BUFFER, this->cmPosBuffer);
     glBufferSubData(GL_ARRAY_BUFFER,
                     4 * sizeof(GLfloat) * this->nPoints,
