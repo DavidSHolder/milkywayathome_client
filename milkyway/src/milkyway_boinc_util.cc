@@ -129,7 +129,12 @@ static const int debugOptions = BOINC_DIAG_DUMPCALLSTACKENABLED
 static int mwBoincInitGraphics(MWInitType type)
 {
     bool useDebug = !!(type & MW_DEBUG);
-    return boinc_init_graphics_diagnostics(useDebug ? debugOptions : BOINC_DIAG_DEFAULTS);
+    int rc = boinc_init_graphics_diagnostics(useDebug ? debugOptions : BOINC_DIAG_DEFAULTS);
+    if (boinc_file_exists("init_data.xml"))
+    {
+        boinc_parse_init_data_file();
+    }
+    return rc;
 }
 
 static int mwBoincInitNormal(MWInitType type)
