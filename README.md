@@ -1,33 +1,44 @@
-# MilkyWay@home N-Body — Unofficial Zero-FMA OpenCL & Runtime SIMD Fork
+# MilkyWay@home N-Body: Unofficial Zero-FMA OpenCL & Runtime SIMD Fork
 
-> **Unofficial community fork** of [`Milkyway-at-home/milkywayathome_client`](https://github.com/Milkyway-at-home/milkywayathome_client) implementing **bit-identical (`0.0`-drift, `0`-FMA)** CPU runtime SIMD (`SSE2` / `AVX2` / `AVX-512`) and OpenCL GPU offload for MilkyWay@home N-Body **`v1.96`** (`milkyway_nbody`) and **`v1.97`** (`milkyway_nbody_orbit_fitting`), plus six upstream bugfixes.
+> **Unofficial community fork** of [`Milkyway-at-home/milkywayathome_client`](https://github.com/Milkyway-at-home/milkywayathome_client) implementing **bit-identical (`0.0`-drift, `0`-FMA)** CPU runtime SIMD (`AVX-512` / `AVX2` / `SSE2` / scalar) and multi-vendor OpenCL FP64 GPU offload for MilkyWay@home N-Body **`v1.96`** (`milkyway_nbody`) and **`v1.97`** (`milkyway_nbody_orbit_fitting`) on **Windows x64** and **Linux x86_64**, plus six upstream bugfixes and restored Windows BOINC "Show Graphics" / screensaver support.
 >
 > Originally started as a personal custom-app optimization project for a single machine, and published openly after uncovering broader CPU/GPU speedups and upstream bugs that may be useful to other volunteers and developers.
 
-- **Prebuilt Windows x64 Kits, Standalone Test Kit & 10-Page Technical Report (PDF):** [Latest Release (`v1.96-1.97-ocl-r1`)](https://github.com/DavidSHolder/milkywayathome_client/releases/latest)
+- **Prebuilt Windows x64 & Linux x86_64 Kits, Standalone Test Kit & Technical Report (PDF):** [Latest Release (`v1.96-1.97-ocl-r3`)](https://github.com/DavidSHolder/milkywayathome_client/releases/latest)
 - **Fork Architecture, Three-Tier Portability Split & Exact Build Flags:** [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md)
-- **Source Branches:** [`v1.96-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.96-ocl-simd) (N-Body v1.96, default) · [`v1.97-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.97-ocl-simd) (N-Body Orbit Fitting v1.97, current branch)
+- **Source Branches:** [`v1.96-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.96-ocl-simd) (N-Body v1.96, default) | [`v1.97-ocl-simd`](https://github.com/DavidSHolder/milkywayathome_client/tree/v1.97-ocl-simd) (N-Body Orbit Fitting v1.97, current branch)
 - **Support & Feedback:** Please report any issues or cross-hardware `test_report.txt` results in [this fork's Issues](https://github.com/DavidSHolder/milkywayathome_client/issues) rather than official MilkyWay@home support threads.
+
+> **Important (`v1.97` Checkpoints):** Our `v1.97` `ctx->eps2` checkpoint-segfault fix uses a fork-specific checkpoint binary layout that is not binary-compatible with Stock `v1.97` or upstream PR #253. Always drain queued tasks before installing `app_info.xml` or switching between `v1.97` builds.
 
 ### Quick Install (Windows x64 BOINC)
 
 1. **Download a kit** from the [Latest Release](https://github.com/DavidSHolder/milkywayathome_client/releases/latest) and extract it:
-   - **`milkyway_nbody_win64_ocl_kit.zip`** — Unified OpenCL FP64 GPU + runtime CPU SIMD (`AVX-512` / `AVX2` / `SSE2` automatic fallback).
-   - **`milkyway_nbody_win64_cpu_kit.zip`** — Pure CPU runtime SIMD only (zero OpenCL probing).
-   - **`milkyway_cross_hw_test_kit.zip`** — Optional standalone benchmark & exact-validation kit (no BOINC changes; just extract and run `run_test.bat`).
+   - **`milkyway_nbody_win64_ocl_kit.zip`** - Unified OpenCL FP64 GPU + runtime CPU SIMD (`AVX-512` / `AVX2` / `SSE2` / scalar) + unified `v1.96`/`v1.97` BOINC graphics.
+   - **`milkyway_nbody_win64_cpu_kit.zip`** - Pure CPU runtime SIMD only (zero OpenCL probing) + unified `v1.96`/`v1.97` BOINC graphics.
+   - **`milkyway_cross_hw_test_kit.zip`** - Optional standalone benchmark & exact-validation kit (no BOINC changes; extract and run `run_test.bat`).
 2. **Drain existing stock tasks first:** In BOINC Manager, set MilkyWay@home to **No new tasks** and let queued stock workunits finish and report (installing `app_info.xml` while stock tasks are queued causes BOINC to discard them).
-3. **Exit BOINC completely:** *File → Exit BOINC* (check **Stop running tasks**).
-4. **Run the 1-click installer:** Right-click **`install_ocl.bat`** (or **`install_cpu.bat`** for the Pure CPU kit) inside the extracted folder → **Run as administrator**, and pick:
+3. **Exit BOINC completely:** *File -> Exit BOINC* (check **Stop running tasks**).
+4. **Run the 1-click installer:** Right-click **`install_ocl.bat`** (or **`install_cpu.bat`** for the Pure CPU kit) inside the extracted folder -> **Run as administrator**, and pick:
    - **`[1]`** Install `v1.96` only *(recommended default)*
    - **`[2]`** Install both `v1.96` and `v1.97` Orbit Fitting
    - **`[3]`** Uninstall *(restore stock BOINC apps)*
-   *(It backs up existing files and verifies every binary's SHA-256 automatically.)*
+   *(Backs up existing files, preserves any existing `gpu_slots.cfg` on upgrade, and verifies every binary's SHA-256 automatically.)*
 5. **Restart BOINC Manager** and click **Allow new tasks**.
 6. **Optional live GPU toggle / multi-GPU / uninstall:**
-   - Right-click **`gpu_mode.bat`** → **Run as administrator** to check status, switch between default crunch (`gpu0=2`), custom multi-GPU slot counts (`gpu0` / `gpu1`), or gaming / CPU-only mode without restarting BOINC.
-   - To uninstall later: exit BOINC, right-click `install_ocl.bat` (or `install_cpu.bat`) → **Run as administrator**, and pick **`[3]`**.
+   - Right-click **`gpu_mode.bat`** -> **Run as administrator** to check status, switch between default crunch (`gpu0=2`), custom multi-GPU slot counts (`gpu0` / `gpu1`; on integrated GPUs like Radeon 680M/780M/890M/Vega, `gpu0=1` is recommended), or gaming / CPU-only mode without restarting BOINC.
+   - To uninstall later: exit BOINC, right-click `install_ocl.bat` (or `install_cpu.bat`) -> **Run as administrator**, and pick **`[3]`**.
 
-*Note: Prebuilt binaries are unsigned (Windows SmartScreen may prompt on first run). You can verify every `.exe` against `SHA256SUMS.txt` on the release page or compile from source using the exact GPL-3.0 instructions in [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md).*
+### Quick Install (Linux x86_64 BOINC, `glibc >= 2.35`)
+
+1. **Download a kit** from the [Latest Release](https://github.com/DavidSHolder/milkywayathome_client/releases/latest) and extract it:
+   - **`milkyway_nbody_linux64_ocl_kit.tar.gz`** - Unified OpenCL GPU (AMD ROCm / NVIDIA proprietary OpenCL ICD; Mesa `rusticl` auto-skipped to preserve `0.0` FP64 drift) + runtime CPU SIMD (`v1.96` & `v1.97`).
+   - **`milkyway_nbody_linux64_cpu_kit.tar.gz`** - Pure CPU runtime SIMD (`v1.96` & `v1.97`, links only `libc.so.6` + `libm.so.6`).
+2. **Drain queued tasks and stop BOINC:** `sudo systemctl stop boinc-client`
+3. **Install:** `sudo ./install_to_boinc.sh` (for OpenCL GPU access, ensure `sudo usermod -aG render,video boinc`).
+4. **Start BOINC:** `sudo systemctl start boinc-client` (use `./gpu_mode.sh status|on|off|set <gpu0> [gpu1]` for live no-restart GPU control).
+
+*Note: Prebuilt Windows binaries are unsigned (Windows SmartScreen may prompt on first run). You can verify every archive and executable against `SHA256SUMS.txt` on the release page or compile from source using the exact GPL-3.0 instructions in [`README_OCL.md`](https://github.com/DavidSHolder/milkywayathome_client/blob/v1.96-ocl-simd/README_OCL.md).*
 
 ---
 
