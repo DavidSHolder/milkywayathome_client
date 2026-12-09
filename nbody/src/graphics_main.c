@@ -815,6 +815,7 @@ static int nbglGetExclusiveSceneAccess(scene_t* scene)
 
             /* Process is dead, steal the lock */
             nbglReleaseSceneLocks(scene);
+            OPA_store_int(&scene->attachedLock, pid);
             return 0;
         }
     }

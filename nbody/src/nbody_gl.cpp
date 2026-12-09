@@ -784,15 +784,28 @@ bool NBodyGraphics::waitForSceneData()
 {
     int ownerPID = OPA_load_int(&this->scene->ownerPID);
 
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glfwSwapBuffers(this->window);
+
     while (!this->readSceneData())
     {
+        glfwPollEvents();
+
+        if (glfwWindowShouldClose(this->window))
+        {
+            mw_printf("Graphics window closed while waiting for initial scene\n");
+            return true;
+        }
+
         if (mw_status_quit_request() || mw_status_abort_request())
         {
             mw_printf("BOINC requested quit while waiting for initial scene\n");
             return true;
         }
 
-        if (!mwProcessIsAlive(ownerPID))
+        ownerPID = OPA_load_int(&this->scene->ownerPID);
+        if (ownerPID == 0 || !mwProcessIsAlive(ownerPID))
         {
             mw_printf("Scene owner process (%d) not alive waiting for initial scene\n", ownerPID);
             return true;
