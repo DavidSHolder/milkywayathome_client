@@ -233,6 +233,7 @@ void nbFreeCellSlabPool(void)
     g_cellSlab.capChunks = 0;
     g_cellSlab.curChunk = 0;
     g_cellSlab.curIdx = 0;
+    nbFreeCompactTreePool();
 }
 
 /* makecell: return pointer to free cell from contiguous slab pool. */
@@ -515,6 +516,314 @@ NBodyStatus nbMakeTreeNoThreadOrdered(const NBodyCtx* ctx,
 NBodyStatus nbMakeTreeNoThread(const NBodyCtx* ctx, NBodyState* st)
 {
     return nbMakeTreeNoThreadOrdered(ctx, st, NULL, 0);
+}
+
+/* ============================================================================
+ * 64-byte single-cache-line, 32-bit indexed compact octree pool (r4)
+ * Index 0 = empty, >0 = child cell index (1 = root), <0 = -(bodyIdx + 1).
+ * Preserves exact IEEE-754 Stock midpoint splits, CofM summation order,
+ * critical radius calculation, and 0.0 likelihood drift.
+ * ============================================================================ */
+
+typedef struct
+{
+    NBCompactCell* cells;
+    real*          rcrit2;
+    int32_t        nCells;   /* highest valid index (1 = root, 0 = unused) */
+    int32_t        capCells;
+} CompactTreePool;
+
+static CompactTreePool g_compactTree = { NULL, NULL, 0, 0 };
+
+static void nbEnsureCompactCap(int32_t needed)
+{
+    if (mw_likely(needed <= g_compactTree.capCells))
+        return;
+
+    int32_t newCap = g_compactTree.capCells ? g_compactTree.capCells : 32768;
+    while (newCap < needed)
+        newCap *= 2;
+
+    NBCompactCell* newCells = (NBCompactCell*) mwMallocA((size_t) newCap * sizeof(NBCompactCell));
+    real* newRcrit2 = (real*) mwMallocA((size_t) newCap * sizeof(real));
+    if (!newCells || !newRcrit2)
+    {
+        mw_fail("Failed to allocate compact octree pool (%d cells)\n", newCap);
+    }
+
+    if (g_compactTree.nCells > 0 && g_compactTree.cells)
+    {
+        memcpy(newCells, g_compactTree.cells, (size_t) (g_compactTree.nCells + 1) * sizeof(NBCompactCell));
+        memcpy(newRcrit2, g_compactTree.rcrit2, (size_t) (g_compactTree.nCells + 1) * sizeof(real));
+    }
+
+    mwFreeA(g_compactTree.cells);
+    mwFreeA(g_compactTree.rcrit2);
+    g_compactTree.cells = newCells;
+    g_compactTree.rcrit2 = newRcrit2;
+    g_compactTree.capCells = newCap;
+}
+
+void nbFreeCompactTreePool(void)
+{
+    mwFreeA(g_compactTree.cells);
+    mwFreeA(g_compactTree.rcrit2);
+    g_compactTree.cells = NULL;
+    g_compactTree.rcrit2 = NULL;
+    g_compactTree.nCells = 0;
+    g_compactTree.capCells = 0;
+}
+
+const NBCompactCell* nbGetCompactCells(const real** outRcrit2, int32_t* outNCells)
+{
+    if (outRcrit2)
+        *outRcrit2 = g_compactTree.rcrit2;
+    if (outNCells)
+        *outNCells = g_compactTree.nCells;
+    return g_compactTree.cells;
+}
+
+static inline int32_t nbCompactAllocCell(NBodyTree* t)
+{
+    const int32_t idx = ++g_compactTree.nCells;
+    if (mw_unlikely(idx >= g_compactTree.capCells))
+    {
+        nbEnsureCompactCap(idx + 1);
+    }
+    NBCompactCell* c = &g_compactTree.cells[idx];
+    c->mass = 0.0;
+    c->subp[0] = 0; c->subp[1] = 0; c->subp[2] = 0; c->subp[3] = 0;
+    c->subp[4] = 0; c->subp[5] = 0; c->subp[6] = 0; c->subp[7] = 0;
+    t->cellUsed++;
+    return idx;
+}
+
+static inline int nbCompactSubIndex(real px, real py, real pz, const NBCompactCell* q)
+{
+    int ind = 0;
+    if (q->x <= px) ind += NSUB >> (0 + 1);
+    if (q->y <= py) ind += NSUB >> (1 + 1);
+    if (q->z <= pz) ind += NSUB >> (2 + 1);
+    return ind;
+}
+
+static inline void nbCompactLoadBody(NBodyTree* t, const Body* RESTRICT btab, int32_t bodyIdx)
+{
+    const Body* p = &btab[bodyIdx];
+    const real px = X(Pos(p));
+    const real py = Y(Pos(p));
+    const real pz = Z(Pos(p));
+
+    NBCompactCell* cells = g_compactTree.cells;
+    int32_t qIdx = 1; /* root */
+    int qind = nbCompactSubIndex(px, py, pz, &cells[qIdx]);
+    real qsize = t->rsize;
+    unsigned int lev = 0;
+
+    int32_t child;
+    while ((child = cells[qIdx].subp[qind]) != 0)
+    {
+        if (mw_unlikely(qsize <= REAL_EPSILON))
+        {
+            if (!t->structureError)
+            {
+                mw_printf("qsize (= %.15f) <= epsilon at level %u (initial root = %.15f)\n", qsize, lev, t->rsize);
+                t->structureError = TRUE;
+            }
+            return;
+        }
+
+        if (child < 0) /* leaf body */
+        {
+            const int32_t existBodyIdx = -(child + 1);
+            const Body* eb = &btab[existBodyIdx];
+            const real qx = cells[qIdx].x;
+            const real qy = cells[qIdx].y;
+            const real qz = cells[qIdx].z;
+
+            const int32_t cIdx = nbCompactAllocCell(t); /* may realloc cells */
+            cells = g_compactTree.cells;
+            NBCompactCell* c = &cells[cIdx];
+            c->x = calcOffset(px, qx, qsize);
+            c->y = calcOffset(py, qy, qsize);
+            c->z = calcOffset(pz, qz, qsize);
+
+            const int eind = nbCompactSubIndex(X(Pos(eb)), Y(Pos(eb)), Z(Pos(eb)), c);
+            c->subp[eind] = child;
+            cells[qIdx].subp[qind] = cIdx;
+            child = cIdx;
+        }
+
+        qIdx = child;
+        qind = nbCompactSubIndex(px, py, pz, &cells[qIdx]);
+        qsize *= 0.5;
+        ++lev;
+    }
+
+    cells[qIdx].subp[qind] = -(bodyIdx + 1);
+    t->maxDepth = MAX(t->maxDepth, lev);
+}
+
+static inline real findRCritCompact(const NBodyCtx* ctx, mwvector pPos, real treeRSize, mwvector cmpos, real psize)
+{
+    real rc, bmax2;
+
+    if (mw_unlikely(ctx->theta == 0.0))
+    {
+        rc = 2.0 * treeRSize;
+        return sqr(rc);
+    }
+
+    switch (ctx->criterion)
+    {
+        case TreeCode:
+            rc = psize / ctx->theta + mw_distv(cmpos, pPos);
+            return sqr(rc);
+
+        case SW93:
+            bmax2  = bmax2Inc(X(cmpos), X(pPos), psize);
+            bmax2 += bmax2Inc(Y(cmpos), Y(pPos), psize);
+            bmax2 += bmax2Inc(Z(cmpos), Z(pPos), psize);
+            return bmax2 / sqr(ctx->theta);
+
+        case BH86:
+            rc = psize / ctx->theta;
+            return sqr(rc);
+
+        case InvalidCriterion:
+        case Exact:
+        default:
+            rc = 0.0;
+            mw_fail("Invalid criterion: %s (%d)\n", showCriterionT(ctx->criterion), ctx->criterion);
+            return 0.0;
+    }
+}
+
+static void hackCofMCompact(const NBodyCtx* ctx,
+                            NBodyTree* tree,
+                            NBCompactCell* RESTRICT cells,
+                            real* RESTRICT rcrit2,
+                            const Body* RESTRICT btab,
+                            int32_t pIdx,
+                            real psize)
+{
+    mwvector cmpos = ZERO_VECTOR;
+    real totalMass = 0.0;
+
+    assert(psize >= REAL_EPSILON);
+
+    for (int i = 0; i < NSUB; ++i)
+    {
+        const int32_t child = cells[pIdx].subp[i];
+        if (child != 0)
+        {
+            if (child > 0)
+            {
+                hackCofMCompact(ctx, tree, cells, rcrit2, btab, child, 0.5 * psize);
+                const NBCompactCell* c = &cells[child];
+                const real cm = c->mass;
+                totalMass += cm;
+                X(cmpos) += c->x * cm;
+                Y(cmpos) += c->y * cm;
+                Z(cmpos) += c->z * cm;
+            }
+            else
+            {
+                const Body* bp = &btab[-(child + 1)];
+                const real bm = Mass(bp);
+                totalMass += bm;
+                mw_incaddv_s(cmpos, Pos(bp), bm);
+            }
+        }
+    }
+
+    NBCompactCell* p = &cells[pIdx];
+    mwvector pPos;
+    SET_VECTOR(pPos, p->x, p->y, p->z);
+    p->mass = totalMass;
+
+    if (totalMass > 0.0)
+    {
+        mw_incdivs(cmpos, totalMass);
+    }
+    else
+    {
+        mw_printf("Found massless cell\n");
+        cmpos = pPos;
+    }
+
+    nbCheckTreeStructure(tree, pPos, cmpos, psize);
+
+    rcrit2[pIdx] = findRCritCompact(ctx, pPos, tree->rsize, cmpos, psize);
+    p->x = X(cmpos);
+    p->y = Y(cmpos);
+    p->z = Z(cmpos);
+}
+
+NBodyStatus nbMakeCompactTreeOrdered(const NBodyCtx* ctx,
+                                     NBodyState* st,
+                                     const int32_t* insertOrder,
+                                     int32_t orderCount)
+{
+    NBodyTree* t = &st->tree;
+    const Body* btab = st->bodytab;
+    const int32_t nbody = (int32_t) st->nbody;
+
+    nbEnsureCompactCap(nbody + 4096);
+    g_compactTree.nCells = 0;
+    t->cellUsed = 0;
+    t->maxDepth = 0;
+    t->root = NULL;
+
+    /* Allocate root cell at index 1 with geometric center (0, 0, 0) */
+    const int32_t rootIdx = nbCompactAllocCell(t);
+    g_compactTree.cells[rootIdx].x = 0.0;
+    g_compactTree.cells[rootIdx].y = 0.0;
+    g_compactTree.cells[rootIdx].z = 0.0;
+
+    /* expandBox relative to root (0, 0, 0) */
+    {
+        real xyzmax = 0.0;
+        for (int32_t i = 0; i < nbody; ++i)
+        {
+            const Body* p = &btab[i];
+            xyzmax = mw_fmax(xyzmax, mw_abs(X(Pos(p)) - 0.0));
+            xyzmax = mw_fmax(xyzmax, mw_abs(Y(Pos(p)) - 0.0));
+            xyzmax = mw_fmax(xyzmax, mw_abs(Z(Pos(p)) - 0.0));
+        }
+        while (t->rsize < 2.0 * xyzmax)
+        {
+            t->rsize *= 2.0;
+        }
+    }
+
+    if (insertOrder != NULL && orderCount == nbody)
+    {
+        for (int32_t k = 0; k < orderCount; ++k)
+        {
+            const int32_t bIdx = insertOrder[k];
+            if (Mass(&btab[bIdx]) != 0.0)
+                nbCompactLoadBody(t, btab, bIdx);
+        }
+    }
+    else
+    {
+        for (int32_t i = 0; i < nbody; ++i)
+        {
+            if (Mass(&btab[i]) != 0.0)
+                nbCompactLoadBody(t, btab, i);
+        }
+    }
+
+    if (t->structureError)
+        return NBODY_TREE_STRUCTURE_ERROR;
+
+    hackCofMCompact(ctx, t, g_compactTree.cells, g_compactTree.rcrit2, btab, 1, t->rsize);
+
+    if (t->structureError)
+        return NBODY_TREE_STRUCTURE_ERROR;
+
+    return NBODY_SUCCESS;
 }
 
 /* nbMakeTree: initialize tree structure for hierarchical force calculation

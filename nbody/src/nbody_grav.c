@@ -412,12 +412,10 @@ typedef struct
     mwbool useQuad;
 } FlattenCtx;
 
-/*
- * Fused recursive DFS flatten + hackQuad pass directly over Subp(p)[0..7].
- * Visits children in exact 0..7 order and accumulates quadrupole moments in
- * exact hackQuad order without dirtying Next(body) in st->bodytab.
- */
-static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
+static int32_t nbFlattenCellCompact(int32_t pIdx,
+                                    const NBCompactCell* RESTRICT cells,
+                                    const real* RESTRICT rcrit2,
+                                    FlattenCtx* fc)
 {
     const mwbool useQuad = fc->useQuad;
 
@@ -432,27 +430,30 @@ static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
         fc->dfsBodyOrder = g_flatTree.dfsBodyOrder;
     }
 
+    const NBCompactCell* p = &cells[pIdx];
     const int32_t myIdx = fc->nNodes++;
     const int32_t myQuadIdx = useQuad ? fc->nQuads++ : -1;
-    const mwvector pPos = Pos(p);
+    const real px = p->x;
+    const real py = p->y;
+    const real pz = p->z;
     FlatNode* fn = &fc->nodes[myIdx];
 
-    fn->x = X(pPos);
-    fn->y = Y(pPos);
-    fn->z = Z(pPos);
-    fn->mass = Mass(p);
+    fn->x = px;
+    fn->y = py;
+    fn->z = pz;
+    fn->mass = p->mass;
     fn->bodyIdx = -1;
     fn->eps2Idx = -1;
     fn->quadIdx = myQuadIdx;
     fn->pad0 = 0;
     fn->pad1 = 0;
 
-    NBodyNode* desc[NSUB];
+    int32_t desc[NSUB];
     unsigned int ndesc = 0;
     for (unsigned int i = 0; i < NSUB; ++i)
     {
-        NBodyNode* child = Subp(p)[i];
-        if (child != NULL)
+        const int32_t child = p->subp[i];
+        if (child != 0)
         {
             desc[ndesc++] = child;
         }
@@ -471,30 +472,33 @@ static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
         return myQuadIdx;
     }
 
-    fn->rcrit2 = Rcrit2(p);
+    fn->rcrit2 = rcrit2[pIdx];
     fn->nextIdx = -1;
 
     FlatQuad pQuad = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 
     for (unsigned int i = 0; i < ndesc; ++i)
     {
-        const NBodyNode* q = desc[i];
-        if (isCell(q))
+        const int32_t child = desc[i];
+        if (child > 0)
         {
-            const int32_t childQuadIdx = nbFlattenCell((const NBodyCell*) q, fc);
+            const int32_t childQuadIdx = nbFlattenCellCompact(child, cells, rcrit2, fc);
             if (useQuad)
             {
-                const mwvector dr = mw_subv(Pos(q), pPos);
-                const real drsq = mw_sqrv(dr);
-                const real m = Mass(q);
+                const NBCompactCell* q = &cells[child];
+                const real drx = q->x - px;
+                const real dry = q->y - py;
+                const real drz = q->z - pz;
+                const real drsq = drx * drx + dry * dry + drz * drz;
+                const real m = q->mass;
                 const FlatQuad* cq = &fc->quads[childQuadIdx];
 
-                real qxx = m * (3.0 * (X(dr) * X(dr)) - drsq) + cq->xx;
-                real qxy = m * (3.0 * (X(dr) * Y(dr)))        + cq->xy;
-                real qxz = m * (3.0 * (X(dr) * Z(dr)))        + cq->xz;
-                real qyy = m * (3.0 * (Y(dr) * Y(dr)) - drsq) + cq->yy;
-                real qyz = m * (3.0 * (Y(dr) * Z(dr)))        + cq->yz;
-                real qzz = m * (3.0 * (Z(dr) * Z(dr)) - drsq) + cq->zz;
+                real qxx = m * (3.0 * (drx * drx) - drsq) + cq->xx;
+                real qxy = m * (3.0 * (drx * dry))        + cq->xy;
+                real qxz = m * (3.0 * (drx * drz))        + cq->xz;
+                real qyy = m * (3.0 * (dry * dry) - drsq) + cq->yy;
+                real qyz = m * (3.0 * (dry * drz))        + cq->yz;
+                real qzz = m * (3.0 * (drz * drz) - drsq) + cq->zz;
 
                 pQuad.xx += qxx;
                 pQuad.xy += qxy;
@@ -517,12 +521,12 @@ static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
                 fc->dfsBodyOrder = g_flatTree.dfsBodyOrder;
             }
 
-            const Body* bp = (const Body*) q;
+            const int32_t bIdx = -(child + 1);
+            const Body* bp = &fc->bodyBase[bIdx];
             const int32_t bNodeIdx = fc->nNodes++;
-            const int32_t bIdx = (int32_t) (bp - fc->bodyBase);
             FlatNode* bfn = &fc->nodes[bNodeIdx];
-            const mwvector qPos = Pos(q);
-            const real m = Mass(q);
+            const mwvector qPos = Pos(bp);
+            const real m = Mass(bp);
 
             bfn->x = X(qPos);
             bfn->y = Y(qPos);
@@ -542,15 +546,17 @@ static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
 
             if (useQuad)
             {
-                const mwvector dr = mw_subv(qPos, pPos);
-                const real drsq = mw_sqrv(dr);
+                const real drx = X(qPos) - px;
+                const real dry = Y(qPos) - py;
+                const real drz = Z(qPos) - pz;
+                const real drsq = drx * drx + dry * dry + drz * drz;
 
-                pQuad.xx += m * (3.0 * (X(dr) * X(dr)) - drsq);
-                pQuad.xy += m * (3.0 * (X(dr) * Y(dr)));
-                pQuad.xz += m * (3.0 * (X(dr) * Z(dr)));
-                pQuad.yy += m * (3.0 * (Y(dr) * Y(dr)) - drsq);
-                pQuad.yz += m * (3.0 * (Y(dr) * Z(dr)));
-                pQuad.zz += m * (3.0 * (Z(dr) * Z(dr)) - drsq);
+                pQuad.xx += m * (3.0 * (drx * drx) - drsq);
+                pQuad.xy += m * (3.0 * (drx * dry));
+                pQuad.xz += m * (3.0 * (drx * drz));
+                pQuad.yy += m * (3.0 * (dry * dry) - drsq);
+                pQuad.yz += m * (3.0 * (dry * drz));
+                pQuad.zz += m * (3.0 * (drz * drz) - drsq);
             }
         }
     }
@@ -563,12 +569,14 @@ static int32_t nbFlattenCell(const NBodyCell* p, FlattenCtx* fc)
     return myQuadIdx;
 }
 
-static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
+static void nbBuildFlatTreeAndQuadCompact(const NBodyCtx* ctx, const NBodyState* st)
 {
-    const NBodyCell* root = st->tree.root;
+    const real* rcrit2 = NULL;
+    int32_t nCells = 0;
+    const NBCompactCell* cells = nbGetCompactCells(&rcrit2, &nCells);
     const mwbool useQuad = ctx->useQuad;
 
-    if (!root)
+    if (!cells || nCells < 1)
     {
         g_flatTree.nNodes = 0;
         g_flatTree.nQuads = 0;
@@ -577,9 +585,8 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
     }
 
     {
-        const int32_t estCells = (st->tree.cellUsed > 0) ? (int32_t) st->tree.cellUsed : (int32_t) st->nbody;
-        const int32_t estNodes = (int32_t) st->nbody + estCells + 64;
-        nbEnsureFlatTreeCapacity(estNodes, useQuad ? (estCells + 64) : 0, (int32_t) st->nbody, 0, 0, 0);
+        const int32_t estNodes = (int32_t) st->nbody + nCells + 64;
+        nbEnsureFlatTreeCapacity(estNodes, useQuad ? (nCells + 64) : 0, (int32_t) st->nbody, 0, 0, 0);
     }
 
     FlattenCtx fc;
@@ -593,7 +600,7 @@ static void nbBuildFlatTreeAndQuad(const NBodyCtx* ctx, const NBodyState* st)
     fc.nbody = (int32_t) st->nbody;
     fc.useQuad = useQuad;
 
-    nbFlattenCell(root, &fc);
+    nbFlattenCellCompact(1, cells, rcrit2, &fc);
 
     g_flatTree.nNodes = fc.nNodes;
     g_flatTree.nQuads = fc.nQuads;
@@ -2075,11 +2082,11 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
             g_flatTree.lastBodytab == st->bodytab &&
             g_flatTree.nDfsBodies == st->nbody)
         {
-            rc = nbMakeTreeNoThreadOrdered(ctx, st, g_flatTree.dfsBodyOrder, g_flatTree.nDfsBodies);
+            rc = nbMakeCompactTreeOrdered(ctx, st, g_flatTree.dfsBodyOrder, g_flatTree.nDfsBodies);
         }
         else
         {
-            rc = nbMakeTreeNoThread(ctx, st);
+            rc = nbMakeCompactTreeOrdered(ctx, st, NULL, 0);
         }
         if (nbStatusIsFatal(rc))
             return rc;
@@ -2092,7 +2099,7 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
             g_oclProf.treeMakeMs += (t1 - t0);
         }
 #endif
-        nbBuildFlatTreeAndQuad(ctx, st);
+        nbBuildFlatTreeAndQuadCompact(ctx, st);
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
         if (mw_unlikely(doProf))
         {
