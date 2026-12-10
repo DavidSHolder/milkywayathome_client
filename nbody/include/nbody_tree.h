@@ -27,9 +27,21 @@
 extern "C" {
 #endif
 
+typedef struct
+{
+    real    x;
+    real    y;
+    real    z;
+    real    mass;
+    int32_t subp[NSUB]; /* 0 = empty, >0 = cell index (1 = root), <0 = -(bodyIdx + 1) */
+} NBCompactCell;        /* Exact 64 bytes (1 cache line) in double precision */
+
 NBodyStatus nbMakeTree(const NBodyCtx*, NBodyState*);         /* construct threaded tree + quads */
 NBodyStatus nbMakeTreeNoThread(const NBodyCtx*, NBodyState*); /* construct octree + CofM without threading/quads */
 NBodyStatus nbMakeTreeNoThreadOrdered(const NBodyCtx*, NBodyState*, const int32_t* insertOrder, int32_t orderCount);
+NBodyStatus nbMakeCompactTreeOrdered(const NBodyCtx*, NBodyState*, const int32_t* insertOrder, int32_t orderCount);
+const NBCompactCell* nbGetCompactCells(const real** outRcrit2, int32_t* outNCells);
+void nbFreeCompactTreePool(void);                             /* release persistent compact 32-bit cell pool */
 void nbFreeCellSlabPool(void);                                /* release persistent NBodyCell slab pool */
 
 #if 0
