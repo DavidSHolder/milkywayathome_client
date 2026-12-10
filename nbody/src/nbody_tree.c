@@ -598,16 +598,40 @@ static inline int32_t nbCompactAllocCell(NBodyTree* t)
     return idx;
 }
 
+/* Branchless octant index: identical predicate (q <= p) and Stock bit order
+ * (x -> NSUB/2, y -> NSUB/4, z -> NSUB/8) as subIndex(); NaN compares false. */
 static inline int nbCompactSubIndex(real px, real py, real pz, const NBCompactCell* q)
 {
-    int ind = 0;
-    if (q->x <= px) ind += NSUB >> (0 + 1);
-    if (q->y <= py) ind += NSUB >> (1 + 1);
-    if (q->z <= pz) ind += NSUB >> (2 + 1);
-    return ind;
+    return ((int) (q->x <= px) * (NSUB >> (0 + 1))) |
+           ((int) (q->y <= py) * (NSUB >> (1 + 1))) |
+           ((int) (q->z <= pz) * (NSUB >> (2 + 1)));
 }
 
-static inline void nbCompactLoadBody(NBodyTree* t, const Body* RESTRICT btab, int32_t bodyIdx)
+/* Fixed-depth exact-bounds ancestor hint (r4).
+ * Caches ONE cell at depth NB_TREE_HINT_DEPTH together with the exact half-open
+ * region [lo, hi) per axis formed by intersecting the split planes of all its
+ * ancestors (bit set <=> c <= p  =>  lo = max(lo, c); bit clear => hi = min(hi, c)).
+ * A body with lo <= p < hi on every axis makes the same octant choice at every
+ * ancestor, so descent from root would reach exactly this cell (cells and their
+ * geometric centers are never removed or moved during insertion). NaN or +inf
+ * coordinates always fail the test and fall back to a full root descent.
+ * Only refreshed on misses; no per-level stack writes.
+ * Depth sweep (v1.97 40k, DFS insert order, avg body depth 11.6): D=5/6/7/8/9 ->
+ * hit rate 96.6/95.6/93.0/-/- %; nbMakeTree best at D=7..8, D=9 regresses. */
+#ifndef NB_TREE_HINT_DEPTH
+#define NB_TREE_HINT_DEPTH 7
+#endif
+
+typedef struct
+{
+    real loX, loY, loZ;
+    real hiX, hiY, hiZ;
+    real size;      /* qsize of hint cell (rsize halved NB_TREE_HINT_DEPTH times) */
+    int32_t idx;    /* 0 = no hint */
+} NBCompactHint;
+
+static inline void nbCompactLoadBody(NBodyTree* t, const Body* RESTRICT btab, int32_t bodyIdx,
+                                     NBCompactHint* RESTRICT hint)
 {
     const Body* p = &btab[bodyIdx];
     const real px = X(Pos(p));
@@ -615,10 +639,31 @@ static inline void nbCompactLoadBody(NBodyTree* t, const Body* RESTRICT btab, in
     const real pz = Z(Pos(p));
 
     NBCompactCell* cells = g_compactTree.cells;
-    int32_t qIdx = 1; /* root */
+    int32_t qIdx;
+    real qsize;
+    unsigned int lev;
+    int miss;
+    real loX = -INFINITY, loY = -INFINITY, loZ = -INFINITY;
+    real hiX =  INFINITY, hiY =  INFINITY, hiZ =  INFINITY;
+
+    const int inside = (px >= hint->loX) & (px < hint->hiX) &
+                       (py >= hint->loY) & (py < hint->hiY) &
+                       (pz >= hint->loZ) & (pz < hint->hiZ);
+    if (hint->idx > 0 && inside)
+    {
+        qIdx = hint->idx;
+        qsize = hint->size;
+        lev = NB_TREE_HINT_DEPTH;
+        miss = 0;
+    }
+    else
+    {
+        qIdx = 1; /* root */
+        qsize = t->rsize;
+        lev = 0;
+        miss = 1;
+    }
     int qind = nbCompactSubIndex(px, py, pz, &cells[qIdx]);
-    real qsize = t->rsize;
-    unsigned int lev = 0;
 
     int32_t child;
     while ((child = cells[qIdx].subp[qind]) != 0)
@@ -652,6 +697,21 @@ static inline void nbCompactLoadBody(NBodyTree* t, const Body* RESTRICT btab, in
             c->subp[eind] = child;
             cells[qIdx].subp[qind] = cIdx;
             child = cIdx;
+        }
+
+        if (miss && lev < NB_TREE_HINT_DEPTH)
+        {
+            const NBCompactCell* q = &cells[qIdx];
+            if (qind & (NSUB >> 1)) loX = (q->x > loX) ? q->x : loX; else hiX = (q->x < hiX) ? q->x : hiX;
+            if (qind & (NSUB >> 2)) loY = (q->y > loY) ? q->y : loY; else hiY = (q->y < hiY) ? q->y : hiY;
+            if (qind & (NSUB >> 3)) loZ = (q->z > loZ) ? q->z : loZ; else hiZ = (q->z < hiZ) ? q->z : hiZ;
+            if (lev + 1 == NB_TREE_HINT_DEPTH)
+            {
+                hint->loX = loX; hint->loY = loY; hint->loZ = loZ;
+                hint->hiX = hiX; hint->hiY = hiY; hint->hiZ = hiZ;
+                hint->size = qsize * 0.5;
+                hint->idx = child;
+            }
         }
 
         qIdx = child;
@@ -797,13 +857,19 @@ NBodyStatus nbMakeCompactTreeOrdered(const NBodyCtx* ctx,
         }
     }
 
+    NBCompactHint hint;
+    hint.loX = hint.loY = hint.loZ = INFINITY;   /* empty region until first record */
+    hint.hiX = hint.hiY = hint.hiZ = -INFINITY;
+    hint.size = 0.0;
+    hint.idx = 0;
+
     if (insertOrder != NULL && orderCount == nbody)
     {
         for (int32_t k = 0; k < orderCount; ++k)
         {
             const int32_t bIdx = insertOrder[k];
             if (Mass(&btab[bIdx]) != 0.0)
-                nbCompactLoadBody(t, btab, bIdx);
+                nbCompactLoadBody(t, btab, bIdx, &hint);
         }
     }
     else
@@ -811,7 +877,7 @@ NBodyStatus nbMakeCompactTreeOrdered(const NBodyCtx* ctx,
         for (int32_t i = 0; i < nbody; ++i)
         {
             if (Mass(&btab[i]) != 0.0)
-                nbCompactLoadBody(t, btab, i);
+                nbCompactLoadBody(t, btab, i, &hint);
         }
     }
 
