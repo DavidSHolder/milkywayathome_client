@@ -33,6 +33,9 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include <string.h>
+#if defined(__linux__)
+  #include <sys/mman.h>
+#endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
   #include "nbody_grav_ocl.h"
   #include "nbody_grav_kernel_src.h" /* CMake-generated header defining g_nbOclKernelSrc */
@@ -108,10 +111,11 @@
       int           hasAvx2;
       int           hasAvx512;
       int           isHybrid;
+      int           ecoreSimdOverride; /* -1 = auto, or NbCpuSimdMode */
       NbCpuSimdMode activeMode;
   } NbCpuSimdCaps;
 
-  static NbCpuSimdCaps g_cpuSimdCaps = { 0, 0, 0, 0, NB_SIMD_SCALAR };
+  static NbCpuSimdCaps g_cpuSimdCaps = { 0, 0, 0, 0, -1, NB_SIMD_SCALAR };
 
   static const char* nbCpuSimdModeName(NbCpuSimdMode m)
   {
@@ -179,6 +183,18 @@
                   g_cpuSimdCaps.activeMode = NB_SIMD_AVX512;
           }
 
+          g_cpuSimdCaps.ecoreSimdOverride = -1;
+          const char* envEcore = getenv("NBODY_ECORE_SIMD");
+          if (envEcore && envEcore[0] != '\0')
+          {
+              if (strcmp(envEcore, "scalar") == 0)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SCALAR;
+              else if (strcmp(envEcore, "sse2") == 0)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SSE2;
+              else if (strcmp(envEcore, "avx2") == 0 && g_cpuSimdCaps.hasAvx2)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_AVX2;
+          }
+
           fprintf(stderr,
                   "[nbody_simd] Detected: AVX512=%d AVX2=%d Hybrid=%d | Active CPU path: %s\n",
                   g_cpuSimdCaps.hasAvx512,
@@ -191,17 +207,35 @@
       return &g_cpuSimdCaps;
   }
 
-  static inline int nbIsRunningOnECore(void)
+  static inline NbCpuSimdMode nbResolveChunkSimdMode(NbCpuSimdMode baseMode)
   {
       const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
-      if (!caps->isHybrid)
-          return 0;
+      if (!caps->isHybrid || baseMode == NB_SIMD_SCALAR)
+          return baseMode;
 
       {
           int regs[4] = { 0, 0, 0, 0 };
           nb_cpuid(regs, 0x1A, 0);
-          /* Native Model ID / Core Type in EAX[31:24]: 0x20 = Intel Atom (E-core), 0x40 = Intel Core (P-core) */
-          return (((unsigned int) regs[0] >> 24) & 0xFFu) == 0x20u;
+          /* EAX[31:24]: 0x20 = Intel Atom (E-core), 0x40 = Intel Core (P-core) */
+          const unsigned int coreType = ((unsigned int) regs[0] >> 24) & 0xFFu;
+          if (coreType != 0x20u)
+              return baseMode;
+
+          if (caps->ecoreSimdOverride >= 0)
+          {
+              NbCpuSimdMode ov = (NbCpuSimdMode) caps->ecoreSimdOverride;
+              return (ov < baseMode) ? ov : baseMode;
+          }
+
+          /*
+           * EAX[23:0] = Native Model ID:
+           *   0x01 = Gracemont (12th-14th Gen), 0x02 = Crestmont -> scalar
+           *   >= 0x03 = Skymont (Arrow/Lunar Lake, 4x128b FP + halved div/sqrt) -> SSE2
+           */
+          const unsigned int nativeModel = ((unsigned int) regs[0]) & 0xFFFFFFu;
+          if (nativeModel >= 0x03u && baseMode >= NB_SIMD_SSE2)
+              return NB_SIMD_SSE2;
+          return NB_SIMD_SCALAR;
       }
   }
 #elif DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
@@ -311,8 +345,18 @@ static void* nbAllocAligned64(size_t bytes)
     return __mingw_aligned_malloc(bytes, 64);
 #else
     void* ptr = NULL;
+  #if defined(__linux__)
+    const size_t align = (bytes >= (2u << 20)) ? (2u << 20) : 64u;
+    if (posix_memalign(&ptr, align, bytes) != 0)
+        return NULL;
+    #ifdef MADV_HUGEPAGE
+    if (bytes >= (2u << 20))
+        (void) madvise(ptr, bytes, MADV_HUGEPAGE);
+    #endif
+  #else
     if (posix_memalign(&ptr, 64, bytes) != 0)
         return NULL;
+  #endif
     return ptr;
 #endif
 }
@@ -1698,7 +1742,19 @@ static int nbTryMapForceBodyOcl(
                 st->step, mismatches, nbody);
         if (firstMismatchIdx >= 0)
         {
-            fprintf(stderr,
+            g_cpuSimdCaps.ecoreSimdOverride = -1;
+          const char* envEcore = getenv("NBODY_ECORE_SIMD");
+          if (envEcore && envEcore[0] != '\0')
+          {
+              if (strcmp(envEcore, "scalar") == 0)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SCALAR;
+              else if (strcmp(envEcore, "sse2") == 0)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SSE2;
+              else if (strcmp(envEcore, "avx2") == 0 && g_cpuSimdCaps.hasAvx2)
+                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_AVX2;
+          }
+
+          fprintf(stderr,
                     "[nbody_ocl] First mismatch at bodyIdx=%d:\n"
                     "  CPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n"
                     "  GPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n",
@@ -1772,7 +1828,9 @@ static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
             if (chunkEnd > nbody)
                 chunkEnd = nbody;
 
-            if (simdMode == NB_SIMD_SCALAR || nbIsRunningOnECore())
+            const NbCpuSimdMode chunkMode = nbResolveChunkSimdMode(simdMode);
+
+            if (chunkMode == NB_SIMD_SCALAR)
             {
                 for (; k < chunkEnd; ++k)
                 {
@@ -1787,7 +1845,7 @@ static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
                     accels[i] = a;
                 }
             }
-            else if (simdMode == NB_SIMD_SSE2)
+            else if (chunkMode == NB_SIMD_SSE2)
             {
                 for (; k + 1 < chunkEnd; k += 2)
                 {
@@ -1824,7 +1882,7 @@ static void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
                 }
             }
 #if NB_HAVE_AVX512_KERNEL
-            else if (simdMode == NB_SIMD_AVX512)
+            else if (chunkMode == NB_SIMD_AVX512)
             {
                 for (; k + 7 < chunkEnd; k += 8)
                 {

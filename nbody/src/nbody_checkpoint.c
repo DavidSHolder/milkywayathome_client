@@ -1018,6 +1018,22 @@ int nbWriteCheckpoint(const NBodyCtx* ctx, const NBodyState* st)
 {
     char path[256];
 
+    /* Pre-checkpoint NaN/Inf sanity check: never overwrite a good checkpoint with bit-flipped state. */
+    if (st && st->bodytab && st->nbody > 0)
+    {
+        for (int i = 0; i < st->nbody; ++i)
+        {
+            const Body* b = &st->bodytab[i];
+            if (!isfinite(X(Pos(b))) || !isfinite(Y(Pos(b))) || !isfinite(Z(Pos(b))) ||
+                !isfinite(X(Vel(b))) || !isfinite(Y(Vel(b))) || !isfinite(Z(Vel(b))) ||
+                !isfinite(Mass(b)))
+            {
+                mw_printf("[nbody_ckpt] Refusing to write corrupted checkpoint: non-finite state at body %d\n", i);
+                return 1;
+            }
+        }
+    }
+
     snprintf(path, sizeof(path), "nbody_checkpoint_tmp_%d", (int) getpid());
 
     return nbWriteCheckpointWithTmpFile(ctx, st, path);
