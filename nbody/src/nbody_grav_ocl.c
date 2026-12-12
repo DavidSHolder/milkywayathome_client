@@ -69,6 +69,7 @@ typedef cl_ulong cl_queue_properties;
 typedef cl_bitfield cl_mem_flags;
 typedef cl_uint  cl_program_info;
 typedef cl_uint  cl_program_build_info;
+typedef cl_uint  cl_event_info;
 
 typedef struct _cl_platform_id*   cl_platform_id;
 typedef struct _cl_device_id*     cl_device_id;
@@ -257,6 +258,16 @@ typedef cl_int (CL_API_CALL *PFN_clFlush)(cl_command_queue command_queue);
 
 typedef cl_int (CL_API_CALL *PFN_clFinish)(cl_command_queue command_queue);
 
+typedef cl_int (CL_API_CALL *PFN_clGetEventInfo)(
+    cl_event event, cl_event_info param_name, size_t param_value_size,
+    void* param_value, size_t* param_value_size_ret);
+
+typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
+
+#define CL_EVENT_COMMAND_EXECUTION_STATUS 0x11D3u
+#define CL_COMPLETE                       0
+#define NB_OCL_NVIDIA_VENDOR_ID           0x10DEu
+
 /* ============================================================================
  * Backend Constants & Internal State
  * ============================================================================ */
@@ -295,6 +306,8 @@ typedef struct OclApi {
     PFN_clEnqueueReadBuffer                clEnqueueReadBuffer;
     PFN_clFlush                            clFlush;
     PFN_clFinish                           clFinish;
+    PFN_clGetEventInfo                     clGetEventInfo;
+    PFN_clReleaseEvent                     clReleaseEvent;
 } OclApi;
 
 typedef struct OclState {
@@ -302,6 +315,7 @@ typedef struct OclState {
     int              ready;
     cl_platform_id   platform;
     cl_device_id     device;
+    cl_uint          vendorId;
     cl_context       context;
     cl_command_queue queue;
     cl_program       program;
@@ -318,8 +332,20 @@ typedef struct OclState {
     size_t           capBodyPos4Bytes;
     cl_mem           bufBodyType;
     size_t           capBodyTypeBytes;
+    size_t           bodyTypeUploadedBytes;
     cl_mem           bufOutAcc4;
     size_t           capOutAcc4Bytes;
+
+    /* Async gravity completion event & portable EMA high-res wait state */
+    cl_event         pendingGravEvent;
+    int              emaSleepEnabled;
+    int              waitEmaInit;
+    double           waitEmaMs;
+    double           waitMadMs;
+#if defined(_WIN32)
+    HANDLE           hiResTimer;
+    int              hiResTimerTried;
+#endif
 } OclState;
 
 static OclState g_ocl;
@@ -491,6 +517,8 @@ static int loadOpenClDll(OclApi* api)
     LOAD_REQ_SYM(api, clEnqueueReadBuffer);
     LOAD_REQ_SYM(api, clFlush);
     LOAD_REQ_SYM(api, clFinish);
+    LOAD_OPT_SYM(api, clGetEventInfo);
+    LOAD_OPT_SYM(api, clReleaseEvent);
 
     return 0;
 }
@@ -2093,6 +2121,17 @@ static int checkedMulSize(size_t a, size_t b, size_t* out)
 
 static void oclReleaseRuntimeOnly(void)
 {
+    if (g_ocl.pendingGravEvent && g_ocl.api.clReleaseEvent) {
+        (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
+        g_ocl.pendingGravEvent = NULL;
+    }
+#if defined(_WIN32)
+    if (g_ocl.hiResTimer) {
+        (void)CloseHandle(g_ocl.hiResTimer);
+        g_ocl.hiResTimer = NULL;
+    }
+#endif
+
     if (g_ocl.queue && g_ocl.api.clFinish) {
         (void)g_ocl.api.clFinish(g_ocl.queue);
     }
@@ -2162,6 +2201,23 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 
     g_ocl.platform = chosen.platform;
     g_ocl.device = chosen.device;
+    g_ocl.vendorId = chosen.vendorId;
+
+    /* Portable EMA high-res sleep policy: auto enables on non-AMD (NVIDIA/Intel busy-spin). */
+    {
+        const char* envSleep = getenv("NBODY_OCL_SLEEP");
+        if (envSleep && envSleep[0] != '\0') {
+            if (strcmp(envSleep, "0") == 0 || strcmp(envSleep, "off") == 0 || strcmp(envSleep, "false") == 0) {
+                g_ocl.emaSleepEnabled = 0;
+            } else if (strcmp(envSleep, "1") == 0 || strcmp(envSleep, "on") == 0 || strcmp(envSleep, "true") == 0) {
+                g_ocl.emaSleepEnabled = 1;
+            } else {
+                g_ocl.emaSleepEnabled = (chosen.vendorId != NB_OCL_AMD_VENDOR_ID) ? 1 : 0;
+            }
+        } else {
+            g_ocl.emaSleepEnabled = (chosen.vendorId != NB_OCL_AMD_VENDOR_ID) ? 1 : 0;
+        }
+    }
 
     cl_context_properties ctxProps[3];
     ctxProps[0] = (cl_context_properties)CL_CONTEXT_PLATFORM;
@@ -2174,6 +2230,17 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     if (!g_ocl.context || err != CL_SUCCESS) {
         fprintf(stderr, "[nbody_ocl] clCreateContext failed (%s, %d).\n",
                 oclErrStr(err), (int)err);
+#if !defined(_WIN32)
+        if (chosen.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
+            const char* mpsDir = getenv("CUDA_MPS_PIPE_DIRECTORY");
+            if ((mpsDir && mpsDir[0] != '\0') || access("/tmp/nvidia-mps", F_OK) == 0) {
+                fprintf(stderr,
+                        "[nbody_ocl] Note: NVIDIA MPS daemon detected (%s). NVIDIA OpenCL cannot "
+                        "create contexts while MPS is active; falling back to CPU.\n",
+                        (mpsDir && mpsDir[0] != '\0') ? mpsDir : "/tmp/nvidia-mps");
+            }
+        }
+#endif
         oclReleaseRuntimeOnly();
         return -1;
     }
@@ -2469,6 +2536,7 @@ int nbOclSubmitGravity(
     }
 
     /* Lazily allocate or grow persistent GPU buffers. */
+    const size_t prevCapBodyType = g_ocl.capBodyTypeBytes;
     if (ensureBufferCapacity(&g_ocl.bufNodes, &g_ocl.capNodesBytes,
                              nodesBytesTotal, CL_MEM_READ_ONLY, 1) != 0 ||
         ensureBufferCapacity(&g_ocl.bufQuads, &g_ocl.capQuadsBytes,
@@ -2483,6 +2551,9 @@ int nbOclSubmitGravity(
         ensureBufferCapacity(&g_ocl.bufOutAcc4, &g_ocl.capOutAcc4Bytes,
                              acc4BytesTotal, CL_MEM_WRITE_ONLY, 0) != 0) {
         return -1;
+    }
+    if (g_ocl.capBodyTypeBytes != prevCapBodyType) {
+        g_ocl.bodyTypeUploadedBytes = 0;
     }
 
     /* Enqueue non-blocking H2D transfers on the in-order queue; caller keeps host buffers live until Collect. */
@@ -2518,11 +2589,14 @@ int nbOclSubmitGravity(
         goto fail;
     }
 
-    err = g_ocl.api.clEnqueueWriteBuffer(
-        g_ocl.queue, g_ocl.bufBodyType, CL_FALSE, 0, typeBytesTotal, bodyType, 0, NULL, NULL);
-    if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] Write bufBodyType failed (%s, %d).\n", oclErrStr(err), (int)err);
-        goto fail;
+    if (g_ocl.bodyTypeUploadedBytes != typeBytesTotal) {
+        err = g_ocl.api.clEnqueueWriteBuffer(
+            g_ocl.queue, g_ocl.bufBodyType, CL_FALSE, 0, typeBytesTotal, bodyType, 0, NULL, NULL);
+        if (err != CL_SUCCESS) {
+            fprintf(stderr, "[nbody_ocl] Write bufBodyType failed (%s, %d).\n", oclErrStr(err), (int)err);
+            goto fail;
+        }
+        g_ocl.bodyTypeUploadedBytes = typeBytesTotal;
     }
 
     /* Bind kernel arguments matching nbGravity_flat ABI. */
@@ -2554,8 +2628,17 @@ int nbOclSubmitGravity(
     const size_t localSize = NB_OCL_LOCAL_SIZE;
     const size_t globalSize = (((size_t)nBodies + localSize - 1u) / localSize) * localSize;
 
+    if (g_ocl.pendingGravEvent && g_ocl.api.clReleaseEvent) {
+        (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
+        g_ocl.pendingGravEvent = NULL;
+    }
+
+    cl_event* evPtr = (g_ocl.emaSleepEnabled && g_ocl.api.clGetEventInfo && g_ocl.api.clReleaseEvent)
+        ? &g_ocl.pendingGravEvent
+        : NULL;
+
     err = g_ocl.api.clEnqueueNDRangeKernel(
-        g_ocl.queue, g_ocl.kernel, 1u, NULL, &globalSize, &localSize, 0, NULL, NULL);
+        g_ocl.queue, g_ocl.kernel, 1u, NULL, &globalSize, &localSize, 0, NULL, evPtr);
     if (err != CL_SUCCESS) {
         fprintf(stderr, "[nbody_ocl] clEnqueueNDRangeKernel(global=%" PRIu64 ", local=%" PRIu64 ") failed (%s, %d).\n",
                 (uint64_t)globalSize, (uint64_t)localSize, oclErrStr(err), (int)err);
@@ -2577,6 +2660,101 @@ fail:
         (void)g_ocl.api.clFinish(g_ocl.queue);
     }
     return -1;
+}
+
+static void oclSleepHighResMs(double ms)
+{
+    if (ms <= 0.0) {
+        return;
+    }
+#if defined(_WIN32)
+    typedef HANDLE (WINAPI *PFN_CreateWaitableTimerExW)(
+        LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+    if (!g_ocl.hiResTimerTried) {
+        g_ocl.hiResTimerTried = 1;
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            PFN_CreateWaitableTimerExW fn =
+                (PFN_CreateWaitableTimerExW)(void*)GetProcAddress(k32, "CreateWaitableTimerExW");
+            if (fn) {
+                /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002 (Win10 1803+) */
+                g_ocl.hiResTimer = fn(NULL, NULL, 0x00000002u, TIMER_ALL_ACCESS);
+            }
+        }
+    }
+    if (g_ocl.hiResTimer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(ms * 10000.0); /* 100-ns intervals, relative */
+        if (SetWaitableTimer(g_ocl.hiResTimer, &due, 0, NULL, NULL, FALSE)) {
+            (void)WaitForSingleObject(g_ocl.hiResTimer, INFINITE);
+            return;
+        }
+    }
+    if (ms >= 1.5) {
+        Sleep((DWORD)(ms - 0.5));
+    }
+#else
+    struct timespec ts;
+    int64_t ns = (int64_t)(ms * 1000000.0);
+    ts.tv_sec  = (time_t)(ns / 1000000000LL);
+    ts.tv_nsec = (long)(ns % 1000000000LL);
+    (void)clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+#endif
+}
+
+static void oclEmaWaitForPendingEvent(void)
+{
+    if (!g_ocl.pendingGravEvent) {
+        return;
+    }
+    cl_int status = -1;
+    if (g_ocl.api.clGetEventInfo(g_ocl.pendingGravEvent, CL_EVENT_COMMAND_EXECUTION_STATUS,
+                                 sizeof(status), &status, NULL) != CL_SUCCESS ||
+        status <= CL_COMPLETE) {
+        (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
+        g_ocl.pendingGravEvent = NULL;
+        return;
+    }
+
+    const double t0 = nbOclNowMs();
+    if (g_ocl.waitEmaInit) {
+        const double sleepMs = g_ocl.waitEmaMs - 1.5 * g_ocl.waitMadMs - 0.5;
+        if (sleepMs >= 0.6) {
+            oclSleepHighResMs(sleepMs);
+        }
+    }
+
+    /* Non-blocking tail poll with polite CPU pause until kernel completes */
+    for (;;) {
+        status = -1;
+        if (g_ocl.api.clGetEventInfo(g_ocl.pendingGravEvent, CL_EVENT_COMMAND_EXECUTION_STATUS,
+                                     sizeof(status), &status, NULL) != CL_SUCCESS ||
+            status <= CL_COMPLETE) {
+            break;
+        }
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(_WIN32)
+        YieldProcessor();
+#else
+        sched_yield();
+#endif
+    }
+
+    const double actualWait = nbOclNowMs() - t0;
+    if (!g_ocl.waitEmaInit) {
+        g_ocl.waitEmaMs = actualWait;
+        g_ocl.waitMadMs = actualWait * 0.15;
+        g_ocl.waitEmaInit = 1;
+    } else {
+        double diff = actualWait - g_ocl.waitEmaMs;
+        if (diff < 0.0) diff = -diff;
+        g_ocl.waitEmaMs = 0.8 * g_ocl.waitEmaMs + 0.2 * actualWait;
+        g_ocl.waitMadMs = 0.8 * g_ocl.waitMadMs + 0.2 * diff;
+    }
+
+    (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
+    g_ocl.pendingGravEvent = NULL;
 }
 
 int nbOclCollectGravity(
@@ -2601,13 +2779,29 @@ int nbOclCollectGravity(
         return -1;
     }
 
+    /* On busy-spinning OpenCL drivers (NVIDIA/Intel, or NBODY_OCL_SLEEP=1), sleep before D2H readback. */
+    if (g_ocl.pendingGravEvent) {
+        oclEmaWaitForPendingEvent();
+    }
+
     /* Blocking D2H readback synchronizes the in-order queue and completes all transfers. */
     cl_int err = g_ocl.api.clEnqueueReadBuffer(
         g_ocl.queue, g_ocl.bufOutAcc4, CL_TRUE, 0, acc4BytesTotal, outAcc4, 0, NULL, NULL);
     if (err != CL_SUCCESS) {
         fprintf(stderr, "[nbody_ocl] clEnqueueReadBuffer(outAcc4) failed (%s, %d).\n",
                 oclErrStr(err), (int)err);
-        if (g_ocl.queue && g_ocl.api.clFinish) {
+        if (g_ocl.pendingGravEvent && g_ocl.api.clReleaseEvent) {
+        (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
+        g_ocl.pendingGravEvent = NULL;
+    }
+#if defined(_WIN32)
+    if (g_ocl.hiResTimer) {
+        (void)CloseHandle(g_ocl.hiResTimer);
+        g_ocl.hiResTimer = NULL;
+    }
+#endif
+
+    if (g_ocl.queue && g_ocl.api.clFinish) {
             (void)g_ocl.api.clFinish(g_ocl.queue);
         }
         return -1;
