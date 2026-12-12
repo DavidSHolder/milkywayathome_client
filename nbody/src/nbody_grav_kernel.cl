@@ -46,10 +46,14 @@ typedef char ocl_flat_quad_size_check[(sizeof(OclFlatQuad) == 48) ? 1 : -1];
  * Lane .w of outAcc4[selfIdx] encodes skipSelf (1.0 if self encountered,
  * 0.0 if tree incest occurred).
  */
+#ifndef NB_OCL_WG_SIZE
 #define NB_OCL_WG_SIZE   64
+#endif
+#ifndef NB_OCL_ILIST_CAP
 #define NB_OCL_ILIST_CAP 32
+#endif
 
-__kernel __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel __attribute__((reqd_work_group_size(NB_OCL_WG_SIZE, 1, 1)))
 void nbGravity_flat(
     __global const OclFlatNode* restrict flatNodes,
     const int                            nNodes,

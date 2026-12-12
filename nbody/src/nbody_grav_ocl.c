@@ -271,6 +271,7 @@ typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
 #define CL_EVENT_COMMAND_EXECUTION_STATUS 0x11D3u
 #define CL_COMPLETE                       0
 #define NB_OCL_NVIDIA_VENDOR_ID           0x10DEu
+#define CL_DEVICE_WAVEFRONT_WIDTH_AMD     0x4043u
 
 /* ============================================================================
  * Backend Constants & Internal State
@@ -324,6 +325,8 @@ typedef struct OclState {
     cl_command_queue queue;
     cl_program       program;
     cl_kernel        kernel;
+    size_t           localSize;
+    int              ilistCap;
 
     /* Persistent device buffers (lazily allocated and grown on demand) */
     cl_mem           bufNodes;
@@ -1077,6 +1080,8 @@ static void sanitizeForFilename(const char* src, char* dst, size_t dstCap)
 static int buildCacheFilePath(
     const OclGpuCandidate* chosen,
     const char*            kernelSource,
+    size_t                 wgSize,
+    int                    ilistCap,
     char*                  outPath,
     size_t                 outPathCap)
 {
@@ -1156,11 +1161,11 @@ static int buildCacheFilePath(
     uint64_t hash = fnv1a64(kernelSource);
 
 #if defined(_WIN32)
-    int n = snprintf(outPath, outPathCap, "%s\\nbGravity_v197_%s_%s_%016" PRIx64 ".hsaco",
-                     cacheDir, devSan, drvSan, hash);
+    int n = snprintf(outPath, outPathCap, "%s\\nbGravity_v197_%s_%s_wg%u_il%d_%016" PRIx64 ".hsaco",
+                     cacheDir, devSan, drvSan, (unsigned)wgSize, ilistCap, hash);
 #else
-    int n = snprintf(outPath, outPathCap, "%s/nbGravity_v197_%s_%s_%016" PRIx64 ".hsaco",
-                     cacheDir, devSan, drvSan, hash);
+    int n = snprintf(outPath, outPathCap, "%s/nbGravity_v197_%s_%s_wg%u_il%d_%016" PRIx64 ".hsaco",
+                     cacheDir, devSan, drvSan, (unsigned)wgSize, ilistCap, hash);
 #endif
     return (n > 0 && (size_t)n < outPathCap) ? 0 : -1;
 }
@@ -2272,9 +2277,54 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         }
     }
 
+    /* Select vendor/architecture-tuned (WG_SIZE, ILIST_CAP) via zero-header device probing. */
+    size_t chosenWgSize = NB_OCL_LOCAL_SIZE;
+    int    chosenIlist  = 32;
+    cl_uint amdWaveWidth = 0;
+    if (chosen.isAmd) {
+        if (g_ocl.api.clGetDeviceInfo(chosen.device, CL_DEVICE_WAVEFRONT_WIDTH_AMD,
+                                      sizeof(amdWaveWidth), &amdWaveWidth, NULL) != CL_SUCCESS) {
+            amdWaveWidth = 0;
+        }
+        /* Hard rule: NEVER use WG=32 on AMD Wave64 (Vega/CDNA/APU). On low/mid-WGP Wave32 (<=20 WGPs, e.g. 9060 XT/6400), WG=32 improves utilization. */
+        if (amdWaveWidth == 32u && chosen.computeUnits <= 20u) {
+            chosenWgSize = 32u;
+            chosenIlist  = 32;
+        } else {
+            chosenWgSize = 64u;
+            chosenIlist  = 32;
+        }
+    } else if (chosen.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
+        /* NVIDIA OpenCL 1.2 has a 48 KB static SMEM cap: WG=32, ILIST=16 (2 KB/WG) avoids occupancy cliff & 108-188 SM tail waves. */
+        chosenWgSize = 32u;
+        chosenIlist  = 16;
+    }
+
+    {
+        const char* envWg = getenv("NBODY_OCL_WG_SIZE");
+        if (envWg && envWg[0] != '\0') {
+            int v = atoi(envWg);
+            if (v == 32 || v == 64) {
+                chosenWgSize = (size_t)v;
+            }
+        }
+        const char* envIl = getenv("NBODY_OCL_ILIST_CAP");
+        if (envIl && envIl[0] != '\0') {
+            int v = atoi(envIl);
+            if (v == 16 || v == 32) {
+                chosenIlist = v;
+            }
+        }
+    }
+    if (chosen.maxWorkGroupSize > 0 && chosen.maxWorkGroupSize < chosenWgSize) {
+        chosenWgSize = 32u;
+    }
+    g_ocl.localSize = chosenWgSize;
+    g_ocl.ilistCap  = chosenIlist;
+
     /* Try on-disk HSACO binary cache first; fall back to strict IEEE-754 source build. */
     char cachePath[NB_OCL_PATH_MAX];
-    const int haveCachePath = (buildCacheFilePath(&chosen, kernelSource, cachePath, sizeof(cachePath)) == 0);
+    const int haveCachePath = (buildCacheFilePath(&chosen, kernelSource, chosenWgSize, chosenIlist, cachePath, sizeof(cachePath)) == 0);
     int cacheHit = 0;
 
     if (haveCachePath) {
@@ -2300,7 +2350,10 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
          * Strict IEEE-754 build flags: -cl-std=CL2.0 on AMD, -cl-std=CL1.2 on non-AMD (NVIDIA/Intel).
          * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
          */
-        const char* buildOpts = chosen.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD;
+        char buildOpts[128];
+        snprintf(buildOpts, sizeof(buildOpts), "%s -DNB_OCL_WG_SIZE=%u -DNB_OCL_ILIST_CAP=%d",
+                 chosen.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD,
+                 (unsigned)chosenWgSize, chosenIlist);
         err = g_ocl.api.clBuildProgram(
             g_ocl.program, 1u, &g_ocl.device, buildOpts, NULL, NULL);
         printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
@@ -2653,8 +2706,8 @@ int nbOclSubmitGravity(
         goto fail;
     }
 
-    /* Launch 1D NDRange rounded up to local work size 64 (2 AMD RDNA wave32s). */
-    const size_t localSize = NB_OCL_LOCAL_SIZE;
+    /* Launch 1D NDRange rounded up to vendor-selected local work size (32 or 64). */
+    const size_t localSize = g_ocl.localSize ? g_ocl.localSize : NB_OCL_LOCAL_SIZE;
     const size_t globalSize = (((size_t)nBodies + localSize - 1u) / localSize) * localSize;
 
     if (g_ocl.pendingGravEvent && g_ocl.api.clReleaseEvent) {
