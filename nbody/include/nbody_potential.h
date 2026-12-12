@@ -29,6 +29,13 @@ extern "C" {
 
 mwvector nbExtAcceleration(const Potential* pot, mwvector pos, real time);
 mwvector LMCAcceleration(const int lmcfunction, const mwvector pos, const mwvector pos1, const real mass, const real scale, const real scale2);
+int nbExtAndLmcSupportsAvx2(const Potential* pot, int lmcfunction);
+void nbExtAndLmcAccel4(const Potential* pot, const mwvector pos[4], real time,
+                       int lmcfunction, mwvector LMCx, real lmcmass, real lmcscale, real lmcscale2,
+                       mwvector out[4]);
+void nbExtAndLmcAccelBatch(const Potential* pot, const Body* bodies, int nbody, real time,
+                           int lmcfunction, mwvector LMCx, real lmcmass, real lmcscale, real lmcscale2,
+                           mwvector* out);
 //mwvector pointLmcAccel(const mwvector pos, const mwvector pos1, const real mass);
 //mwvector plummerLmcAccel(const mwvector pos, const mwvector pos1, const real mass, const real scale);
 //mwvector hernquistLmcAccel(const mwvector pos, const mwvector pos1, const real mass, const real scale);

@@ -1569,13 +1569,9 @@ static int nbTryMapForceBodyOcl(
     switch (ctx->potentialType)
     {
         case EXTERNAL_POTENTIAL_DEFAULT:
-            for (int i = 0; i < nbody; ++i)
-            {
-                const mwvector p = Pos(&bodies[i]);
-                extAccBuf[i] = mw_addv(
-                    nbExtAcceleration(&ctx->pot, p, barTime),
-                    LMCAcceleration(lmcfunction, p, LMCx, lmcmass, lmcscale, lmcscale2));
-            }
+            nbExtAndLmcAccelBatch(&ctx->pot, bodies, nbody, barTime,
+                                  lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2,
+                                  extAccBuf);
             break;
 
         case EXTERNAL_POTENTIAL_NONE:
@@ -1822,12 +1818,15 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 
                         if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
                         {
-                            for (int lane = 0; lane < 8; ++lane)
+                            mwvector p4a[4] = { Pos(bs[0]), Pos(bs[1]), Pos(bs[2]), Pos(bs[3]) };
+                            mwvector p4b[4] = { Pos(bs[4]), Pos(bs[5]), Pos(bs[6]), Pos(bs[7]) };
+                            mwvector e4a[4], e4b[4];
+                            nbExtAndLmcAccel4(&ctx->pot, p4a, barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2, e4a);
+                            nbExtAndLmcAccel4(&ctx->pot, p4b, barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2, e4b);
+                            for (int lane = 0; lane < 4; ++lane)
                             {
-                                mwvector e = mw_addv(
-                                    nbExtAcceleration(&ctx->pot, Pos(bs[lane]), barTime),
-                                    LMCAcceleration(lmcfunction, Pos(bs[lane]), LMCx, lmcmass, lmcscale, lmcscale2));
-                                mw_incaddv(a8[lane], e);
+                                mw_incaddv(a8[lane], e4a[lane]);
+                                mw_incaddv(a8[lane + 4], e4b[lane]);
                             }
                         }
 
@@ -1856,14 +1855,13 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
 
                         if (ctx->potentialType == EXTERNAL_POTENTIAL_DEFAULT)
                         {
-                            mwvector e0 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b0), barTime), LMCAcceleration(lmcfunction, Pos(b0), LMCx, lmcmass, lmcscale, lmcscale2));
-                            mwvector e1 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b1), barTime), LMCAcceleration(lmcfunction, Pos(b1), LMCx, lmcmass, lmcscale, lmcscale2));
-                            mwvector e2 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b2), barTime), LMCAcceleration(lmcfunction, Pos(b2), LMCx, lmcmass, lmcscale, lmcscale2));
-                            mwvector e3 = mw_addv(nbExtAcceleration(&ctx->pot, Pos(b3), barTime), LMCAcceleration(lmcfunction, Pos(b3), LMCx, lmcmass, lmcscale, lmcscale2));
-                            mw_incaddv(a4[0], e0);
-                            mw_incaddv(a4[1], e1);
-                            mw_incaddv(a4[2], e2);
-                            mw_incaddv(a4[3], e3);
+                            mwvector p4[4] = { Pos(b0), Pos(b1), Pos(b2), Pos(b3) };
+                            mwvector e4[4];
+                            nbExtAndLmcAccel4(&ctx->pot, p4, barTime, lmcfunction, LMCx, lmcmass, lmcscale, lmcscale2, e4);
+                            mw_incaddv(a4[0], e4[0]);
+                            mw_incaddv(a4[1], e4[1]);
+                            mw_incaddv(a4[2], e4[2]);
+                            mw_incaddv(a4[3], e4[3]);
                         }
 
                         accels[i0] = a4[0];
