@@ -155,8 +155,8 @@ static inline real root_finder(real (*func)(real, const Dwarf*, const Dwarf*), c
     real interval_bound = 0.0;
 
     /*interval + 1 because for N intervals there are N + 1 values*/
-    real * values = mwCalloc(intervals + 1, sizeof(real));
-    real * interval_bounds = mwCalloc(intervals + 1, sizeof(real));
+    real values[5];
+    real interval_bounds[5];
     /*intervals+1 because you want to include the upperbound in the interval*/
     for(i = 0; i < intervals + 1; i++)
     {
@@ -246,9 +246,6 @@ static inline real root_finder(real (*func)(real, const Dwarf*, const Dwarf*), c
     {
         mid_point = 0.0;
     }
-
-    free(values);
-    free(interval_bounds);
 
     return mid_point;
 }
@@ -1664,8 +1661,10 @@ void set_model_params(Dwarf* comp)
                 d = mw_pow(inv(mw_cbrt(2.0)) + a1*n + a2*sqr(n) + a3*cube(n) + a4*mw_pow(n, 4.0), inv(n));                  
             }                                                                                                          
 
-            comp->h = rs / mw_pow(d, n);  
+            real d_pow_n = mw_pow(d, n);
+            comp->h = rs / d_pow_n;
             comp->d = d;
+            comp->d_pow_n = d_pow_n;
             comp->const_gamma_func = GammaFunc(3.0 * n);    
             break;
         }
@@ -1786,7 +1785,7 @@ real enclosed_comp_mass(const Dwarf* comp, real bound)
             const real d = comp->d;
             const real const_gamma_func = comp->const_gamma_func;
             
-            real s = mw_pow(d, n) * r / rs;
+            real s = comp->d_pow_n * r / rs;
             real s_term = mw_pow(s, inv(n));
             m = M * (1 - (UpperIncompleteGammaFunc(3.0 * n, s_term) / const_gamma_func));
         }

@@ -160,7 +160,7 @@ static real einasto_den(const Dwarf* model, real r)                             
     const real const_gamma_func = model->const_gamma_func;  // GammaFunc(3.0 * n)                                        //
                                                                                                                          //
     real coeff = M / ( 4.0 * M_PI * cube(h) * n * const_gamma_func);                                                     //
-    real s = mw_pow(d, n) * r / rs;                                                                                      //
+    real s = model->d_pow_n * r / rs;                                                                                    //
     real s_term = mw_pow(s, inv(n));                                                                                     // 
     return coeff * mw_exp(-s_term);                                                                                      //
 }                                                                                                                        //
@@ -174,7 +174,7 @@ static real einasto_pot(const Dwarf* model, real r)                             
     const real d = model->d; // dimenstionless constant that depends on n and gurantees that rs is the half mass radius  //
     const real const_gamma_func = model->const_gamma_func;  // GammaFunc(3.0 * n)                                        //
                                                                                                                          //
-    real s = mw_pow(d, n) * r / rs;                                                                                      //
+    real s = model->d_pow_n * r / rs;                                                                                    //
     real s_term = mw_pow(s, inv(n));                                                                                     //
     real coeff = M / (h * s);                                                                                            //
                                                                                                                          //
