@@ -111,11 +111,12 @@
       int           hasAvx2;
       int           hasAvx512;
       int           isHybrid;
+      int           isSkylakeX;        /* Family 6, Model 0x55 (SKX/CLX): avoid brief AVX-512 setup downclock */
       int           ecoreSimdOverride; /* -1 = auto, or NbCpuSimdMode */
       NbCpuSimdMode activeMode;
   } NbCpuSimdCaps;
 
-  static NbCpuSimdCaps g_cpuSimdCaps = { 0, 0, 0, 0, -1, NB_SIMD_SCALAR };
+  static NbCpuSimdCaps g_cpuSimdCaps = { 0, 0, 0, 0, 0, -1, NB_SIMD_SCALAR };
 
   static const char* nbCpuSimdModeName(NbCpuSimdMode m)
   {
@@ -143,6 +144,15 @@
               nb_cpuid(regs, 1, 0);
               /* CPUID.01H:ECX[bit 27] = OSXSAVE */
               osXsave = ((regs[2] & (1 << 27)) != 0);
+              /* Check Intel Family 6, Model 0x55 (Skylake-X / Cascade Lake) */
+              unsigned int eax1   = (unsigned int) regs[0];
+              unsigned int fam    = (eax1 >> 8) & 0xFu;
+              unsigned int extFam = (eax1 >> 20) & 0xFFu;
+              unsigned int mod    = (eax1 >> 4) & 0xFu;
+              unsigned int extMod = (eax1 >> 16) & 0xFu;
+              unsigned int dispFam = (fam == 0xFu) ? (fam + extFam) : fam;
+              unsigned int dispMod = (fam == 0x6u || fam == 0xFu) ? ((extMod << 4) | mod) : mod;
+              g_cpuSimdCaps.isSkylakeX = (dispFam == 0x6u && dispMod == 0x55u) ? 1 : 0;
           }
 
           uint64_t xcr0 = 0;
@@ -263,6 +273,21 @@ int nbCpuUseAvx2(void)
 #if NB_HAVE_AVX2_KERNEL
     const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
     return (caps->hasAvx2 && caps->activeMode >= NB_SIMD_AVX2);
+#else
+    return 0;
+#endif
+}
+
+int nbCpuUseAvx512ForSetup(void)
+{
+#if NB_HAVE_AVX512_KERNEL
+    const NbCpuSimdCaps* caps = nbGetCpuSimdCaps();
+    if (!caps->hasAvx512 || caps->activeMode < NB_SIMD_AVX512)
+        return 0;
+    const char* envOv = getenv("NBODY_SETUP_AVX512");
+    if (envOv && envOv[0] != '\0')
+        return (strcmp(envOv, "0") != 0);
+    return caps->isSkylakeX ? 0 : 1;
 #else
     return 0;
 #endif
