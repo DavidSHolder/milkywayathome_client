@@ -1400,6 +1400,7 @@ typedef struct OclCpuTopology {
     int       isHybrid;
     int       nPhysPCores;
     int       pcorePrimary[64];
+    int       pcoreSibling[64];
 #if defined(_WIN32)
     DWORD_PTR ecoreMask;
 #else
@@ -1542,7 +1543,11 @@ static void detectCpuTopologyOnce(void)
             if (isPCore) {
                 int prim = lowestBitIndex(mask);
                 if (prim >= 0 && g_cpuTopo.nPhysPCores < 64) {
-                    g_cpuTopo.pcorePrimary[g_cpuTopo.nPhysPCores++] = prim;
+                    DWORD_PTR rem = mask & ~(((DWORD_PTR)1u) << (unsigned)prim);
+                    int sib = (rem != 0u) ? lowestBitIndex(rem) : -1;
+                    g_cpuTopo.pcorePrimary[g_cpuTopo.nPhysPCores] = prim;
+                    g_cpuTopo.pcoreSibling[g_cpuTopo.nPhysPCores] = sib;
+                    g_cpuTopo.nPhysPCores++;
                 }
             } else {
                 g_cpuTopo.ecoreMask |= mask;
@@ -1561,6 +1566,9 @@ static void detectCpuTopologyOnce(void)
                 int tmp = g_cpuTopo.pcorePrimary[i];
                 g_cpuTopo.pcorePrimary[i] = g_cpuTopo.pcorePrimary[j];
                 g_cpuTopo.pcorePrimary[j] = tmp;
+                tmp = g_cpuTopo.pcoreSibling[i];
+                g_cpuTopo.pcoreSibling[i] = g_cpuTopo.pcoreSibling[j];
+                g_cpuTopo.pcoreSibling[j] = tmp;
             }
         }
     }
@@ -1642,7 +1650,16 @@ static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
 
     g_slot.pinnedCpu = -1;
     if (feederPCores && g_cpuTopo.nPhysPCores > 0) {
-        int cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+        int cpu;
+        if (feederPCores >= 2) {
+            int pIdx = (globalSlotIdx / 2) % g_cpuTopo.nPhysPCores;
+            int lane = globalSlotIdx & 1;
+            cpu = (lane == 1 && g_cpuTopo.pcoreSibling[pIdx] >= 0)
+                      ? g_cpuTopo.pcoreSibling[pIdx]
+                      : g_cpuTopo.pcorePrimary[pIdx];
+        } else {
+            cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+        }
         DWORD_PTR mask = ((DWORD_PTR)1u) << (unsigned)cpu;
         DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), mask);
         if (prev != 0) {
@@ -1663,9 +1680,27 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
     saveOriginalSchedulingOnce();
 
     if (hasAnyAvailableConfiguredGpu(cfg) && cfg->cpuECores && g_cpuTopo.ecoreMask != 0) {
+        DWORD_PTR overflowMask = g_cpuTopo.ecoreMask;
+        /* In SMT feeder mode (feeder_pcores=2), release unused P-core primary threads
+         * to CPU overflow tasks alongside E-cores (avoids SMT thrash on freed P-cores). */
+        if (cfg->feederPCores >= 2 && g_cpuTopo.nPhysPCores > 0) {
+            int totalGpuSlots = 0;
+            for (int d = 0; d < NB_OCL_MAX_MANAGED_GPUS; ++d) {
+                if (cfg->gpuSlots[d] > 0 && !g_slot.devUnavailable[d]) {
+                    totalGpuSlots += cfg->gpuSlots[d];
+                }
+            }
+            int usedPCores = (totalGpuSlots + 1) / 2;
+            for (int p = usedPCores; p < g_cpuTopo.nPhysPCores; ++p) {
+                int prim = g_cpuTopo.pcorePrimary[p];
+                if (prim >= 0) {
+                    overflowMask |= (((DWORD_PTR)1u) << (unsigned)prim);
+                }
+            }
+        }
         DWORD_PTR targetMask = (g_slot.origThreadAffinity != 0)
-                                   ? (g_cpuTopo.ecoreMask & g_slot.origThreadAffinity)
-                                   : g_cpuTopo.ecoreMask;
+                                   ? (overflowMask & g_slot.origThreadAffinity)
+                                   : overflowMask;
         if (targetMask == 0) {
             restoreScheduling();
             return;
@@ -1959,7 +1994,7 @@ static void loadSlotConfig(OclSlotConfig* cfg)
             } else if (strcmp(key, "gpu1") == 0) {
                 cfg->gpuSlots[1] = (iv > 32) ? 32 : iv;
             } else if (strcmp(key, "feeder_pcores") == 0) {
-                cfg->feederPCores = (iv != 0) ? 1 : 0;
+                cfg->feederPCores = (iv >= 2) ? 2 : ((iv != 0) ? 1 : 0);
             } else if (strcmp(key, "cpu_ecores") == 0) {
                 cfg->cpuECores = (iv != 0) ? 1 : 0;
             }
