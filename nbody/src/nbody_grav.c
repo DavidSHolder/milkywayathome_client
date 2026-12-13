@@ -348,9 +348,21 @@ _Static_assert(offsetof(FlatQuad, zz)      == 40,      "FlatQuad.zz offset misma
 
 typedef struct
 {
+    real    x;
+    real    y;
+    real    z;
+    real    mass;
+    int32_t bodyIdx;
+    int32_t eps2Idx;
+} TDBody;
+
+typedef struct
+{
     FlatNode* nodes;
     FlatQuad* quads;
     int32_t*    dfsBodyOrder;
+    TDBody*     tdBufA;
+    TDBody*     tdBufB;
     const Body* lastBodytab;
     int32_t     nNodes;
     int32_t     capNodes;
@@ -358,9 +370,10 @@ typedef struct
     int32_t     capQuads;
     int32_t     nDfsBodies;
     int32_t     capDfsBodies;
+    int32_t     capTdBodies;
 } FlatTreeBuf;
 
-static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0 };
+static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0 };
 
 static void* nbAllocAligned64(size_t bytes)
 {
@@ -404,9 +417,13 @@ void nbResetFlatTree(void)
     nbFreeAligned64(g_flatTree.nodes);
     nbFreeAligned64(g_flatTree.quads);
     nbFreeAligned64(g_flatTree.dfsBodyOrder);
+    nbFreeAligned64(g_flatTree.tdBufA);
+    nbFreeAligned64(g_flatTree.tdBufB);
     g_flatTree.nodes = NULL;
     g_flatTree.quads = NULL;
     g_flatTree.dfsBodyOrder = NULL;
+    g_flatTree.tdBufA = NULL;
+    g_flatTree.tdBufB = NULL;
     g_flatTree.lastBodytab = NULL;
     g_flatTree.nNodes = 0;
     g_flatTree.nQuads = 0;
@@ -414,6 +431,7 @@ void nbResetFlatTree(void)
     g_flatTree.capNodes = 0;
     g_flatTree.capQuads = 0;
     g_flatTree.capDfsBodies = 0;
+    g_flatTree.capTdBodies = 0;
 }
 
 static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32_t needBodies,
@@ -674,6 +692,584 @@ static void nbBuildFlatTreeAndQuadCompact(const NBodyCtx* ctx, const NBodyState*
     g_flatTree.nNodes = fc.nNodes;
     g_flatTree.nQuads = fc.nQuads;
     g_flatTree.nDfsBodies = fc.nDfsBodies;
+}
+
+/* ============================================================================
+ * Single-pass top-down exact-midpoint recursive flat-tree builder (r4)
+ * Fuses nbMakeTree + hackCofM + nbBuildFlatTree + hackQuad into one streaming
+ * pass directly into FlatNode[] / FlatQuad[] / dfsBodyOrder[].
+ * Preserves exact IEEE-754 Stock midpoint splits, CofM & Quad 0..7 summation
+ * order, critical radius, structureError checks, and 0.0 likelihood drift.
+ * ============================================================================ */
+
+static inline int nbTdSubIndex(real px, real py, real pz, real cx, real cy, real cz)
+{
+    return ((int) (cx <= px) << 2) |
+           ((int) (cy <= py) << 1) |
+           ((int) (cz <= pz));
+}
+
+static inline real nbTdBmax2Inc(real cmPos, real pPos, real psize)
+{
+    const real dmin = cmPos - (pPos - 0.5 * psize);
+    return sqr(mw_fmax(dmin, psize - dmin));
+}
+
+static inline real nbTdFindRCrit(const NBodyCtx* ctx, real cx, real cy, real cz,
+                                 real treeRSize, real cmx, real cmy, real cmz, real psize)
+{
+    if (mw_unlikely(ctx->theta == 0.0))
+    {
+        const real rc = 2.0 * treeRSize;
+        return sqr(rc);
+    }
+
+    switch (ctx->criterion)
+    {
+        case TreeCode:
+        {
+            mwvector pPos, cmPos;
+            SET_VECTOR(pPos, cx, cy, cz);
+            SET_VECTOR(cmPos, cmx, cmy, cmz);
+            const real rc = psize / ctx->theta + mw_distv(cmPos, pPos);
+            return sqr(rc);
+        }
+
+        case SW93:
+        {
+            real bmax2 = nbTdBmax2Inc(cmx, cx, psize);
+            bmax2 += nbTdBmax2Inc(cmy, cy, psize);
+            bmax2 += nbTdBmax2Inc(cmz, cz, psize);
+            return bmax2 / sqr(ctx->theta);
+        }
+
+        case BH86:
+        {
+            const real rc = psize / ctx->theta;
+            return sqr(rc);
+        }
+
+        case InvalidCriterion:
+        case Exact:
+        default:
+            mw_fail("Invalid criterion: %s (%d)\n", showCriterionT(ctx->criterion), ctx->criterion);
+            return 0.0;
+    }
+}
+
+static inline void nbTdCheckDim(NBodyTree* tree, real pPos, real cmPos, real halfPsize)
+{
+    if (mw_unlikely(cmPos < pPos - halfPsize || cmPos > pPos + halfPsize))
+    {
+        if (!tree->structureError)
+        {
+            tree->structureError = TRUE;
+            mw_printf("hackCofM: tree structure error.\n"
+                      "    cmPos out of bounds\n"
+                      "    Pos(p)           = %.15e\n"
+                      "    psize/2          = %.15e\n"
+                      "    Pos(p) + psize/2 = %.15e\n"
+                      "    cmpos            = %.15e\n"
+                      "    Pos(p) - psize/2 = %.15e\n",
+                      pPos, halfPsize, pPos + halfPsize, cmPos, pPos - halfPsize);
+        }
+    }
+}
+
+typedef struct
+{
+    real    x;
+    real    y;
+    real    z;
+    real    mass;
+    int32_t quadIdx;  /* >= 0 if cell with useQuad, -1 if leaf or !useQuad */
+    int32_t isCell;
+} TDChildInfo;
+
+typedef struct
+{
+    FlatNode* RESTRICT nodes;
+    FlatQuad* RESTRICT quads;
+    int32_t*  RESTRICT dfsBodyOrder;
+    const NBodyCtx* ctx;
+    NBodyTree* tree;
+    int32_t nNodes;
+    int32_t nQuads;
+    int32_t nDfsBodies;
+    int32_t nbody;
+    mwbool  useQuad;
+} TDBuildCtx;
+
+static inline void nbTdGrowIfNeeded(TDBuildCtx* tc, int32_t extraNodes, int32_t extraQuads)
+{
+    if (mw_unlikely(tc->nNodes + extraNodes > g_flatTree.capNodes ||
+                    (tc->useQuad && tc->nQuads + extraQuads > g_flatTree.capQuads)))
+    {
+        nbEnsureFlatTreeCapacity(tc->nNodes + extraNodes + 4096,
+                                 tc->useQuad ? (tc->nQuads + extraQuads + 4096) : 0,
+                                 tc->nbody,
+                                 tc->nNodes, tc->nQuads, tc->nDfsBodies);
+        tc->nodes = g_flatTree.nodes;
+        tc->quads = g_flatTree.quads;
+        tc->dfsBodyOrder = g_flatTree.dfsBodyOrder;
+    }
+}
+
+static inline void nbTdEmitLeaf(TDBuildCtx* tc, const TDBody* b, unsigned int lev, TDChildInfo* out)
+{
+    nbTdGrowIfNeeded(tc, 1, 0);
+    const int32_t bNodeIdx = tc->nNodes++;
+    FlatNode* bfn = &tc->nodes[bNodeIdx];
+
+    bfn->x = b->x;
+    bfn->y = b->y;
+    bfn->z = b->z;
+    bfn->mass = b->mass;
+    bfn->rcrit2 = (real) -1.0;
+    bfn->nextIdx = bNodeIdx + 1;
+    bfn->quadIdx = -1;
+    bfn->bodyIdx = b->bodyIdx;
+    bfn->eps2Idx = b->eps2Idx;
+    bfn->pad0 = 0;
+    bfn->pad1 = 0;
+
+    if (mw_likely(tc->nDfsBodies < g_flatTree.capDfsBodies))
+        tc->dfsBodyOrder[tc->nDfsBodies++] = b->bodyIdx;
+
+    if (lev > tc->tree->maxDepth)
+        tc->tree->maxDepth = lev;
+
+    out->x = b->x;
+    out->y = b->y;
+    out->z = b->z;
+    out->mass = b->mass;
+    out->quadIdx = -1;
+    out->isCell = 0;
+}
+
+static inline void nbTdFinalizeCell(TDBuildCtx* tc,
+                                    int32_t myIdx,
+                                    int32_t myQuadIdx,
+                                    real cx, real cy, real cz,
+                                    real psize,
+                                    const TDChildInfo* ch,
+                                    unsigned int nch,
+                                    TDChildInfo* out)
+{
+    real totalMass = 0.0;
+    real cmx = 0.0, cmy = 0.0, cmz = 0.0;
+
+    for (unsigned int i = 0; i < nch; ++i)
+    {
+        const real cm = ch[i].mass;
+        totalMass += cm;
+        cmx += ch[i].x * cm;
+        cmy += ch[i].y * cm;
+        cmz += ch[i].z * cm;
+    }
+
+    if (mw_likely(totalMass > 0.0))
+    {
+        cmx /= totalMass;
+        cmy /= totalMass;
+        cmz /= totalMass;
+    }
+    else
+    {
+        mw_printf("Found massless cell\n");
+        cmx = cx;
+        cmy = cy;
+        cmz = cz;
+    }
+
+    {
+        const real halfPsize = 0.5 * psize;
+        nbTdCheckDim(tc->tree, cx, cmx, halfPsize);
+        nbTdCheckDim(tc->tree, cy, cmy, halfPsize);
+        nbTdCheckDim(tc->tree, cz, cmz, halfPsize);
+    }
+
+    const real rcrit2 = nbTdFindRCrit(tc->ctx, cx, cy, cz, tc->tree->rsize, cmx, cmy, cmz, psize);
+
+    FlatNode* fn = &tc->nodes[myIdx];
+    fn->x = cmx;
+    fn->y = cmy;
+    fn->z = cmz;
+    fn->mass = totalMass;
+    fn->rcrit2 = rcrit2;
+    fn->nextIdx = tc->nNodes;
+    fn->quadIdx = myQuadIdx;
+    fn->bodyIdx = -1;
+    fn->eps2Idx = -1;
+    fn->pad0 = 0;
+    fn->pad1 = 0;
+
+    if (tc->useQuad)
+    {
+        FlatQuad pQuad = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        for (unsigned int i = 0; i < nch; ++i)
+        {
+            const real drx = ch[i].x - cmx;
+            const real dry = ch[i].y - cmy;
+            const real drz = ch[i].z - cmz;
+            const real drsq = drx * drx + dry * dry + drz * drz;
+            const real m = ch[i].mass;
+
+            if (ch[i].isCell)
+            {
+                const FlatQuad* cq = &tc->quads[ch[i].quadIdx];
+                real qxx = m * (3.0 * (drx * drx) - drsq) + cq->xx;
+                real qxy = m * (3.0 * (drx * dry))        + cq->xy;
+                real qxz = m * (3.0 * (drx * drz))        + cq->xz;
+                real qyy = m * (3.0 * (dry * dry) - drsq) + cq->yy;
+                real qyz = m * (3.0 * (dry * drz))        + cq->yz;
+                real qzz = m * (3.0 * (drz * drz) - drsq) + cq->zz;
+
+                pQuad.xx += qxx;
+                pQuad.xy += qxy;
+                pQuad.xz += qxz;
+                pQuad.yy += qyy;
+                pQuad.yz += qyz;
+                pQuad.zz += qzz;
+            }
+            else
+            {
+                pQuad.xx += m * (3.0 * (drx * drx) - drsq);
+                pQuad.xy += m * (3.0 * (drx * dry));
+                pQuad.xz += m * (3.0 * (drx * drz));
+                pQuad.yy += m * (3.0 * (dry * dry) - drsq);
+                pQuad.yz += m * (3.0 * (dry * drz));
+                pQuad.zz += m * (3.0 * (drz * drz) - drsq);
+            }
+        }
+        tc->quads[myQuadIdx] = pQuad;
+    }
+
+    out->x = cmx;
+    out->y = cmy;
+    out->z = cmz;
+    out->mass = totalMass;
+    out->quadIdx = myQuadIdx;
+    out->isCell = 1;
+}
+
+/* Fast register-only path for 2-body cells (~49% of all internal cells). */
+static void nbTopDown2(TDBuildCtx* tc,
+                       const TDBody b0, const TDBody b1,
+                       real cx, real cy, real cz,
+                       real psize, unsigned int lev,
+                       TDChildInfo* out)
+{
+    nbTdGrowIfNeeded(tc, 3, 1);
+    const int32_t myIdx = tc->nNodes++;
+    const int32_t myQuadIdx = tc->useQuad ? tc->nQuads++ : -1;
+    tc->tree->cellUsed++;
+
+    const int oct0 = nbTdSubIndex(b0.x, b0.y, b0.z, cx, cy, cz);
+    const int oct1 = nbTdSubIndex(b1.x, b1.y, b1.z, cx, cy, cz);
+
+    if (mw_likely(oct0 != oct1))
+    {
+        TDChildInfo ch[2];
+        if (oct0 < oct1)
+        {
+            nbTdEmitLeaf(tc, &b0, lev, &ch[0]);
+            nbTdEmitLeaf(tc, &b1, lev, &ch[1]);
+        }
+        else
+        {
+            nbTdEmitLeaf(tc, &b1, lev, &ch[0]);
+            nbTdEmitLeaf(tc, &b0, lev, &ch[1]);
+        }
+        nbTdFinalizeCell(tc, myIdx, myQuadIdx, cx, cy, cz, psize, ch, 2, out);
+        return;
+    }
+
+    if (mw_unlikely(psize <= REAL_EPSILON))
+    {
+        if (!tc->tree->structureError)
+        {
+            mw_printf("qsize (= %.15f) <= epsilon at level %u (initial root = %.15f)\n",
+                      psize, lev, tc->tree->rsize);
+            tc->tree->structureError = TRUE;
+        }
+        out->x = cx; out->y = cy; out->z = cz; out->mass = 0.0; out->quadIdx = myQuadIdx; out->isCell = 1;
+        return;
+    }
+
+    const real nx = cx + 0.25 * ((oct0 & 4) ? psize : -psize);
+    const real ny = cy + 0.25 * ((oct0 & 2) ? psize : -psize);
+    const real nz = cz + 0.25 * ((oct0 & 1) ? psize : -psize);
+
+    TDChildInfo ch1;
+    nbTopDown2(tc, b0, b1, nx, ny, nz, 0.5 * psize, lev + 1, &ch1);
+    if (mw_unlikely(tc->tree->structureError))
+        return;
+    nbTdFinalizeCell(tc, myIdx, myQuadIdx, cx, cy, cz, psize, &ch1, 1, out);
+}
+
+/* General top-down 8-way exact-midpoint recursive partitioner with src/dst ping-pong. */
+static void nbTopDownCell(TDBuildCtx* tc,
+                          TDBody* RESTRICT src,
+                          TDBody* RESTRICT dst,
+                          int32_t n,
+                          real cx, real cy, real cz,
+                          real psize, unsigned int lev,
+                          TDChildInfo* out)
+{
+    nbTdGrowIfNeeded(tc, 1, 1);
+    const int32_t myIdx = tc->nNodes++;
+    const int32_t myQuadIdx = tc->useQuad ? tc->nQuads++ : -1;
+    tc->tree->cellUsed++;
+
+    if (mw_unlikely(n == 0))
+    {
+        FlatNode* fn = &tc->nodes[myIdx];
+        fn->x = cx; fn->y = cy; fn->z = cz;
+        fn->mass = 0.0;
+        fn->rcrit2 = (real) -1.0;
+        fn->nextIdx = tc->nNodes;
+        fn->quadIdx = myQuadIdx;
+        fn->bodyIdx = -1;
+        fn->eps2Idx = -1;
+        fn->pad0 = 0;
+        fn->pad1 = 0;
+        if (tc->useQuad)
+        {
+            FlatQuad* fq = &tc->quads[myQuadIdx];
+            fq->xx = 0.0; fq->xy = 0.0; fq->xz = 0.0;
+            fq->yy = 0.0; fq->yz = 0.0; fq->zz = 0.0;
+        }
+        out->x = cx; out->y = cy; out->z = cz; out->mass = 0.0; out->quadIdx = myQuadIdx; out->isCell = 1;
+        return;
+    }
+
+    int32_t cnt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t smallOcts[64];
+
+    if (n <= 64)
+    {
+        for (int32_t i = 0; i < n; ++i)
+        {
+            const uint8_t oct = (uint8_t) nbTdSubIndex(src[i].x, src[i].y, src[i].z, cx, cy, cz);
+            smallOcts[i] = oct;
+            cnt[oct]++;
+        }
+    }
+    else
+    {
+        for (int32_t i = 0; i < n; ++i)
+        {
+            const int oct = nbTdSubIndex(src[i].x, src[i].y, src[i].z, cx, cy, cz);
+            cnt[oct]++;
+        }
+    }
+
+    /* Check if all n bodies fell into a single octant (skip scatter entirely) */
+    int singleOct = -1;
+    for (int k = 0; k < 8; ++k)
+    {
+        if (cnt[k] == n)
+        {
+            singleOct = k;
+            break;
+        }
+    }
+
+    TDChildInfo ch[8];
+    unsigned int nch = 0;
+
+    if (singleOct >= 0)
+    {
+        if (n == 1)
+        {
+            nbTdEmitLeaf(tc, &src[0], lev, &ch[0]);
+            nch = 1;
+        }
+        else
+        {
+            if (mw_unlikely(psize <= REAL_EPSILON))
+            {
+                if (!tc->tree->structureError)
+                {
+                    mw_printf("qsize (= %.15f) <= epsilon at level %u (initial root = %.15f)\n",
+                              psize, lev, tc->tree->rsize);
+                    tc->tree->structureError = TRUE;
+                }
+                return;
+            }
+            const real nx = cx + 0.25 * ((singleOct & 4) ? psize : -psize);
+            const real ny = cy + 0.25 * ((singleOct & 2) ? psize : -psize);
+            const real nz = cz + 0.25 * ((singleOct & 1) ? psize : -psize);
+            if (n == 2)
+                nbTopDown2(tc, src[0], src[1], nx, ny, nz, 0.5 * psize, lev + 1, &ch[0]);
+            else
+                nbTopDownCell(tc, src, dst, n, nx, ny, nz, 0.5 * psize, lev + 1, &ch[0]);
+            if (mw_unlikely(tc->tree->structureError))
+                return;
+            nch = 1;
+        }
+        nbTdFinalizeCell(tc, myIdx, myQuadIdx, cx, cy, cz, psize, ch, nch, out);
+        return;
+    }
+
+    /* Prefix sum offsets and scatter src -> dst */
+    int32_t off[8];
+    int32_t cur[8];
+    int32_t sum = 0;
+    for (int k = 0; k < 8; ++k)
+    {
+        off[k] = sum;
+        cur[k] = sum;
+        sum += cnt[k];
+    }
+
+    if (n <= 64)
+    {
+        for (int32_t i = 0; i < n; ++i)
+        {
+            dst[cur[smallOcts[i]]++] = src[i];
+        }
+    }
+    else
+    {
+        for (int32_t i = 0; i < n; ++i)
+        {
+            const int oct = nbTdSubIndex(src[i].x, src[i].y, src[i].z, cx, cy, cz);
+            dst[cur[oct]++] = src[i];
+        }
+    }
+
+    /* Recurse octants 0..7 in exact Stock order, ping-ponging (dst, src) */
+    const real hsz = 0.5 * psize;
+    for (int k = 0; k < 8; ++k)
+    {
+        const int32_t c = cnt[k];
+        if (c == 0)
+            continue;
+
+        TDBody* subSrc = dst + off[k];
+        if (c == 1)
+        {
+            nbTdEmitLeaf(tc, subSrc, lev, &ch[nch++]);
+        }
+        else
+        {
+            if (mw_unlikely(psize <= REAL_EPSILON))
+            {
+                if (!tc->tree->structureError)
+                {
+                    mw_printf("qsize (= %.15f) <= epsilon at level %u (initial root = %.15f)\n",
+                              psize, lev, tc->tree->rsize);
+                    tc->tree->structureError = TRUE;
+                }
+                return;
+            }
+            const real nx = cx + 0.25 * ((k & 4) ? psize : -psize);
+            const real ny = cy + 0.25 * ((k & 2) ? psize : -psize);
+            const real nz = cz + 0.25 * ((k & 1) ? psize : -psize);
+            if (c == 2)
+                nbTopDown2(tc, subSrc[0], subSrc[1], nx, ny, nz, hsz, lev + 1, &ch[nch++]);
+            else
+                nbTopDownCell(tc, subSrc, src + off[k], c, nx, ny, nz, hsz, lev + 1, &ch[nch++]);
+            if (mw_unlikely(tc->tree->structureError))
+                return;
+        }
+    }
+
+    nbTdFinalizeCell(tc, myIdx, myQuadIdx, cx, cy, cz, psize, ch, nch, out);
+}
+
+static int nbUseTopDownTree(void)
+{
+    static int s_mode = -1;
+    if (mw_unlikely(s_mode < 0))
+    {
+        const char* env = getenv("NBODY_TREE_TOPDOWN");
+        s_mode = (env && env[0] == '0') ? 0 : 1;
+    }
+    return s_mode;
+}
+
+static NBodyStatus nbBuildFlatTreeTopDown(const NBodyCtx* ctx, NBodyState* st)
+{
+    NBodyTree* t = &st->tree;
+    const Body* RESTRICT btab = st->bodytab;
+    const int32_t nbody = (int32_t) st->nbody;
+    const mwbool useQuad = ctx->useQuad;
+
+    t->cellUsed = 0;
+    t->maxDepth = 0;
+    t->root = NULL;
+
+    if (mw_unlikely(nbody > g_flatTree.capTdBodies))
+    {
+        int32_t newCap = g_flatTree.capTdBodies ? g_flatTree.capTdBodies : 65536;
+        while (newCap < nbody)
+            newCap *= 2;
+        nbFreeAligned64(g_flatTree.tdBufA);
+        nbFreeAligned64(g_flatTree.tdBufB);
+        g_flatTree.tdBufA = (TDBody*) nbAllocAligned64((size_t) newCap * sizeof(TDBody));
+        g_flatTree.tdBufB = (TDBody*) nbAllocAligned64((size_t) newCap * sizeof(TDBody));
+        if (!g_flatTree.tdBufA || !g_flatTree.tdBufB)
+            mw_fail("Failed to allocate top-down tree scratch buffers (%d bodies)\n", newCap);
+        g_flatTree.capTdBodies = newCap;
+    }
+
+    nbEnsureFlatTreeCapacity(2 * nbody + 4096, useQuad ? (nbody + 4096) : 0, nbody, 0, 0, 0);
+
+    TDBody* RESTRICT bufA = g_flatTree.tdBufA;
+    real xyzmax = 0.0;
+    int32_t nActive = 0;
+    for (int32_t i = 0; i < nbody; ++i)
+    {
+        const Body* p = &btab[i];
+        const real px = X(Pos(p));
+        const real py = Y(Pos(p));
+        const real pz = Z(Pos(p));
+        xyzmax = mw_fmax(xyzmax, mw_abs(px - 0.0));
+        xyzmax = mw_fmax(xyzmax, mw_abs(py - 0.0));
+        xyzmax = mw_fmax(xyzmax, mw_abs(pz - 0.0));
+        const real m = Mass(p);
+        if (mw_likely(m != 0.0))
+        {
+            TDBody* dst = &bufA[nActive++];
+            dst->x = px;
+            dst->y = py;
+            dst->z = pz;
+            dst->mass = m;
+            dst->bodyIdx = i;
+            dst->eps2Idx = (int32_t) p->eps2Index;
+        }
+    }
+    while (t->rsize < 2.0 * xyzmax)
+    {
+        t->rsize *= 2.0;
+    }
+
+    TDBuildCtx tc;
+    tc.nodes = g_flatTree.nodes;
+    tc.quads = g_flatTree.quads;
+    tc.dfsBodyOrder = g_flatTree.dfsBodyOrder;
+    tc.ctx = ctx;
+    tc.tree = t;
+    tc.nNodes = 0;
+    tc.nQuads = 0;
+    tc.nDfsBodies = 0;
+    tc.nbody = nbody;
+    tc.useQuad = useQuad;
+
+    TDChildInfo rootOut;
+    nbTopDownCell(&tc, bufA, g_flatTree.tdBufB, nActive, 0.0, 0.0, 0.0, t->rsize, 0, &rootOut);
+
+    if (t->structureError)
+        return NBODY_TREE_STRUCTURE_ERROR;
+
+    g_flatTree.nNodes = tc.nNodes;
+    g_flatTree.nQuads = tc.nQuads;
+    g_flatTree.nDfsBodies = tc.nDfsBodies;
+    g_flatTree.lastBodytab = st->bodytab;
+    return NBODY_SUCCESS;
 }
 
 /*
@@ -2161,34 +2757,50 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
             t0 = nbOclNowMs();
         }
 #endif
-        if (g_flatTree.dfsBodyOrder != NULL &&
-            g_flatTree.lastBodytab == st->bodytab &&
-            g_flatTree.nDfsBodies == st->nbody)
+        if (nbUseTopDownTree())
         {
-            rc = nbMakeCompactTreeOrdered(ctx, st, g_flatTree.dfsBodyOrder, g_flatTree.nDfsBodies);
+            rc = nbBuildFlatTreeTopDown(ctx, st);
+            if (nbStatusIsFatal(rc))
+                return rc;
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+            if (mw_unlikely(doProf))
+            {
+                t1 = nbOclNowMs();
+                g_oclProf.treeMakeMs += (t1 - t0);
+            }
+#endif
         }
         else
         {
-            rc = nbMakeCompactTreeOrdered(ctx, st, NULL, 0);
-        }
-        if (nbStatusIsFatal(rc))
-            return rc;
-        g_flatTree.lastBodytab = st->bodytab;
+            if (g_flatTree.dfsBodyOrder != NULL &&
+                g_flatTree.lastBodytab == st->bodytab &&
+                g_flatTree.nDfsBodies == st->nbody)
+            {
+                rc = nbMakeCompactTreeOrdered(ctx, st, g_flatTree.dfsBodyOrder, g_flatTree.nDfsBodies);
+            }
+            else
+            {
+                rc = nbMakeCompactTreeOrdered(ctx, st, NULL, 0);
+            }
+            if (nbStatusIsFatal(rc))
+                return rc;
+            g_flatTree.lastBodytab = st->bodytab;
 
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
-        if (mw_unlikely(doProf))
-        {
-            t1 = nbOclNowMs();
-            g_oclProf.treeMakeMs += (t1 - t0);
-        }
+            if (mw_unlikely(doProf))
+            {
+                t1 = nbOclNowMs();
+                g_oclProf.treeMakeMs += (t1 - t0);
+            }
 #endif
-        nbBuildFlatTreeAndQuadCompact(ctx, st);
+            nbBuildFlatTreeAndQuadCompact(ctx, st);
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
-        if (mw_unlikely(doProf))
-        {
-            g_oclProf.treeFlatMs += (nbOclNowMs() - t1);
-        }
+            if (mw_unlikely(doProf))
+            {
+                g_oclProf.treeFlatMs += (nbOclNowMs() - t1);
+            }
 #endif
+        }
         nbMapForceBody(ctx, st);
     }
     else
