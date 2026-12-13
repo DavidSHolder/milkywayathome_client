@@ -184,13 +184,14 @@ static inline mwvector cutoffhernquistLmcAccel(const mwvector pos, const mwvecto
 
     if (dist <= scale2)
     {
-        real tmp = mw_pow((scale + dist), 2.0);
+        real tmp = sqr(scale + dist);
         mw_incmulvs(v, mass/(tmp*dist));
     }
     else
     {
-	real tmp1 = (mass*mw_pow(scale2, 2.0))/mw_pow((scale + scale2), 2.0);
-	real tmp2 = (mass*scale*mw_pow(scale2, 2.0))/mw_pow((scale + scale2), 3.0);
+	real scale2_sq = sqr(scale2);
+	real tmp1 = (mass*scale2_sq)/sqr(scale + scale2);
+	real tmp2 = (mass*scale*scale2_sq)/mw_pow((scale + scale2), 3.0);
 	real tmp3 = mw_exp(-2.0*dist/scale2) - mw_exp(-2.0);
 	real tmp4 = mw_pow(dist, -3.0);
 
@@ -476,14 +477,16 @@ static inline mwvector orbitingBarAccel(const Disk* disk, mwvector pos, real r, 
     real z = pos.z;
 
     //calculate force in accordance with the galpy implementation
-    real secondpart = mw_pow(y,2.) + mw_pow(b+mw_sqrt(mw_pow(c,2) + mw_pow(z,2)),2);
-    real Tp = mw_sqrt(mw_pow(a + x,2) + secondpart);
-    real Tm = mw_sqrt(mw_pow(a - x,2) + secondpart);
+    real zc = mw_sqrt(sqr(c) + sqr(z));
+    real bzc = b + zc;
+    real secondpart = sqr(y) + sqr(bzc);
+    real Tp = mw_sqrt(sqr(a + x) + secondpart);
+    real Tm = mw_sqrt(sqr(a - x) + secondpart);
 
     mwvector force = ZERO_VECTOR;
     force.x = -2.*x/Tp/Tm/(Tp+Tm);
-    force.y = -y/2./Tp/Tm*(Tp+Tm-4.*mw_pow(x,2.)/(Tp+Tm))/(mw_pow(y,2.)+mw_pow(b+mw_sqrt(mw_pow(z,2.)+mw_pow(c,2)),2.));
-    force.z = force.y*z/y*(b+mw_sqrt(mw_pow(z,2)+mw_pow(c,2)))/mw_sqrt(mw_pow(z,2)+mw_pow(c,2));
+    force.y = -y/2./Tp/Tm*(Tp+Tm-4.*sqr(x)/(Tp+Tm))/secondpart;
+    force.z = force.y*z/y*bzc/zc;
     
     //undo the pos rotation and calculate acceleration from the force vector we got
     mwvector acc = ZERO_VECTOR;
@@ -558,7 +561,14 @@ static inline mwvector SphericalNFWerkalHaloAccel(const Halo* halo, mwvector pos
     const real M  = halo->mass;
 
     const real ar = a + r;
-    const real tmp = M/(mw_log(1.0 + 15.3) - (15.3/(1.0 + 15.3)));  //c = 15.3
+    static real s_nfw_erkal_c = 0.0;
+    static int s_nfw_erkal_init = 0;
+    if (mw_unlikely(!s_nfw_erkal_init))
+    {
+        s_nfw_erkal_c = mw_log(1.0 + 15.3) - (15.3 / (1.0 + 15.3));  //c = 15.3
+        s_nfw_erkal_init = 1;
+    }
+    const real tmp = M / s_nfw_erkal_c;
     const real c = tmp*(r - (ar*mw_log(1 + (r/a))))/(r*r*r*ar);							
 
     return mw_mulvs(pos, c);
@@ -612,10 +622,11 @@ static inline mwvector ASHaloAccel(const Halo* h, mwvector pos, real r)
     real c;
 
     if (r<lam)
-    {    c = -(M/(a*r))*mw_pow(scaleR,gam-1.0)/(1.0+mw_pow(scaleR,gam-1.0));
+    {    const real sr_g = mw_pow(scaleR, gam - 1.0);
+         c = -(M/(a*r))*sr_g/(1.0+sr_g);
     }
     else
-    {    c = -(M/mw_pow(r,2.0))*mw_pow(scaleL,gam)/(1.0+mw_pow(scaleL,gam-1.0));
+    {    c = -(M/sqr(r))*mw_pow(scaleL,gam)/(1.0+mw_pow(scaleL,gam-1.0));
     }
 
     return mw_mulvs(pos, c/r);

@@ -49,7 +49,7 @@ static inline real plummerSphericalDensity(const Spherical* sph, real r)
 
     real rho_peak = 3*M/(4.0*pi*mw_pow(a, 3.0));
 
-    return rho_peak*mw_pow((1.0+mw_pow(r_a,2.0)), -2.5);
+    return rho_peak*mw_pow((1.0+sqr(r_a)), -2.5);
 }
 
 /*Disk Densities*/
@@ -58,11 +58,11 @@ static inline real miyamotoNagaiDiskDensity(const Disk* disk, mwvector pos)
     const real a   = disk->scaleLength;
     const real b   = disk->scaleHeight;
     const real M   = disk->mass;
-    const real R   = mw_pow(mw_pow(X(pos),2.0) + mw_pow(Y(pos),2.0), 0.5);
-    const real zp  = mw_pow(mw_pow(Z(pos),2.0) + mw_pow(b,2.0), 0.5);
+    const real R   = mw_sqrt(sqr(X(pos)) + sqr(Y(pos)));
+    const real zp  = mw_sqrt(sqr(Z(pos)) + sqr(b));
     const real azp = a + zp;
 
-    real numer = M*b*b*(a*R*R + (a + 3.0*zp) * mw_pow(azp, 2));
+    real numer = M*b*b*(a*R*R + (a + 3.0*zp) * sqr(azp));
     real denom = 4.0*pi*mw_pow(R*R + azp*azp, 2.5)*mw_pow(zp, 3.0);
 
 #pragma GCC diagnostic push
@@ -78,9 +78,9 @@ static inline real doubleExponentialDiskDensity(const Disk* disk, mwvector pos)
     const real M   = disk->mass;
     const real d_r = disk->scaleLength;
     const real d_z = disk->scaleHeight;
-    const real R   = mw_sqrt(mw_pow(X(pos),2.0) + mw_pow(Y(pos),2.0));
+    const real R   = mw_sqrt(sqr(X(pos)) + sqr(Y(pos)));
 
-    real den = M/(4.0*pi*d_z*mw_pow(d_r,2.0))*mw_exp(-R/d_r)*mw_exp(-mw_abs(Z(pos))/d_z);
+    real den = M/(4.0*pi*d_z*sqr(d_r))*mw_exp(-R/d_r)*mw_exp(-mw_abs(Z(pos))/d_z);
 
     return den;
 
@@ -91,9 +91,9 @@ static inline real sech2ExponentialDiskDensity(const Disk* disk, mwvector pos)
     const real M   = disk->mass;
     const real d_r = disk->scaleLength;
     const real d_z = disk->scaleHeight;
-    const real R   = mw_sqrt(mw_pow(X(pos),2.0) + mw_pow(Y(pos),2.0));
+    const real R   = mw_sqrt(sqr(X(pos)) + sqr(Y(pos)));
 
-    real den = M/(4.0*pi*d_z*d_r*d_r)*mw_exp(-R/d_r)/mw_pow(mw_cosh(Z(pos)/d_z),2.0);
+    real den = M/(4.0*pi*d_z*d_r*d_r)*mw_exp(-R/d_r)/sqr(mw_cosh(Z(pos)/d_z));
 
     return den;
 
@@ -105,10 +105,10 @@ static inline real logarithmicHaloDensity(const Halo* h, mwvector pos) /** flatt
     const real v  = h->vhalo;
     const real q  = h->flattenZ;
     const real a  = h->scaleLength;
-    const real R2 = mw_pow(X(pos),2.0) + mw_pow(Y(pos),2.0);
+    const real R2 = sqr(X(pos)) + sqr(Y(pos));
 
-    real numer = (2.0*q*q + 1.0)*a*a + R2 + mw_pow(Z(pos),2.0)*(2.0-1.0/q/q);
-    real denom = q*q*mw_pow(R2 + a*a + mw_pow(Z(pos)/q,2.0),2.0);
+    real numer = (2.0*q*q + 1.0)*a*a + R2 + sqr(Z(pos))*(2.0-1.0/q/q);
+    real denom = q*q*sqr(R2 + a*a + sqr(Z(pos)/q));
 
     return v*v*numer/2.0/pi/denom;
 }
@@ -118,7 +118,14 @@ static inline real SphericalNFWerkalHaloDensity(const Halo* h, real r)
     const real a = h->scaleLength;
     const real M = h->mass;
 
-    const real c = mw_log(1.0 + 15.3) - (15.3/(1.0 + 15.3));
+    static real s_nfw_erkal_c = 0.0;
+    static int s_nfw_erkal_init = 0;
+    if (mw_unlikely(!s_nfw_erkal_init))
+    {
+        s_nfw_erkal_c = mw_log(1.0 + 15.3) - (15.3/(1.0 + 15.3));
+        s_nfw_erkal_init = 1;
+    }
+    const real c = s_nfw_erkal_c;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wfloat-equal"
@@ -141,7 +148,7 @@ static inline real NFWHaloDensity(const Halo* h,  real r)
     if(r == 0) return 0;
 #pragma GCC diagnostic pop
     
-    return rho / (r/a) / mw_pow(1.0+(r/a),2.0);
+    return rho / (r/a) / sqr(1.0+(r/a));
 
 }
 
@@ -151,8 +158,8 @@ static inline real triaxialHaloDensity(const Halo* h, mwvector pos)
     const real q   = h->flattenZ;
     const real a   = h->scaleLength;
 
-    const real D   = a*a + (h->c1)*mw_pow(X(pos),2.0) + (h->c2)*mw_pow(Y(pos),2.0) + (h->c3)*X(pos)*Y(pos) + mw_pow(Z(pos),2.0)/q/q;
-    const real num = 2.0*(h->c1)*D + 2.0*(h->c2)*D + 2.0*D/q/q - mw_pow(2.0*(h->c1)*X(pos) + (h->c3)*Y(pos),2.0) - mw_pow(2.0*(h->c2)*Y(pos) + (h->c3)*X(pos),2.0) - mw_pow(2.0*Z(pos)/q/q,2.0);
+    const real D   = a*a + (h->c1)*sqr(X(pos)) + (h->c2)*sqr(Y(pos)) + (h->c3)*X(pos)*Y(pos) + sqr(Z(pos))/q/q;
+    const real num = 2.0*(h->c1)*D + 2.0*(h->c2)*D + 2.0*D/q/q - sqr(2.0*(h->c1)*X(pos) + (h->c3)*Y(pos)) - sqr(2.0*(h->c2)*Y(pos) + (h->c3)*X(pos)) - sqr(2.0*Z(pos)/q/q);
 
     return v*v*num/4.0/pi/D/D;
 }
@@ -240,7 +247,7 @@ static inline real plummerHaloDensity(const Halo* h, real r)
 
     real rho_peak = 3*M/(4.0*pi*mw_pow(a, 3.0));
 
-    return rho_peak*mw_pow((1.0+mw_pow(r_a,2.0)), -2.5);
+    return rho_peak*mw_pow((1.0+sqr(r_a)), -2.5);
 }
 
 static inline real NFWMHaloDensity(const Halo* h,  real r)
@@ -265,8 +272,9 @@ static inline real allenSantillanHaloDensity(const Halo* h, real r)
     const real gam = h->gamma;
 
     real b = gam - 1.0;
-    real numer = mw_pow(r/a,b)*(mw_pow(r/a,b) + b + 1.0);
-    real denom = r*r*mw_pow(1.0 + mw_pow(r/a,b),2.0);
+    real rab = mw_pow(r/a,b);
+    real numer = rab*(rab + b + 1.0);
+    real denom = r*r*sqr(1.0 + rab);
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wfloat-equal"
@@ -314,16 +322,17 @@ static inline real KVHalo(const Halo* h, real r) /*What is this one?*/
     if(r + a == 0) return 0;
 #pragma GCC diagnostic pop
 
-    return (1/(4*pi)) * (M/(r*mw_pow(r+a, 2))) - ((2*M)/(mw_pow(r+a, 3)));
+    return (1/(4*pi)) * (M/(r*sqr(r+a))) - ((2*M)/(mw_pow(r+a, 3)));
 }
 
 real nbExtDensity(const Potential* pot, mwvector pos, real time)
 {
     real density = 0.0;
-    const real limit = mw_pow(2.0,-8.0);
+    const real limit = 0.00390625; /* exact 2.0^-8 */
 
     /* Change r if less than limit. Done this way to pipeline this step*/
-    real r = (mw_absv(pos) <= limit)*limit + (mw_absv(pos) > limit)*mw_absv(pos);
+    const real posAbs = mw_absv(pos);
+    real r = (posAbs <= limit)*limit + (posAbs > limit)*posAbs;
 
     switch (pot->sphere[0].type)
     {

@@ -21,7 +21,7 @@ static inline real dispIntegrand(const Potential* pot, const mwvector pos, real 
     //mw_printf("Getting External Acceleration\n");
     mwvector acc = nbExtAcceleration(pot, pos, time);
 
-    real mag = mw_pow(mw_dotv(pos,pos), 0.5);
+    real mag = mw_sqrt(mw_dotv(pos,pos));
     mwvector unit_v = mw_mulvs(pos, 1.0/mag);
 
     real a_r = mw_abs(mw_dotv(acc,unit_v));
@@ -50,7 +50,7 @@ static inline real velDispersion(const Potential* pot, const mwvector pos, real 
     points[3] = 0.5384693101056831;
     points[4] = 0.9061798459386640;
 
-    real dist = mw_pow(mw_dotv(pos,pos), 0.5);
+    real dist = mw_sqrt(mw_dotv(pos,pos));
     int nDivs = 10;
     real width = (upperlimit - dist)/(nDivs*1.0);
     real rho0 = nbExtDensity(pot,pos, time);
@@ -97,7 +97,7 @@ mwvector dynamicalFriction_LMC(const Potential* pot, mwvector pos, mwvector vel,
     const Halo* mw_halo;
 
     const real G_CONST = 1; //(Time: Gyrs, Distance: kpc, Mass: SMU = 222288.47 solar masses)
-    const real thresh = mw_pow(2,-8);
+    const real thresh = 0.00390625; /* exact 2^-8 */
 
     //object velocity where center of gravity is initially at rest
     real objectVel = mw_absv(vel);
@@ -125,11 +125,11 @@ mwvector dynamicalFriction_LMC(const Potential* pot, mwvector pos, mwvector vel,
         X = 0.0;
     }
     else {
-        X = objectVel / (mw_pow(2*sigma2, 0.5));
+        X = objectVel / (mw_sqrt(2*sigma2));
     }
 
     //Acceleration from DF
-    real acc = (-4 * pi * mw_pow(G_CONST, 2) * mass_LMC * ln_lambda * density / mw_pow(objectVel, 2)) * (erf(X) - 2*X/mw_pow(pi, 0.5)*exp(-1.0*mw_pow(X, 2)));
+    real acc = (-4 * pi * sqr(G_CONST) * mass_LMC * ln_lambda * density / sqr(objectVel)) * (erf(X) - 2*X/mw_sqrt(pi)*exp(-1.0*sqr(X)));
     
     result.x = (acc * vel.x / objectVel);
     result.y = (acc * vel.y / objectVel);

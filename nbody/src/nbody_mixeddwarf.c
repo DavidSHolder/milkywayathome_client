@@ -280,8 +280,8 @@ static inline real root_finder(real (*func)(real, const Dwarf*, const Dwarf*), c
     real interval_bound = 0.0;
 
     /*interval + 1 because for N intervals there are N + 1 values*/
-    real * values = mwCalloc(intervals + 1, sizeof(real));
-    real * interval_bounds = mwCalloc(intervals + 1, sizeof(real));
+    real values[5];
+    real interval_bounds[5];
     /*intervals+1 because you want to include the upperbound in the interval*/
     for(i = 0; i < intervals + 1; i++)
     {
@@ -371,9 +371,6 @@ static inline real root_finder(real (*func)(real, const Dwarf*, const Dwarf*), c
     {
         mid_point = 0.0;
     }
-
-    free(values);
-    free(interval_bounds);
 
     return mid_point;
 }
