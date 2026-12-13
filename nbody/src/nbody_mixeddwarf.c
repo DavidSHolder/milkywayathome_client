@@ -48,6 +48,11 @@ their copyright to their programs which execute similar algorithms.
     #define NB_PLUMMER_AVX2_ENTRY  static inline
     #define NB_PLUMMER_AVX2_INLINE static inline
   #endif
+  #if defined(__GNUC__) && defined(__x86_64__)
+    #define NB_HAVE_PLUMMER_AVX512 1
+    #define NB_PLUMMER_AVX512_ENTRY  static __attribute__((noinline, target("avx512f,no-fma")))
+    #define NB_PLUMMER_AVX512_INLINE static inline __attribute__((always_inline, target("avx512f,no-fma")))
+  #endif
 #endif
 
 /*Note: minusfivehalves(x) raises to x^-5/2 power and minushalf(x) is x^-1/2*/
@@ -978,6 +983,304 @@ NB_PLUMMER_AVX2_ENTRY real gauss_quad_plummer_pair_avx2(
 
     return intv;
 }
+
+#if defined(NB_HAVE_PLUMMER_AVX512)
+static int s_usePlummerAvx512 = -1;
+
+NB_PLUMMER_AVX512_INLINE void stencil_central_derivs_vec8_avx512(
+    __m512d f_m2, __m512d f_m1, __m512d f_0, __m512d f_p1, __m512d f_p2,
+    __m512d v_inv_12h, __m512d v_inv_12h2,
+    __m512d* out_d1, __m512d* out_d2)
+{
+    const __m512d vm1  = _mm512_set1_pd(-1.0);
+    const __m512d vm8  = _mm512_set1_pd(-8.0);
+    const __m512d vp8  = _mm512_set1_pd(8.0);
+    const __m512d vp16 = _mm512_set1_pd(16.0);
+    const __m512d vm30 = _mm512_set1_pd(-30.0);
+
+    __m512d d1_p1  = f_m2;
+    __m512d d1_p2  = _mm512_mul_pd(vm8, f_m1);
+    __m512d d1_p3  = _mm512_mul_pd(vm1, f_p2);
+    __m512d d1_p4  = _mm512_mul_pd(vp8, f_p1);
+    __m512d d1_sum = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(d1_p1, d1_p2), d1_p3), d1_p4);
+    *out_d1 = _mm512_mul_pd(d1_sum, v_inv_12h);
+
+    __m512d d2_p1  = _mm512_mul_pd(vm1,  f_p2);
+    __m512d d2_p2  = _mm512_mul_pd(vp16, f_p1);
+    __m512d d2_p3  = _mm512_mul_pd(vm30, f_0);
+    __m512d d2_p4  = _mm512_mul_pd(vp16, f_m1);
+    __m512d d2_p5  = _mm512_mul_pd(vm1,  f_m2);
+    __m512d d2_sum = _mm512_add_pd(
+                         _mm512_add_pd(
+                             _mm512_add_pd(_mm512_add_pd(d2_p1, d2_p2), d2_p3),
+                             d2_p4),
+                         d2_p5);
+    *out_d2 = _mm512_mul_pd(d2_sum, v_inv_12h2);
+}
+
+NB_PLUMMER_AVX512_INLINE __m512d plummer_pot_vec8_avx512(
+    __m512d vr, __m512d v_mass, __m512d v_rs2)
+{
+    return _mm512_div_pd(
+        v_mass,
+        _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(vr, vr), v_rs2)));
+}
+
+NB_PLUMMER_AVX512_INLINE __m512d plummer_den_vec8_avx512(
+    __m512d vr, __m512d v_c0, __m512d v_rs, __m512d v_one)
+{
+    __m512d vq  = _mm512_div_pd(vr, v_rs);
+    __m512d vu  = _mm512_add_pd(v_one, _mm512_mul_pd(vq, vq));
+    __m512d vu2 = _mm512_mul_pd(vu, vu);
+    __m512d vu3 = _mm512_mul_pd(vu2, vu);
+    __m512d vu4 = _mm512_mul_pd(vu3, vu);
+    __m512d vu5 = _mm512_mul_pd(vu4, vu);
+    __m512d vs  = _mm512_sqrt_pd(vu5);
+    return _mm512_mul_pd(v_c0, _mm512_div_pd(v_one, vs));
+}
+
+NB_PLUMMER_AVX512_INLINE void plummer_pot_stencil_vec8_avx512(
+    __m512d vr_m2, __m512d vr_m1, __m512d vr_0, __m512d vr_p1, __m512d vr_p2,
+    __m512d v_mass, __m512d v_rs2,
+    __m512d v_inv_12h, __m512d v_inv_12h2,
+    __m512d* out_d1, __m512d* out_d2, __m512d* out_f0)
+{
+    __m512d f_m2 = plummer_pot_vec8_avx512(vr_m2, v_mass, v_rs2);
+    __m512d f_m1 = plummer_pot_vec8_avx512(vr_m1, v_mass, v_rs2);
+    __m512d f_0  = plummer_pot_vec8_avx512(vr_0,  v_mass, v_rs2);
+    __m512d f_p1 = plummer_pot_vec8_avx512(vr_p1, v_mass, v_rs2);
+    __m512d f_p2 = plummer_pot_vec8_avx512(vr_p2, v_mass, v_rs2);
+
+    stencil_central_derivs_vec8_avx512(f_m2, f_m1, f_0, f_p1, f_p2,
+                                       v_inv_12h, v_inv_12h2, out_d1, out_d2);
+    *out_f0 = f_0;
+}
+
+NB_PLUMMER_AVX512_INLINE void plummer_den_stencil_vec8_avx512(
+    __m512d vr_m2, __m512d vr_m1, __m512d vr_0, __m512d vr_p1, __m512d vr_p2,
+    __m512d v_c0, __m512d v_rs, __m512d v_one,
+    __m512d v_inv_12h, __m512d v_inv_12h2,
+    __m512d* out_d1, __m512d* out_d2)
+{
+    __m512d f_m2 = plummer_den_vec8_avx512(vr_m2, v_c0, v_rs, v_one);
+    __m512d f_m1 = plummer_den_vec8_avx512(vr_m1, v_c0, v_rs, v_one);
+    __m512d f_0  = plummer_den_vec8_avx512(vr_0,  v_c0, v_rs, v_one);
+    __m512d f_p1 = plummer_den_vec8_avx512(vr_p1, v_c0, v_rs, v_one);
+    __m512d f_p2 = plummer_den_vec8_avx512(vr_p2, v_c0, v_rs, v_one);
+
+    stencil_central_derivs_vec8_avx512(f_m2, f_m1, f_0, f_p1, f_p2,
+                                       v_inv_12h, v_inv_12h2, out_d1, out_d2);
+}
+
+NB_PLUMMER_AVX512_INLINE void eval_plummer_pair_batch8_avx512(
+    const double r8[8], double out8[8],
+    const Dwarf* comp1, const Dwarf* comp2, real energy, mwbool isDark,
+    __m512d v_mass1, __m512d v_rs1_2, __m512d v_mass2, __m512d v_rs2_2,
+    __m512d v_den_c0, __m512d v_den_rs,
+    __m512d v_energy, __m512d v_h, __m512d v_2h,
+    __m512d v_inv_12h, __m512d v_inv_12h2)
+{
+    __m512d vx = _mm512_loadu_pd(r8);
+    __mmask8 central_mask = _mm512_cmp_pd_mask(vx, v_2h, _CMP_GE_OQ);
+    if (mw_unlikely(central_mask != 0xFFu))
+    {
+        for (int j = 0; j < 8; ++j)
+        {
+            out8[j] = fun(r8[j], comp1, comp2, energy, isDark);
+        }
+        return;
+    }
+
+    __m512d vr_m2 = _mm512_sub_pd(vx, v_2h);
+    __m512d vr_m1 = _mm512_sub_pd(vx, v_h);
+    __m512d vr_p1 = _mm512_add_pd(vx, v_h);
+    __m512d vr_p2 = _mm512_add_pd(vx, v_2h);
+
+    __m512d d1_pot1, d2_pot1, pot1_0;
+    __m512d d1_pot2, d2_pot2, pot2_0;
+    plummer_pot_stencil_vec8_avx512(vr_m2, vr_m1, vx, vr_p1, vr_p2,
+                                    v_mass1, v_rs1_2, v_inv_12h, v_inv_12h2,
+                                    &d1_pot1, &d2_pot1, &pot1_0);
+    plummer_pot_stencil_vec8_avx512(vr_m2, vr_m1, vx, vr_p1, vr_p2,
+                                    v_mass2, v_rs2_2, v_inv_12h, v_inv_12h2,
+                                    &d1_pot2, &d2_pot2, &pot2_0);
+
+    __m512d v_d1_psi  = _mm512_add_pd(d1_pot1, d1_pot2);
+    __m512d v_d2_psi  = _mm512_add_pd(d2_pot1, d2_pot2);
+    __m512d v_pot_sum = _mm512_add_pd(pot1_0,  pot2_0);
+
+    const __m512d v_one  = _mm512_set1_pd(1.0);
+    const __m512d v_zero = _mm512_setzero_pd();
+
+    __m512d v_d1_den, v_d2_den;
+    plummer_den_stencil_vec8_avx512(vr_m2, vr_m1, vx, vr_p1, vr_p2,
+                                    v_den_c0, v_den_rs, v_one,
+                                    v_inv_12h, v_inv_12h2,
+                                    &v_d1_den, &v_d2_den);
+
+    __mmask8 mask_d1_zero = _mm512_cmp_pd_mask(v_d1_psi, v_zero, _CMP_EQ_OQ);
+    v_d1_psi = _mm512_mask_blend_pd(mask_d1_zero, v_d1_psi, _mm512_set1_pd(1.0e-6));
+
+    __m512d v_inv_d1    = _mm512_div_pd(v_one, v_d1_psi);
+    __m512d v_d1_sq     = _mm512_mul_pd(v_d1_psi, v_d1_psi);
+    __m512d v_inv_d1_sq = _mm512_div_pd(v_one, v_d1_sq);
+    __m512d v_term1     = _mm512_mul_pd(v_d2_den, v_inv_d1);
+    __m512d v_term2     = _mm512_mul_pd(_mm512_mul_pd(v_d1_den, v_d2_psi), v_inv_d1_sq);
+    __m512d v_dsqden    = _mm512_sub_pd(v_term1, v_term2);
+
+    const __m512i v_abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+    __m512d v_diff_raw  = _mm512_sub_pd(v_energy, v_pot_sum);
+    __m512d v_diff      = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(v_diff_raw), v_abs_mask));
+    __mmask8 mask_sing  = _mm512_cmp_pd_mask(v_diff, v_zero, _CMP_EQ_OQ);
+
+    __m512d v_safe_diff = _mm512_mask_blend_pd(mask_sing, v_diff, v_one);
+    __m512d v_denom     = _mm512_div_pd(v_one, _mm512_sqrt_pd(v_safe_diff));
+    __m512d v_func      = _mm512_mul_pd(v_dsqden, v_denom);
+    _mm512_storeu_pd(out8, v_func);
+
+    if (mw_unlikely(mask_sing != 0u))
+    {
+        for (int j = 0; j < 8; ++j)
+        {
+            if (mask_sing & (1u << j))
+            {
+                out8[j] = fun(r8[j], comp1, comp2, energy, isDark);
+            }
+        }
+    }
+}
+
+/* Streaming 8-interval (24-node = 3 x 8-wide AVX-512F batches) Gauss-Legendre quadrature for Plummer+Plummer pairs. */
+NB_PLUMMER_AVX512_ENTRY real gauss_quad_plummer_pair_avx512(
+    real lower, real upper, const Dwarf* comp1, const Dwarf* comp2, real energy, mwbool isDark)
+{
+    real intv = 0.0;
+    real a = (lower > upper) ? upper : lower;
+    real b = (lower > upper) ? lower : upper;
+
+    real benchmark = 1.5 * a;
+    real Ng = 100.0;
+    real hg = (benchmark - a) / (Ng);
+    real lowerg = a;
+    real upperg = lowerg + hg;
+
+    real coef2 = (lowerg + upperg) / 2.0;
+    real coef1 = (upperg - lowerg) / 2.0;
+    const real c1 = 5.0 / 9.0;
+    const real c2 = 8.0 / 9.0;
+    const real c3 = 5.0 / 9.0;
+    const real x1 = -mw_sqrt(3.0 / 5.0);
+    const real x3 = mw_sqrt(3.0 / 5.0);
+    real x1n = (coef1 * x1 + coef2);
+    real x2n = (coef2);
+    real x3n = (coef1 * x3 + coef2);
+    int counter = 0;
+
+    const double h        = 0.001;
+    const double mass1    = comp1->mass;
+    const double rs1      = comp1->scaleLength;
+    const double rs1_2    = rs1 * rs1;
+    const double mass2    = comp2->mass;
+    const double rs2      = comp2->scaleLength;
+    const double rs2_2    = rs2 * rs2;
+    const Dwarf* den_comp = !isDark ? comp1 : comp2;
+    const double den_rs   = den_comp->scaleLength;
+    const double den_c0   = (3.0 / (4.0 * M_PI)) * (den_comp->mass / ((den_rs * den_rs) * den_rs));
+
+    const __m512d v_mass1    = _mm512_set1_pd(mass1);
+    const __m512d v_rs1_2    = _mm512_set1_pd(rs1_2);
+    const __m512d v_mass2    = _mm512_set1_pd(mass2);
+    const __m512d v_rs2_2    = _mm512_set1_pd(rs2_2);
+    const __m512d v_den_c0   = _mm512_set1_pd(den_c0);
+    const __m512d v_den_rs   = _mm512_set1_pd(den_rs);
+    const __m512d v_energy   = _mm512_set1_pd(energy);
+    const __m512d v_h        = _mm512_set1_pd(h);
+    const __m512d v_2h       = _mm512_set1_pd(2.0 * h);
+    const __m512d v_inv_12h  = _mm512_set1_pd(inv(12.0 * h));
+    const __m512d v_inv_12h2 = _mm512_set1_pd(inv(12.0 * h * h));
+
+    double nodes[24];
+    double fv[24];
+    double cfs[8];
+    int nBuf = 0;
+
+    while (1)
+    {
+        nodes[3 * nBuf + 0] = x1n;
+        nodes[3 * nBuf + 1] = x2n;
+        nodes[3 * nBuf + 2] = x3n;
+        cfs[nBuf] = coef1;
+        nBuf++;
+
+        lowerg = upperg;
+        upperg = upperg + hg;
+        coef2 = (lowerg + upperg) / 2.0;
+        coef1 = (upperg - lowerg) / 2.0;
+
+        x1n = ((coef1) * x1 + coef2);
+        x2n = (coef2);
+        x3n = ((coef1) * x3 + coef2);
+
+        if (lowerg > benchmark)
+        {
+            Ng = 10.0;
+            hg = (b - benchmark) / (Ng);
+        }
+
+        int done = 0;
+        if (upper > lower)
+        {
+            if (lowerg >= upper) done = 1;
+        }
+        else if (lower > upper)
+        {
+            if (lowerg >= lower) done = 1;
+        }
+
+        if (!done)
+        {
+            if (counter > 100000) done = 1;
+            else counter++;
+        }
+
+        if (nBuf == 8 || done)
+        {
+            const int nNodes = 3 * nBuf;
+            int idx = 0;
+            for (; idx + 8 <= nNodes; idx += 8)
+            {
+                eval_plummer_pair_batch8_avx512(
+                    &nodes[idx], &fv[idx],
+                    comp1, comp2, energy, isDark,
+                    v_mass1, v_rs1_2, v_mass2, v_rs2_2,
+                    v_den_c0, v_den_rs,
+                    v_energy, v_h, v_2h, v_inv_12h, v_inv_12h2);
+            }
+            for (; idx < nNodes; ++idx)
+            {
+                fv[idx] = fun(nodes[idx], comp1, comp2, energy, isDark);
+            }
+
+            for (int k = 0; k < nBuf; ++k)
+            {
+                const real cf = cfs[k];
+                intv = intv + c1 * fv[3 * k + 0] * cf +
+                              c2 * fv[3 * k + 1] * cf +
+                              c3 * fv[3 * k + 2] * cf;
+            }
+            nBuf = 0;
+
+            if (done)
+                break;
+        }
+    }
+
+    if (lower > upper)
+        intv *= -1.0;
+
+    return intv;
+}
+#endif /* NB_HAVE_PLUMMER_AVX512 */
 #endif /* NB_HAVE_PLUMMER_AVX2 && !_OPENMP */
 
 static inline real find_upperlimit_r(const Dwarf* comp1, const Dwarf* comp2, real energy, real search_range, real r)
@@ -1073,15 +1376,33 @@ static real dist_fun(real v, real r, const Dwarf* comp1, const Dwarf* comp2, mwb
         /*This calls guassian quad to integrate the function for a given energy*/
         real quad_integral;
 #if defined(NB_HAVE_PLUMMER_AVX2) && !defined(_OPENMP)
+        int use_avx512_pair = 0;
         int use_avx2_pair = 0;
         if (comp1->type == Plummer && comp2->type == Plummer)
         {
-            if (mw_unlikely(s_usePlummerAvx2 < 0))
+#if defined(NB_HAVE_PLUMMER_AVX512)
+            if (mw_unlikely(s_usePlummerAvx512 < 0))
             {
-                s_usePlummerAvx2 = nbCpuUseAvx2();
+                s_usePlummerAvx512 = nbCpuUseAvx512ForSetup();
             }
-            use_avx2_pair = s_usePlummerAvx2;
+            use_avx512_pair = s_usePlummerAvx512;
+#endif
+            if (!use_avx512_pair)
+            {
+                if (mw_unlikely(s_usePlummerAvx2 < 0))
+                {
+                    s_usePlummerAvx2 = nbCpuUseAvx2();
+                }
+                use_avx2_pair = s_usePlummerAvx2;
+            }
         }
+#if defined(NB_HAVE_PLUMMER_AVX512)
+        if (use_avx512_pair)
+        {
+            quad_integral = gauss_quad_plummer_pair_avx512(lowerlimit_r, upperlimit_r, comp1, comp2, energy, isDark);
+        }
+        else
+#endif
         if (use_avx2_pair)
         {
             quad_integral = gauss_quad_plummer_pair_avx2(lowerlimit_r, upperlimit_r, comp1, comp2, energy, isDark);

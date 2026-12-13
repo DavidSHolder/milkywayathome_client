@@ -33,6 +33,9 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include <string.h>
+#if defined(__linux__)
+  #include <sys/mman.h>
+#endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
   #include "nbody_grav_ocl.h"
   #include "nbody_grav_kernel_src.h" /* CMake-generated header defining g_nbOclKernelSrc */
@@ -103,6 +106,8 @@
 
   static int g_cpuCapsChecked = 0;
   static int g_isHybridCpu = 0;
+  static int g_isSkylakeX = 0;
+  static int g_ecoreSimdOverride = -1;
   static int g_hwAvx2 = 0;
   static int g_hwAvx512 = 0;
   static int g_activeCpuSimd = NB_SIMD_SCALAR;
@@ -124,6 +129,14 @@
           nb_cpuid(regs, 1, 0);
           const int hasOsxsave = ((regs[2] & (1 << 27)) != 0);
           const int hasAvx     = ((regs[2] & (1 << 28)) != 0);
+          unsigned int eax1   = (unsigned int) regs[0];
+          unsigned int fam    = (eax1 >> 8) & 0xFu;
+          unsigned int extFam = (eax1 >> 20) & 0xFFu;
+          unsigned int mod    = (eax1 >> 4) & 0xFu;
+          unsigned int extMod = (eax1 >> 16) & 0xFu;
+          unsigned int dispFam = (fam == 0xFu) ? (fam + extFam) : fam;
+          unsigned int dispMod = (fam == 0x6u || fam == 0xFu) ? ((extMod << 4) | mod) : mod;
+          g_isSkylakeX = (dispFam == 0x6u && dispMod == 0x55u) ? 1 : 0;
           if (hasOsxsave && hasAvx)
           {
               const uint64_t xcr0 = nb_xgetbv0();
@@ -167,6 +180,18 @@
           }
       }
 
+      g_ecoreSimdOverride = -1;
+      const char* envEcore = getenv("NBODY_ECORE_SIMD");
+      if (envEcore && envEcore[0] != '\0')
+      {
+          if (strcmp(envEcore, "scalar") == 0)
+              g_ecoreSimdOverride = NB_SIMD_SCALAR;
+          else if (strcmp(envEcore, "sse2") == 0)
+              g_ecoreSimdOverride = NB_SIMD_SSE2;
+          else if (strcmp(envEcore, "avx2") == 0 && g_hwAvx2)
+              g_ecoreSimdOverride = NB_SIMD_AVX2;
+      }
+
       g_cpuCapsChecked = 1;
 
       if (!g_simdLogged)
@@ -188,20 +213,31 @@
       nbDetectCpuSimdOnce();
   }
 
-  static inline int nbIsRunningOnECore(void)
+  static inline int nbResolveChunkSimdMode(int baseMode)
   {
       if (mw_unlikely(!g_cpuCapsChecked))
       {
           nbDetectCpuSimdOnce();
       }
-      if (!g_isHybridCpu)
-          return 0;
+      if (!g_isHybridCpu || baseMode == NB_SIMD_SCALAR)
+          return baseMode;
 
       {
           int regs[4] = { 0, 0, 0, 0 };
           nb_cpuid(regs, 0x1A, 0);
-          /* Native Model ID / Core Type in EAX[31:24]: 0x20 = Intel Atom (E-core), 0x40 = Intel Core (P-core) */
-          return (((unsigned int) regs[0] >> 24) & 0xFFu) == 0x20u;
+          const unsigned int coreType = ((unsigned int) regs[0] >> 24) & 0xFFu;
+          if (coreType != 0x20u)
+              return baseMode;
+
+          if (g_ecoreSimdOverride >= 0)
+          {
+              return (g_ecoreSimdOverride < baseMode) ? g_ecoreSimdOverride : baseMode;
+          }
+
+          const unsigned int nativeModel = ((unsigned int) regs[0]) & 0xFFFFFFu;
+          if (nativeModel >= 0x03u && baseMode >= NB_SIMD_SSE2)
+              return NB_SIMD_SSE2;
+          return NB_SIMD_SCALAR;
       }
   }
 #elif DOUBLEPREC && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
@@ -232,6 +268,24 @@ int nbCpuUseAvx2(void)
         nbDetectCpuSimdOnce();
     }
     return (g_hwAvx2 && g_activeCpuSimd >= NB_SIMD_AVX2);
+#else
+    return 0;
+#endif
+}
+
+int nbCpuUseAvx512ForSetup(void)
+{
+#if NB_HAVE_AVX512_KERNEL
+    if (mw_unlikely(!g_cpuCapsChecked))
+    {
+        nbDetectCpuSimdOnce();
+    }
+    if (!g_hwAvx512 || g_activeCpuSimd < NB_SIMD_AVX512)
+        return 0;
+    const char* envOv = getenv("NBODY_SETUP_AVX512");
+    if (envOv && envOv[0] != '\0')
+        return (strcmp(envOv, "0") != 0);
+    return g_isSkylakeX ? 0 : 1;
 #else
     return 0;
 #endif
@@ -311,8 +365,18 @@ static void* nbAllocAligned64(size_t bytes)
     return __mingw_aligned_malloc(bytes, 64);
 #else
     void* ptr = NULL;
+  #if defined(__linux__)
+    const size_t align = (bytes >= (2u << 20)) ? (2u << 20) : 64u;
+    if (posix_memalign(&ptr, align, bytes) != 0)
+        return NULL;
+    #ifdef MADV_HUGEPAGE
+    if (bytes >= (2u << 20))
+        (void) madvise(ptr, bytes, MADV_HUGEPAGE);
+    #endif
+  #else
     if (posix_memalign(&ptr, 64, bytes) != 0)
         return NULL;
+  #endif
     return ptr;
 #endif
 }
@@ -1747,7 +1811,8 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
             if (chunkEnd > nbody)
                 chunkEnd = nbody;
 
-            if (nbIsRunningOnECore())
+            const int chunkMode = nbResolveChunkSimdMode(g_activeCpuSimd);
+            if (chunkMode == NB_SIMD_SCALAR)
             {
                 for (; k < chunkEnd; ++k)
                 {
@@ -1762,7 +1827,7 @@ static inline void nbMapForceBody(const NBodyCtx* ctx, NBodyState* st)
                     accels[i] = a;
                 }
             }
-            else if (g_activeCpuSimd == NB_SIMD_SSE2)
+            else if (chunkMode == NB_SIMD_SSE2)
             {
                 for (; k + 1 < chunkEnd; k += 2)
                 {
