@@ -105,6 +105,7 @@ int  nbOclRunGravity(
     int           useQuad,
     double*       outAcc4);
 void nbOclShutdown(void);
+void nbOclUnpinHostPtr(const void* ptr);
 double nbOclNowMs(void);
 
 /* Returns static vtable binding for backend-agnostic callers. */

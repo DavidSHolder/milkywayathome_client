@@ -11,6 +11,7 @@
 #endif
 
 #include "nbody_grav_ocl.h"
+#include "nbody_grav_cuda_ptx.h"
 
 #if !defined(_WIN32) && !defined(__linux__)
 #error "nbody_grav_ocl.c requires Windows (OpenCL.dll) or Linux (libOpenCL.so.1)."
@@ -20,6 +21,7 @@
 #include <windows.h>
 #define CL_API_CALL __stdcall
 #define CL_CALLBACK __stdcall
+#define CU_API_CALL __stdcall
 #define NB_OCL_PATH_MAX MAX_PATH
 typedef HMODULE NbDynLibHandle;
 typedef HANDLE  NbSlotLockHandle;
@@ -35,6 +37,7 @@ typedef HANDLE  NbSlotLockHandle;
 #include <unistd.h>
 #define CL_API_CALL
 #define CL_CALLBACK
+#define CU_API_CALL
 #define NB_OCL_PATH_MAX 4096
 typedef void* NbDynLibHandle;
 typedef int   NbSlotLockHandle;
@@ -268,6 +271,9 @@ typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
 #define CL_COMPLETE                       0
 #define NB_OCL_NVIDIA_VENDOR_ID           0x10DEu
 #define CL_DEVICE_WAVEFRONT_WIDTH_AMD     0x4043u
+#define CL_DEVICE_PCI_BUS_ID_NV           0x4008u
+#define CL_DEVICE_PCI_SLOT_ID_NV          0x4009u
+#define CL_DEVICE_PCI_DOMAIN_ID_NV        0x400Au
 
 /* ============================================================================
  * Backend Constants & Internal State
@@ -353,7 +359,149 @@ typedef struct OclState {
 
 static OclState g_ocl;
 
+/* ============================================================================
+ * Minimal Self-Contained CUDA Driver API ABI (Zero CUDA SDK; Win nvcuda.dll / Linux libcuda.so.1)
+ * Explicit _v2 symbols avoid CUDA 13 cuCtxCreate_v4 ABI breaks across drivers.
+ * ============================================================================ */
+
+typedef int      CUresult;
+typedef int      CUdevice;
+typedef uint64_t CUdeviceptr;
+typedef struct CUctx_st*    CUcontext;
+typedef struct CUmod_st*    CUmodule;
+typedef struct CUfunc_st*   CUfunction;
+typedef struct CUstream_st* CUstream;
+
+#define CUDA_SUCCESS                               0
+#define CUDA_ERROR_UNSUPPORTED_PTX_VERSION         222
+#define CU_CTX_SCHED_AUTO                          0x00u
+#define CU_CTX_SCHED_SPIN                          0x01u
+#define CU_CTX_SCHED_YIELD                         0x02u
+#define CU_CTX_SCHED_BLOCKING_SYNC                 0x04u
+#define CU_STREAM_NON_BLOCKING                     0x01u
+#define CU_DEVICE_ATTR_MAX_THREADS_PER_BLOCK       1
+#define CU_DEVICE_ATTR_MULTIPROCESSOR_COUNT        16
+#define CU_DEVICE_ATTR_INTEGRATED                  18
+#define CU_DEVICE_ATTR_PCI_BUS_ID                  33
+#define CU_DEVICE_ATTR_PCI_DEVICE_ID               34
+#define CU_DEVICE_ATTR_PCI_DOMAIN_ID               50
+#define CU_DEVICE_ATTR_COMPUTE_CAPABILITY_MAJOR    75
+#define CU_DEVICE_ATTR_COMPUTE_CAPABILITY_MINOR    76
+#define CU_FUNC_ATTR_SHARED_BYTES                  1
+#define CU_FUNC_ATTR_NUM_REGS                      4
+#define CU_FUNC_ATTR_CARVEOUT                      9
+#define NB_CUDA_MAX_PINS                           6
+
+typedef CUresult (CU_API_CALL *PFN_cuInit)(unsigned int Flags);
+typedef CUresult (CU_API_CALL *PFN_cuDriverGetVersion)(int* driverVersion);
+typedef CUresult (CU_API_CALL *PFN_cuDeviceGetCount)(int* count);
+typedef CUresult (CU_API_CALL *PFN_cuDeviceGet)(CUdevice* device, int ordinal);
+typedef CUresult (CU_API_CALL *PFN_cuDeviceGetName)(char* name, int len, CUdevice dev);
+typedef CUresult (CU_API_CALL *PFN_cuDeviceGetAttribute)(int* pi, int attrib, CUdevice dev);
+typedef CUresult (CU_API_CALL *PFN_cuDeviceTotalMem_v2)(size_t* bytes, CUdevice dev);
+typedef CUresult (CU_API_CALL *PFN_cuCtxCreate_v2)(CUcontext* pctx, unsigned int flags, CUdevice dev);
+typedef CUresult (CU_API_CALL *PFN_cuCtxDestroy_v2)(CUcontext ctx);
+typedef CUresult (CU_API_CALL *PFN_cuStreamCreate)(CUstream* phStream, unsigned int Flags);
+typedef CUresult (CU_API_CALL *PFN_cuStreamDestroy_v2)(CUstream hStream);
+typedef CUresult (CU_API_CALL *PFN_cuStreamSynchronize)(CUstream hStream);
+typedef CUresult (CU_API_CALL *PFN_cuStreamQuery)(CUstream hStream);
+typedef CUresult (CU_API_CALL *PFN_cuModuleLoadData)(CUmodule* module, const void* image);
+typedef CUresult (CU_API_CALL *PFN_cuModuleUnload)(CUmodule hmod);
+typedef CUresult (CU_API_CALL *PFN_cuModuleGetFunction)(CUfunction* hfunc, CUmodule hmod, const char* name);
+typedef CUresult (CU_API_CALL *PFN_cuMemAlloc_v2)(CUdeviceptr* dptr, size_t bytesize);
+typedef CUresult (CU_API_CALL *PFN_cuMemFree_v2)(CUdeviceptr dptr);
+typedef CUresult (CU_API_CALL *PFN_cuMemcpyHtoDAsync_v2)(CUdeviceptr dst, const void* src, size_t bytes, CUstream hStream);
+typedef CUresult (CU_API_CALL *PFN_cuMemcpyDtoHAsync_v2)(void* dst, CUdeviceptr src, size_t bytes, CUstream hStream);
+typedef CUresult (CU_API_CALL *PFN_cuLaunchKernel)(
+    CUfunction f,
+    unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+    unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+    unsigned int sharedMemBytes, CUstream hStream, void** kernelParams, void** extra);
+typedef CUresult (CU_API_CALL *PFN_cuGetErrorName)(CUresult error, const char** pStr);
+typedef CUresult (CU_API_CALL *PFN_cuFuncGetAttribute)(int* pi, int attrib, CUfunction hfunc);
+typedef CUresult (CU_API_CALL *PFN_cuFuncSetAttribute)(CUfunction hfunc, int attrib, int value);
+typedef CUresult (CU_API_CALL *PFN_cuMemHostRegister_v2)(void* p, size_t bytesize, unsigned int Flags);
+typedef CUresult (CU_API_CALL *PFN_cuMemHostUnregister)(void* p);
+
+typedef struct CudaPinEntry {
+    void*  ptr;
+    size_t bytes;
+    int    failed;
+} CudaPinEntry;
+
+typedef struct CudaState {
+    NbDynLibHandle           dll;
+    int                      ready;
+    PFN_cuInit               cuInit;
+    PFN_cuDriverGetVersion   cuDriverGetVersion;
+    PFN_cuDeviceGetCount     cuDeviceGetCount;
+    PFN_cuDeviceGet          cuDeviceGet;
+    PFN_cuDeviceGetName      cuDeviceGetName;
+    PFN_cuDeviceGetAttribute cuDeviceGetAttribute;
+    PFN_cuDeviceTotalMem_v2  cuDeviceTotalMem_v2;
+    PFN_cuCtxCreate_v2       cuCtxCreate_v2;
+    PFN_cuCtxDestroy_v2      cuCtxDestroy_v2;
+    PFN_cuStreamCreate       cuStreamCreate;
+    PFN_cuStreamDestroy_v2   cuStreamDestroy_v2;
+    PFN_cuStreamSynchronize  cuStreamSynchronize;
+    PFN_cuStreamQuery        cuStreamQuery;
+    PFN_cuModuleLoadData     cuModuleLoadData;
+    PFN_cuModuleUnload       cuModuleUnload;
+    PFN_cuModuleGetFunction  cuModuleGetFunction;
+    PFN_cuMemAlloc_v2        cuMemAlloc_v2;
+    PFN_cuMemFree_v2         cuMemFree_v2;
+    PFN_cuMemcpyHtoDAsync_v2 cuMemcpyHtoDAsync_v2;
+    PFN_cuMemcpyDtoHAsync_v2 cuMemcpyDtoHAsync_v2;
+    PFN_cuLaunchKernel       cuLaunchKernel;
+    PFN_cuGetErrorName       cuGetErrorName;
+    PFN_cuFuncGetAttribute   cuFuncGetAttribute;
+    PFN_cuFuncSetAttribute   cuFuncSetAttribute;
+    PFN_cuMemHostRegister_v2 cuMemHostRegister_v2;
+    PFN_cuMemHostUnregister  cuMemHostUnregister;
+
+    CUdevice     device;
+    CUcontext    ctx;
+    CUstream     stream;
+    CUmodule     mod;
+    CUfunction   func;
+    unsigned     blockSize;
+    int          pinEnabled;
+    CudaPinEntry pins[NB_CUDA_MAX_PINS];
+
+    CUdeviceptr  bufNodes;
+    size_t       capNodesBytes;
+    CUdeviceptr  bufQuads;
+    size_t       capQuadsBytes;
+    CUdeviceptr  bufDfsOrder;
+    size_t       capDfsOrderBytes;
+    CUdeviceptr  bufBodyPos4;
+    size_t       capBodyPos4Bytes;
+    CUdeviceptr  bufBodyType;
+    size_t       capBodyTypeBytes;
+    size_t       bodyTypeUploadedBytes;
+    CUdeviceptr  bufOutAcc4;
+    size_t       capOutAcc4Bytes;
+} CudaState;
+
+static CudaState g_cuda;
+
+#define NB_GPU_BACKEND_OCL   0
+#define NB_GPU_BACKEND_CUDA  1
+
+#define NB_GPU_PREF_AUTO     0
+#define NB_GPU_PREF_OPENCL   1
+#define NB_GPU_PREF_CUDA     2
+
 typedef struct OclGpuCandidate {
+    int            backend;          /* NB_GPU_BACKEND_OCL or NB_GPU_BACKEND_CUDA */
+    int            cudaDevOrd;       /* >= 0 if CUDA device */
+    int            ccMajor;
+    int            ccMinor;
+    int            hasOclFallback;   /* 1 if platform/device also hold matching OpenCL GPU */
+    int            hasPciId;
+    unsigned int   pciDomain;
+    unsigned int   pciBus;
+    unsigned int   pciDevice;
     cl_platform_id platform;
     cl_device_id   device;
     cl_uint        vendorId;
@@ -473,13 +621,15 @@ static int loadOclSymbol(
         } \
     } while (0)
 
-static int loadOpenClDll(OclApi* api)
+static int loadOpenClDll(OclApi* api, int verboseErrors)
 {
 #if defined(_WIN32)
     api->dll = LoadLibraryA("OpenCL.dll");
     if (!api->dll) {
-        fprintf(stderr, "[nbody_ocl] Could not load OpenCL.dll (Win32 error %lu); falling back to CPU.\n",
-                (unsigned long)GetLastError());
+        if (verboseErrors) {
+            fprintf(stderr, "[nbody_ocl] Could not load OpenCL.dll (Win32 error %lu); falling back to CPU.\n",
+                    (unsigned long)GetLastError());
+        }
         return -1;
     }
 #else
@@ -488,9 +638,11 @@ static int loadOpenClDll(OclApi* api)
         api->dll = dlopen("libOpenCL.so", RTLD_LAZY | RTLD_LOCAL);
     }
     if (!api->dll) {
-        const char* dlErr = dlerror();
-        fprintf(stderr, "[nbody_ocl] Could not load libOpenCL.so.1 (%s); falling back to CPU.\n",
-                dlErr ? dlErr : "unknown error");
+        if (verboseErrors) {
+            const char* dlErr = dlerror();
+            fprintf(stderr, "[nbody_ocl] Could not load libOpenCL.so.1 (%s); falling back to CPU.\n",
+                    dlErr ? dlErr : "unknown error");
+        }
         return -1;
     }
 #endif
@@ -733,7 +885,182 @@ static int compareGpuCandidatesDesc(const OclGpuCandidate* a, const OclGpuCandid
     return 0;
 }
 
+static int getGpuBackendPreference(void)
+{
+    const char* env = getenv("NBODY_GPU_BACKEND");
+    if (env && env[0] != '\0') {
+        if (equalsAsciiCaseInsensitive(env, "opencl") ||
+            equalsAsciiCaseInsensitive(env, "ocl")) {
+            return NB_GPU_PREF_OPENCL;
+        }
+        if (equalsAsciiCaseInsensitive(env, "cuda")) {
+            return NB_GPU_PREF_CUDA;
+        }
+    }
+    return NB_GPU_PREF_AUTO;
+}
+
+static const char* cudaErrName(CUresult r)
+{
+    const char* name = NULL;
+    if (g_cuda.cuGetErrorName && g_cuda.cuGetErrorName(r, &name) == CUDA_SUCCESS && name) {
+        return name;
+    }
+    return "CUDA_ERROR";
+}
+
+static int resolveWritableCacheDir(char* cacheDir, size_t cacheDirCap);
+
+static void cudaEnsureCachePath(void)
+{
+    const char* cur = getenv("CUDA_CACHE_PATH");
+    if (cur && cur[0] != '\0') {
+        return;
+    }
+    char baseDir[NB_OCL_PATH_MAX];
+    if (resolveWritableCacheDir(baseDir, sizeof(baseDir)) != 0) {
+        return;
+    }
+    char nvDir[NB_OCL_PATH_MAX];
+#if defined(_WIN32)
+    int n = snprintf(nvDir, sizeof(nvDir), "%s\\nv_compute_cache", baseDir);
+    if (n <= 0 || (size_t)n >= sizeof(nvDir)) {
+        return;
+    }
+    if (!CreateDirectoryA(nvDir, NULL)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            return;
+        }
+    }
+    (void)_putenv_s("CUDA_CACHE_PATH", nvDir);
+#else
+    int n = snprintf(nvDir, sizeof(nvDir), "%s/nv_compute_cache", baseDir);
+    if (n <= 0 || (size_t)n >= sizeof(nvDir)) {
+        return;
+    }
+    if (mkdir(nvDir, 0755) != 0 && errno != EEXIST) {
+        return;
+    }
+    (void)setenv("CUDA_CACHE_PATH", nvDir, 0);
+#endif
+}
+
+static void cudaReleaseRuntimeOnly(void)
+{
+    if (g_cuda.dll || g_cuda.ready) {
+        if (g_cuda.stream && g_cuda.cuStreamSynchronize) {
+            (void)g_cuda.cuStreamSynchronize(g_cuda.stream);
+        }
+        if (g_cuda.cuMemHostUnregister) {
+            for (int pi = 0; pi < NB_CUDA_MAX_PINS; ++pi) {
+                if (g_cuda.pins[pi].ptr) {
+                    (void)g_cuda.cuMemHostUnregister(g_cuda.pins[pi].ptr);
+                    g_cuda.pins[pi].ptr = NULL;
+                    g_cuda.pins[pi].bytes = 0;
+                }
+            }
+        }
+        if (g_cuda.cuMemFree_v2) {
+            if (g_cuda.bufOutAcc4)  { (void)g_cuda.cuMemFree_v2(g_cuda.bufOutAcc4); }
+            if (g_cuda.bufBodyType) { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyType); }
+            if (g_cuda.bufBodyPos4) { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyPos4); }
+            if (g_cuda.bufDfsOrder) { (void)g_cuda.cuMemFree_v2(g_cuda.bufDfsOrder); }
+            if (g_cuda.bufQuads)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufQuads); }
+            if (g_cuda.bufNodes)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufNodes); }
+        }
+        if (g_cuda.mod && g_cuda.cuModuleUnload) {
+            (void)g_cuda.cuModuleUnload(g_cuda.mod);
+        }
+        if (g_cuda.stream && g_cuda.cuStreamDestroy_v2) {
+            (void)g_cuda.cuStreamDestroy_v2(g_cuda.stream);
+        }
+        if (g_cuda.ctx && g_cuda.cuCtxDestroy_v2) {
+            (void)g_cuda.cuCtxDestroy_v2(g_cuda.ctx);
+        }
+        if (g_cuda.dll) {
+#if defined(_WIN32)
+            (void)FreeLibrary(g_cuda.dll);
+#else
+            (void)dlclose(g_cuda.dll);
+#endif
+        }
+        memset(&g_cuda, 0, sizeof(g_cuda));
+    }
+}
+
+static int loadCudaDll(CudaState* cs, int verboseErrors)
+{
+    if (cs->dll) {
+        return 0;
+    }
+#if defined(_WIN32)
+    cs->dll = LoadLibraryA("nvcuda.dll");
+    if (!cs->dll) {
+        if (verboseErrors) {
+            fprintf(stderr, "[nbody_cuda] Could not load nvcuda.dll (Win32 error %lu).\n",
+                    (unsigned long)GetLastError());
+        }
+        return -1;
+    }
+#else
+    cs->dll = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!cs->dll) {
+        cs->dll = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!cs->dll) {
+        if (verboseErrors) {
+            const char* dlErr = dlerror();
+            fprintf(stderr, "[nbody_cuda] Could not load libcuda.so.1 (%s).\n",
+                    dlErr ? dlErr : "unknown error");
+        }
+        return -1;
+    }
+#endif
+
+#define LOAD_CU_REQ(s) \
+    do { \
+        if (loadOclSymbol(cs->dll, #s, &cs->s, sizeof(cs->s), verboseErrors ? 1 : 0) != 0 || !cs->s) { \
+            cudaReleaseRuntimeOnly(); \
+            return -1; \
+        } \
+    } while (0)
+#define LOAD_CU_OPT(s) \
+    do { (void)loadOclSymbol(cs->dll, #s, &cs->s, sizeof(cs->s), 0); } while (0)
+
+    LOAD_CU_REQ(cuInit);
+    LOAD_CU_REQ(cuDeviceGetCount);
+    LOAD_CU_REQ(cuDeviceGet);
+    LOAD_CU_REQ(cuDeviceGetName);
+    LOAD_CU_REQ(cuDeviceGetAttribute);
+    LOAD_CU_REQ(cuDeviceTotalMem_v2);
+    LOAD_CU_REQ(cuCtxCreate_v2);
+    LOAD_CU_REQ(cuCtxDestroy_v2);
+    LOAD_CU_REQ(cuStreamCreate);
+    LOAD_CU_REQ(cuStreamDestroy_v2);
+    LOAD_CU_REQ(cuStreamSynchronize);
+    LOAD_CU_REQ(cuModuleLoadData);
+    LOAD_CU_REQ(cuModuleUnload);
+    LOAD_CU_REQ(cuModuleGetFunction);
+    LOAD_CU_REQ(cuMemAlloc_v2);
+    LOAD_CU_REQ(cuMemFree_v2);
+    LOAD_CU_REQ(cuMemcpyHtoDAsync_v2);
+    LOAD_CU_REQ(cuMemcpyDtoHAsync_v2);
+    LOAD_CU_REQ(cuLaunchKernel);
+    LOAD_CU_OPT(cuGetErrorName);
+    LOAD_CU_OPT(cuDriverGetVersion);
+    LOAD_CU_OPT(cuStreamQuery);
+    LOAD_CU_OPT(cuFuncGetAttribute);
+    LOAD_CU_OPT(cuFuncSetAttribute);
+    LOAD_CU_OPT(cuMemHostRegister_v2);
+    LOAD_CU_OPT(cuMemHostUnregister);
+#undef LOAD_CU_REQ
+#undef LOAD_CU_OPT
+    return 0;
+}
+
 /*
+ * Unified Multi-Vendor GPU Discovery (CUDA Driver API + OpenCL) with PCI Bus/Device ID Deduplication.
  * If explicitDevIdx >= 0: selects the explicitDevIdx-th policy-filtered sorted FP64 GPU
  *   (for slot pool: 0 = highest-ranked eligible GPU, 1 = second).
  * If explicitDevIdx < 0: checks NBODY_OCL_DEVICE (raw index, bypassing iGPU policy),
@@ -743,125 +1070,237 @@ static int selectGpuDeviceEx(
     const OclApi*    api,
     int              explicitDevIdx,
     int              allowIgpuPolicy,
+    int              backendPref,
+    int              cudaAvail,
+    int              oclAvail,
     OclGpuCandidate* outChosen)
 {
-    cl_uint nPlatforms = 0;
-    cl_int err = api->clGetPlatformIDs(0, NULL, &nPlatforms);
-    if (err != CL_SUCCESS || nPlatforms == 0) {
-        fprintf(stderr, "[nbody_ocl] No OpenCL platforms found (%s, %d).\n",
-                oclErrStr(err), (int)err);
-        return -1;
-    }
-
-    cl_platform_id* platforms = (cl_platform_id*)calloc(nPlatforms, sizeof(*platforms));
-    if (!platforms) {
-        fprintf(stderr, "[nbody_ocl] Out of host memory enumerating platforms.\n");
-        return -1;
-    }
-    err = api->clGetPlatformIDs(nPlatforms, platforms, NULL);
-    if (err != CL_SUCCESS) {
-        fprintf(stderr, "[nbody_ocl] clGetPlatformIDs failed (%s, %d).\n",
-                oclErrStr(err), (int)err);
-        free(platforms);
-        return -1;
-    }
-
     OclGpuCandidate* gpus = NULL;
     size_t nGpus = 0;
     size_t capGpus = 0;
 
-    const char* envRusticl = getenv("NBODY_OCL_ALLOW_RUSTICL");
-    const int allowRusticl = (envRusticl && envRusticl[0] != '\0' && strcmp(envRusticl, "0") != 0);
-
-    for (cl_uint p = 0; p < nPlatforms; ++p) {
-        if (!allowRusticl) {
-            char platName[128];
-            memset(platName, 0, sizeof(platName));
-            if (api->clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(platName) - 1u, platName, NULL) == CL_SUCCESS &&
-                containsAsciiCaseInsensitive(platName, "rusticl")) {
-                fprintf(stderr,
-                        "[nbody_ocl] Skipping Mesa rusticl platform (non-IEEE FP64 rounding); "
-                        "install ROCm or NVIDIA OpenCL ICD, or set NBODY_OCL_ALLOW_RUSTICL=1 to override.\n");
-                continue;
+    /* Phase 1: Enumerate NVIDIA GPUs via dynamic CUDA Driver API (nvcuda.dll / libcuda.so.1) */
+    if (cudaAvail && backendPref != NB_GPU_PREF_OPENCL) {
+        int nCuda = 0;
+        if (g_cuda.cuDeviceGetCount(&nCuda) == CUDA_SUCCESS && nCuda > 0) {
+            int drvVer = 0;
+            if (g_cuda.cuDriverGetVersion) {
+                (void)g_cuda.cuDriverGetVersion(&drvVer);
             }
-        }
-
-        cl_uint nDevs = 0;
-        err = api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nDevs);
-        if (err == CL_DEVICE_NOT_FOUND || nDevs == 0) {
-            continue;
-        }
-        if (err != CL_SUCCESS) {
-            continue;
-        }
-
-        cl_device_id* devs = (cl_device_id*)calloc(nDevs, sizeof(*devs));
-        if (!devs) {
-            free(gpus);
-            free(platforms);
-            return -1;
-        }
-        err = api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, nDevs, devs, NULL);
-        if (err != CL_SUCCESS) {
-            free(devs);
-            continue;
-        }
-
-        for (cl_uint d = 0; d < nDevs; ++d) {
-            if (nGpus == capGpus) {
-                size_t newCap = (capGpus == 0) ? 4u : capGpus * 2u;
-                OclGpuCandidate* grown = (OclGpuCandidate*)realloc(
-                    gpus, newCap * sizeof(*grown));
-                if (!grown) {
-                    free(devs);
-                    free(gpus);
-                    free(platforms);
-                    return -1;
+            for (int d = 0; d < nCuda; ++d) {
+                CUdevice dev = 0;
+                if (g_cuda.cuDeviceGet(&dev, d) != CUDA_SUCCESS) {
+                    continue;
                 }
-                gpus = grown;
-                capGpus = newCap;
+                int ccMaj = 0, ccMin = 0, smCount = 0, integrated = 0, maxThreads = 1024;
+                (void)g_cuda.cuDeviceGetAttribute(&ccMaj, CU_DEVICE_ATTR_COMPUTE_CAPABILITY_MAJOR, dev);
+                (void)g_cuda.cuDeviceGetAttribute(&ccMin, CU_DEVICE_ATTR_COMPUTE_CAPABILITY_MINOR, dev);
+                (void)g_cuda.cuDeviceGetAttribute(&smCount, CU_DEVICE_ATTR_MULTIPROCESSOR_COUNT, dev);
+                (void)g_cuda.cuDeviceGetAttribute(&integrated, CU_DEVICE_ATTR_INTEGRATED, dev);
+                (void)g_cuda.cuDeviceGetAttribute(&maxThreads, CU_DEVICE_ATTR_MAX_THREADS_PER_BLOCK, dev);
+
+                if (ccMaj < 6) {
+                    continue;
+                }
+
+                if (nGpus == capGpus) {
+                    size_t newCap = (capGpus == 0) ? 4u : capGpus * 2u;
+                    OclGpuCandidate* grown = (OclGpuCandidate*)realloc(gpus, newCap * sizeof(*grown));
+                    if (!grown) {
+                        free(gpus);
+                        return -1;
+                    }
+                    gpus = grown;
+                    capGpus = newCap;
+                }
+
+                OclGpuCandidate* c = &gpus[nGpus++];
+                memset(c, 0, sizeof(*c));
+                c->backend = NB_GPU_BACKEND_CUDA;
+                c->cudaDevOrd = d;
+                c->ccMajor = ccMaj;
+                c->ccMinor = ccMin;
+                c->vendorId = NB_OCL_NVIDIA_VENDOR_ID;
+                c->computeUnits = (smCount > 0) ? (cl_uint)smCount : 1u;
+                c->maxWorkGroupSize = (maxThreads > 0) ? (size_t)maxThreads : 1024u;
+                c->isAmd = 0;
+                c->isDiscrete = (integrated == 0) ? 1 : 0;
+                c->fp64Ok = 1;
+
+                size_t totalMem = 0;
+                if (g_cuda.cuDeviceTotalMem_v2(&totalMem, dev) == CUDA_SUCCESS) {
+                    c->globalMemBytes = (cl_ulong)totalMem;
+                }
+                (void)g_cuda.cuDeviceGetName(c->name, (int)sizeof(c->name) - 1, dev);
+                snprintf(c->vendor, sizeof(c->vendor), "NVIDIA Corporation");
+                if (drvVer > 0) {
+                    snprintf(c->driverVersion, sizeof(c->driverVersion), "CUDA %d.%d",
+                             drvVer / 1000, (drvVer % 1000) / 10);
+                } else {
+                    snprintf(c->driverVersion, sizeof(c->driverVersion), "CUDA");
+                }
+
+                int pciBus = -1, pciDev = -1, pciDom = 0;
+                if (g_cuda.cuDeviceGetAttribute(&pciBus, CU_DEVICE_ATTR_PCI_BUS_ID, dev) == CUDA_SUCCESS &&
+                    g_cuda.cuDeviceGetAttribute(&pciDev, CU_DEVICE_ATTR_PCI_DEVICE_ID, dev) == CUDA_SUCCESS &&
+                    pciBus >= 0 && pciDev >= 0) {
+                    (void)g_cuda.cuDeviceGetAttribute(&pciDom, CU_DEVICE_ATTR_PCI_DOMAIN_ID, dev);
+                    c->hasPciId = 1;
+                    c->pciDomain = (pciDom >= 0) ? (unsigned int)pciDom : 0u;
+                    c->pciBus = (unsigned int)pciBus;
+                    c->pciDevice = (unsigned int)pciDev;
+                }
             }
-
-            OclGpuCandidate* c = &gpus[nGpus++];
-            memset(c, 0, sizeof(*c));
-            c->platform = platforms[p];
-            c->device = devs[d];
-
-            (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_VENDOR_ID,
-                                       sizeof(c->vendorId), &c->vendorId, NULL);
-            (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_MAX_COMPUTE_UNITS,
-                                       sizeof(c->computeUnits), &c->computeUnits, NULL);
-            (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_GLOBAL_MEM_SIZE,
-                                       sizeof(c->globalMemBytes), &c->globalMemBytes, NULL);
-            (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_MAX_WORK_GROUP_SIZE,
-                                       sizeof(c->maxWorkGroupSize), &c->maxWorkGroupSize, NULL);
-
-            queryDeviceString(api, devs[d], CL_DEVICE_NAME, c->name, sizeof(c->name));
-            queryDeviceString(api, devs[d], CL_DEVICE_VENDOR, c->vendor, sizeof(c->vendor));
-            queryDeviceString(api, devs[d], CL_DRIVER_VERSION,
-                              c->driverVersion, sizeof(c->driverVersion));
-
-            c->isAmd = (c->vendorId == NB_OCL_AMD_VENDOR_ID) ||
-                       containsAsciiCaseInsensitive(c->vendor, "AMD") ||
-                       containsAsciiCaseInsensitive(c->vendor, "Advanced Micro Devices");
-            cl_bool unifiedMem = CL_FALSE;
-            if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
-                                     sizeof(unifiedMem), &unifiedMem, NULL) == CL_SUCCESS &&
-                unifiedMem == CL_TRUE) {
-                c->isDiscrete = 0;
-            } else {
-                c->isDiscrete = 1;
-            }
-            c->fp64Ok = checkDeviceFp64(api, devs[d]);
         }
-
-        free(devs);
     }
 
-    free(platforms);
+    /* Phase 2: Enumerate OpenCL GPUs (AMD/Intel, plus NVIDIA fallback/dedup) */
+    if (oclAvail && backendPref != NB_GPU_PREF_CUDA) {
+        cl_uint nPlatforms = 0;
+        cl_int err = api->clGetPlatformIDs(0, NULL, &nPlatforms);
+        if (err == CL_SUCCESS && nPlatforms > 0) {
+            cl_platform_id* platforms = (cl_platform_id*)calloc(nPlatforms, sizeof(*platforms));
+            if (!platforms) {
+                free(gpus);
+                return -1;
+            }
+            if (api->clGetPlatformIDs(nPlatforms, platforms, NULL) == CL_SUCCESS) {
+                const char* envRusticl = getenv("NBODY_OCL_ALLOW_RUSTICL");
+                const int allowRusticl = (envRusticl && envRusticl[0] != '\0' && strcmp(envRusticl, "0") != 0);
+
+                for (cl_uint p = 0; p < nPlatforms; ++p) {
+                    if (!allowRusticl) {
+                        char platName[128];
+                        memset(platName, 0, sizeof(platName));
+                        if (api->clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(platName) - 1u, platName, NULL) == CL_SUCCESS &&
+                            containsAsciiCaseInsensitive(platName, "rusticl")) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping Mesa rusticl platform (non-IEEE FP64 rounding); "
+                                    "install ROCm or NVIDIA OpenCL ICD, or set NBODY_OCL_ALLOW_RUSTICL=1 to override.\n");
+                            continue;
+                        }
+                    }
+
+                    cl_uint nDevs = 0;
+                    err = api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nDevs);
+                    if (err != CL_SUCCESS || nDevs == 0) {
+                        continue;
+                    }
+
+                    cl_device_id* devs = (cl_device_id*)calloc(nDevs, sizeof(*devs));
+                    if (!devs) {
+                        free(gpus);
+                        free(platforms);
+                        return -1;
+                    }
+                    if (api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, nDevs, devs, NULL) != CL_SUCCESS) {
+                        free(devs);
+                        continue;
+                    }
+
+                    for (cl_uint d = 0; d < nDevs; ++d) {
+                        OclGpuCandidate cand;
+                        memset(&cand, 0, sizeof(cand));
+                        cand.backend = NB_GPU_BACKEND_OCL;
+                        cand.cudaDevOrd = -1;
+                        cand.platform = platforms[p];
+                        cand.device = devs[d];
+
+                        (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_VENDOR_ID,
+                                                   sizeof(cand.vendorId), &cand.vendorId, NULL);
+                        (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_MAX_COMPUTE_UNITS,
+                                                   sizeof(cand.computeUnits), &cand.computeUnits, NULL);
+                        (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_GLOBAL_MEM_SIZE,
+                                                   sizeof(cand.globalMemBytes), &cand.globalMemBytes, NULL);
+                        (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_MAX_WORK_GROUP_SIZE,
+                                                   sizeof(cand.maxWorkGroupSize), &cand.maxWorkGroupSize, NULL);
+
+                        queryDeviceString(api, devs[d], CL_DEVICE_NAME, cand.name, sizeof(cand.name));
+                        queryDeviceString(api, devs[d], CL_DEVICE_VENDOR, cand.vendor, sizeof(cand.vendor));
+                        queryDeviceString(api, devs[d], CL_DRIVER_VERSION,
+                                          cand.driverVersion, sizeof(cand.driverVersion));
+
+                        cand.isAmd = (cand.vendorId == NB_OCL_AMD_VENDOR_ID) ||
+                                     containsAsciiCaseInsensitive(cand.vendor, "AMD") ||
+                                     containsAsciiCaseInsensitive(cand.vendor, "Advanced Micro Devices");
+                        cl_bool unifiedMem = CL_FALSE;
+                        if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
+                                                 sizeof(unifiedMem), &unifiedMem, NULL) == CL_SUCCESS &&
+                            unifiedMem == CL_TRUE) {
+                            cand.isDiscrete = 0;
+                        } else {
+                            cand.isDiscrete = 1;
+                        }
+                        cand.fp64Ok = checkDeviceFp64(api, devs[d]);
+
+                        if (cand.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
+                            cl_uint nvBus = 0, nvSlot = 0, nvDom = 0;
+                            if (api->clGetDeviceInfo(devs[d], CL_DEVICE_PCI_BUS_ID_NV,
+                                                     sizeof(nvBus), &nvBus, NULL) == CL_SUCCESS &&
+                                api->clGetDeviceInfo(devs[d], CL_DEVICE_PCI_SLOT_ID_NV,
+                                                     sizeof(nvSlot), &nvSlot, NULL) == CL_SUCCESS) {
+                                (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_PCI_DOMAIN_ID_NV,
+                                                           sizeof(nvDom), &nvDom, NULL);
+                                cand.hasPciId = 1;
+                                cand.pciDomain = (unsigned int)nvDom;
+                                cand.pciBus = (unsigned int)nvBus;
+                                cand.pciDevice = (unsigned int)nvSlot;
+                            }
+
+                            int matchedCuda = -1;
+                            for (size_t k = 0; k < nGpus; ++k) {
+                                if (gpus[k].backend != NB_GPU_BACKEND_CUDA) {
+                                    continue;
+                                }
+                                if (gpus[k].hasPciId && cand.hasPciId) {
+                                    if (gpus[k].pciDomain == cand.pciDomain &&
+                                        gpus[k].pciBus == cand.pciBus &&
+                                        gpus[k].pciDevice == cand.pciDevice) {
+                                        matchedCuda = (int)k;
+                                        break;
+                                    }
+                                } else if (!gpus[k].hasOclFallback &&
+                                           strcmp(gpus[k].name, cand.name) == 0 &&
+                                           gpus[k].globalMemBytes == cand.globalMemBytes) {
+                                    matchedCuda = (int)k;
+                                    break;
+                                }
+                            }
+                            if (matchedCuda >= 0) {
+                                if (cand.fp64Ok) {
+                                    gpus[matchedCuda].platform = cand.platform;
+                                    gpus[matchedCuda].device = cand.device;
+                                    gpus[matchedCuda].hasOclFallback = 1;
+                                }
+                                continue;
+                            }
+                        }
+
+                        if (nGpus == capGpus) {
+                            size_t newCap = (capGpus == 0) ? 4u : capGpus * 2u;
+                            OclGpuCandidate* grown = (OclGpuCandidate*)realloc(
+                                gpus, newCap * sizeof(*grown));
+                            if (!grown) {
+                                free(devs);
+                                free(gpus);
+                                free(platforms);
+                                return -1;
+                            }
+                            gpus = grown;
+                            capGpus = newCap;
+                        }
+                        gpus[nGpus++] = cand;
+                    }
+
+                    free(devs);
+                }
+            }
+            free(platforms);
+        }
+    }
 
     if (nGpus == 0) {
-        fprintf(stderr, "[nbody_ocl] No OpenCL GPU devices found.\n");
+        fprintf(stderr, "[nbody_ocl] No eligible CUDA or OpenCL GPU devices found.\n");
         free(gpus);
         return -1;
     }
@@ -1070,19 +1509,12 @@ static void sanitizeForFilename(const char* src, char* dst, size_t dstCap)
     dst[j] = '\0';
 }
 
-static int buildCacheFilePath(
-    const OclGpuCandidate* chosen,
-    const char*            kernelSource,
-    size_t                 wgSize,
-    int                    ilistCap,
-    char*                  outPath,
-    size_t                 outPathCap)
+static int resolveWritableCacheDir(char* cacheDir, size_t cacheDirCap)
 {
-    char cacheDir[NB_OCL_PATH_MAX];
     const char* envDir = getenv("NBODY_OCL_CACHE_DIR");
     if (envDir && envDir[0] != '\0') {
-        int n = snprintf(cacheDir, sizeof(cacheDir), "%s", envDir);
-        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+        int n = snprintf(cacheDir, cacheDirCap, "%s", envDir);
+        if (n <= 0 || (size_t)n >= cacheDirCap) {
             return -1;
         }
     } else {
@@ -1094,8 +1526,8 @@ static int buildCacheFilePath(
         if (!base || base[0] == '\0') {
             return -1;
         }
-        int n = snprintf(cacheDir, sizeof(cacheDir), "%s\\milkyway_nbody_ocl_cache", base);
-        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+        int n = snprintf(cacheDir, cacheDirCap, "%s\\milkyway_nbody_ocl_cache", base);
+        if (n <= 0 || (size_t)n >= cacheDirCap) {
             return -1;
         }
 #else
@@ -1104,18 +1536,18 @@ static int buildCacheFilePath(
         int n = 0;
         if (xdg && xdg[0] != '\0') {
             (void)mkdir(xdg, 0755);
-            n = snprintf(cacheDir, sizeof(cacheDir), "%s/milkyway_nbody_ocl_cache", xdg);
+            n = snprintf(cacheDir, cacheDirCap, "%s/milkyway_nbody_ocl_cache", xdg);
         } else if (home && home[0] != '\0') {
             char parentDir[NB_OCL_PATH_MAX];
             int pn = snprintf(parentDir, sizeof(parentDir), "%s/.cache", home);
             if (pn > 0 && (size_t)pn < sizeof(parentDir)) {
                 (void)mkdir(parentDir, 0755);
             }
-            n = snprintf(cacheDir, sizeof(cacheDir), "%s/.cache/milkyway_nbody_ocl_cache", home);
+            n = snprintf(cacheDir, cacheDirCap, "%s/.cache/milkyway_nbody_ocl_cache", home);
         } else {
-            n = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
+            n = snprintf(cacheDir, cacheDirCap, "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
         }
-        if (n <= 0 || (size_t)n >= sizeof(cacheDir)) {
+        if (n <= 0 || (size_t)n >= cacheDirCap) {
             return -1;
         }
 #endif
@@ -1136,9 +1568,8 @@ static int buildCacheFilePath(
     }
 #else
     if (mkdir(cacheDir, 0755) != 0 && errno != EEXIST) {
-        /* Fallback to per-UID /tmp dir if $HOME/.cache is read-only (e.g., sandboxed systemd BOINC service) */
-        int fn = snprintf(cacheDir, sizeof(cacheDir), "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
-        if (fn <= 0 || (size_t)fn >= sizeof(cacheDir)) {
+        int fn = snprintf(cacheDir, cacheDirCap, "/tmp/milkyway_nbody_ocl_cache_u%u", (unsigned)getuid());
+        if (fn <= 0 || (size_t)fn >= cacheDirCap) {
             return -1;
         }
         if (mkdir(cacheDir, 0700) != 0 && errno != EEXIST) {
@@ -1146,6 +1577,21 @@ static int buildCacheFilePath(
         }
     }
 #endif
+    return 0;
+}
+
+static int buildCacheFilePath(
+    const OclGpuCandidate* chosen,
+    const char*            kernelSource,
+    size_t                 wgSize,
+    int                    ilistCap,
+    char*                  outPath,
+    size_t                 outPathCap)
+{
+    char cacheDir[NB_OCL_PATH_MAX];
+    if (resolveWritableCacheDir(cacheDir, sizeof(cacheDir)) != 0) {
+        return -1;
+    }
 
     char devSan[96];
     char drvSan[96];
@@ -2161,6 +2607,8 @@ static int checkedMulSize(size_t a, size_t b, size_t* out)
 
 static void oclReleaseRuntimeOnly(void)
 {
+    cudaReleaseRuntimeOnly();
+
     if (g_ocl.pendingGravEvent && g_ocl.api.clReleaseEvent) {
         (void)g_ocl.api.clReleaseEvent(g_ocl.pendingGravEvent);
         g_ocl.pendingGravEvent = NULL;
@@ -2208,6 +2656,369 @@ static void oclReleaseRuntimeOnly(void)
     memset(&g_ocl, 0, sizeof(g_ocl));
 }
 
+static int cudaEnsureBuffer(CUdeviceptr* buf, size_t* capBytes, size_t neededBytes, int headroom)
+{
+    size_t minNeeded = (neededBytes > NB_OCL_MIN_BUF_BYTES) ? neededBytes : NB_OCL_MIN_BUF_BYTES;
+    if (*buf != 0 && *capBytes >= minNeeded) {
+        return 0;
+    }
+    size_t allocBytes = minNeeded;
+    if (headroom && *capBytes > 0) {
+        size_t extra = minNeeded / 4u;
+        if (allocBytes <= SIZE_MAX - extra) {
+            allocBytes += extra;
+        }
+        if (allocBytes <= SIZE_MAX - 4095u) {
+            allocBytes = (allocBytes + 4095u) & ~(size_t)4095u;
+        }
+    }
+    if (*buf != 0) {
+        (void)g_cuda.cuMemFree_v2(*buf);
+        *buf = 0;
+        *capBytes = 0;
+    }
+    CUdeviceptr nextBuf = 0;
+    CUresult cr = g_cuda.cuMemAlloc_v2(&nextBuf, allocBytes);
+    if (cr != CUDA_SUCCESS || nextBuf == 0) {
+        fprintf(stderr, "[nbody_cuda] cuMemAlloc_v2(%" PRIu64 " bytes) failed (%s, %d).\n",
+                (uint64_t)allocBytes, cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    *buf = nextBuf;
+    *capBytes = allocBytes;
+    return 0;
+}
+
+static void cudaEnsurePinned(int slot, const void* ptr, size_t bytes)
+{
+    if (!g_cuda.pinEnabled || !ptr || bytes == 0 || slot < 0 || slot >= NB_CUDA_MAX_PINS) {
+        return;
+    }
+    CudaPinEntry* e = &g_cuda.pins[slot];
+    if (e->failed) {
+        return;
+    }
+    if (e->ptr == (void*)ptr && bytes <= e->bytes) {
+        return;
+    }
+    if (e->ptr) {
+        (void)g_cuda.cuMemHostUnregister(e->ptr);
+        e->ptr = NULL;
+        e->bytes = 0;
+    }
+    CUresult cr = g_cuda.cuMemHostRegister_v2((void*)ptr, bytes, 0u);
+    if (cr == CUDA_SUCCESS) {
+        e->ptr = (void*)ptr;
+        e->bytes = bytes;
+    } else {
+        e->failed = 1;
+    }
+}
+
+static int cudaInitChosen(const OclGpuCandidate* chosen)
+{
+    CUresult cr = g_cuda.cuDeviceGet(&g_cuda.device, chosen->cudaDevOrd);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuDeviceGet(%d) failed (%s, %d).\n",
+                chosen->cudaDevOrd, cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+    unsigned int schedFlag = CU_CTX_SCHED_BLOCKING_SYNC;
+    const char* syncName = "BLOCKING_SYNC";
+    const char* envSync = getenv("NBODY_CUDA_SYNC");
+    if (envSync && envSync[0] != '\0') {
+        if (equalsAsciiCaseInsensitive(envSync, "spin")) {
+            schedFlag = CU_CTX_SCHED_SPIN;
+            syncName = "SPIN";
+        } else if (equalsAsciiCaseInsensitive(envSync, "yield")) {
+            schedFlag = CU_CTX_SCHED_YIELD;
+            syncName = "YIELD";
+        } else if (equalsAsciiCaseInsensitive(envSync, "auto")) {
+            schedFlag = CU_CTX_SCHED_AUTO;
+            syncName = "AUTO";
+        }
+    }
+
+    cr = g_cuda.cuCtxCreate_v2(&g_cuda.ctx, schedFlag, g_cuda.device);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuCtxCreate_v2 failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    cr = g_cuda.cuStreamCreate(&g_cuda.stream, CU_STREAM_NON_BLOCKING);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuStreamCreate failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+    const char* envForceFail = getenv("NBODY_CUDA_FORCE_FAIL_PTX");
+    if (envForceFail && envForceFail[0] != '\0' && strcmp(envForceFail, "0") != 0) {
+        fprintf(stderr, "[nbody_cuda] Simulated PTX load failure (NBODY_CUDA_FORCE_FAIL_PTX=1).\n");
+        return -1;
+    }
+
+    const char* ptxSrc = NULL;
+    char* ptxAlloc = NULL;
+    const char* ptxLabel = NULL;
+    unsigned blk = NB_CUDA_EMBEDDED_WG_SIZE;
+
+    const char* envPtx = getenv("NBODY_CUDA_PTX");
+    if (envPtx && envPtx[0] != '\0') {
+        FILE* fp = fopen(envPtx, "rb");
+        if (!fp) {
+            fprintf(stderr, "[nbody_cuda] Cannot open NBODY_CUDA_PTX='%s': %s\n", envPtx, strerror(errno));
+            return -1;
+        }
+        if (fseek(fp, 0, SEEK_END) != 0) {
+            fclose(fp);
+            return -1;
+        }
+        long fsz = ftell(fp);
+        if (fsz <= 0 || fsz > 16 * 1024 * 1024) {
+            fclose(fp);
+            fprintf(stderr, "[nbody_cuda] Invalid PTX file size (%ld bytes).\n", fsz);
+            return -1;
+        }
+        rewind(fp);
+        ptxAlloc = (char*)malloc((size_t)fsz + 1u);
+        if (!ptxAlloc) {
+            fclose(fp);
+            return -1;
+        }
+        size_t nread = fread(ptxAlloc, 1u, (size_t)fsz, fp);
+        fclose(fp);
+        if (nread != (size_t)fsz) {
+            free(ptxAlloc);
+            return -1;
+        }
+        ptxAlloc[fsz] = '\0';
+        ptxSrc = ptxAlloc;
+        ptxLabel = envPtx;
+
+        const char* envWg = getenv("NBODY_OCL_WG_SIZE");
+        if (envWg && envWg[0] != '\0') {
+            long v = strtol(envWg, NULL, 10);
+            if (v == 32 || v == 64 || v == 128) {
+                blk = (unsigned)v;
+            }
+        }
+    } else {
+        if (chosen->ccMajor < 7 || (chosen->ccMajor == 7 && chosen->ccMinor < 5)) {
+            ptxSrc = g_nbCudaPtxSm61;
+            ptxLabel = "embedded:sm_61";
+        } else {
+            ptxSrc = g_nbCudaPtxSm75;
+            ptxLabel = "embedded:sm_75";
+        }
+    }
+
+    cr = g_cuda.cuModuleLoadData(&g_cuda.mod, ptxSrc);
+    if (ptxAlloc) {
+        free(ptxAlloc);
+        ptxAlloc = NULL;
+    }
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuModuleLoadData(%s) failed (%s, %d).\n",
+                ptxLabel, cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    cr = g_cuda.cuModuleGetFunction(&g_cuda.func, g_cuda.mod, NB_OCL_KERNEL_NAME);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuModuleGetFunction(\"%s\") failed (%s, %d).\n",
+                NB_OCL_KERNEL_NAME, cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+    g_cuda.blockSize = blk;
+    g_cuda.pinEnabled = (g_cuda.cuMemHostRegister_v2 && g_cuda.cuMemHostUnregister) ? 1 : 0;
+    {
+        const char* envPin = getenv("NBODY_CUDA_PIN");
+        if (envPin && (strcmp(envPin, "0") == 0 || equalsAsciiCaseInsensitive(envPin, "off"))) {
+            g_cuda.pinEnabled = 0;
+        }
+    }
+
+    int carveoutPct = -1;
+    {
+        const char* envCarve = getenv("NBODY_CUDA_CARVEOUT");
+        if (envCarve && envCarve[0] != '\0' && g_cuda.cuFuncSetAttribute) {
+            int pct = (int)strtol(envCarve, NULL, 10);
+            if (pct >= 0 && pct <= 100) {
+                if (g_cuda.cuFuncSetAttribute(g_cuda.func, CU_FUNC_ATTR_CARVEOUT, pct) == CUDA_SUCCESS) {
+                    carveoutPct = pct;
+                }
+            }
+        }
+    }
+    int numRegs = -1, smemBytes = -1;
+    if (g_cuda.cuFuncGetAttribute) {
+        (void)g_cuda.cuFuncGetAttribute(&numRegs, CU_FUNC_ATTR_NUM_REGS, g_cuda.func);
+        (void)g_cuda.cuFuncGetAttribute(&smemBytes, CU_FUNC_ATTR_SHARED_BYTES, g_cuda.func);
+    }
+
+    g_cuda.ready = 1;
+    g_ocl.ready = 1;
+
+    const char* libName =
+#if defined(_WIN32)
+        "nvcuda.dll";
+#else
+        "libcuda.so.1";
+#endif
+    if (g_slot.heldDev >= 0) {
+        if (g_slot.pinnedCpu >= 0) {
+            fprintf(stderr,
+                    "[nbody_cuda] Initialized GPU (%s): %s | SMs: %u | CC %d.%d | %s | PTX: %s | WG=%u regs=%d smem=%dB pin=%d sync=%s | Slot: GPU%d#%d (P-core CPU %d)\n",
+                    libName, chosen->name, (unsigned)chosen->computeUnits, chosen->ccMajor, chosen->ccMinor,
+                    chosen->driverVersion, ptxLabel, g_cuda.blockSize, numRegs, smemBytes,
+                    g_cuda.pinEnabled, syncName, g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu);
+        } else {
+            fprintf(stderr,
+                    "[nbody_cuda] Initialized GPU (%s): %s | SMs: %u | CC %d.%d | %s | PTX: %s | WG=%u regs=%d smem=%dB pin=%d sync=%s | Slot: GPU%d#%d\n",
+                    libName, chosen->name, (unsigned)chosen->computeUnits, chosen->ccMajor, chosen->ccMinor,
+                    chosen->driverVersion, ptxLabel, g_cuda.blockSize, numRegs, smemBytes,
+                    g_cuda.pinEnabled, syncName, g_slot.heldDev, g_slot.heldSlot);
+        }
+    } else {
+        fprintf(stderr,
+                "[nbody_cuda] Initialized GPU (%s): %s | SMs: %u | CC %d.%d | %s | PTX: %s | WG=%u regs=%d smem=%dB carveout=%d%% pin=%d sync=%s\n",
+                libName, chosen->name, (unsigned)chosen->computeUnits, chosen->ccMajor, chosen->ccMinor,
+                chosen->driverVersion, ptxLabel, g_cuda.blockSize, numRegs, smemBytes,
+                carveoutPct, g_cuda.pinEnabled, syncName);
+    }
+    return 0;
+}
+
+static int cudaSubmitGravity(
+    const void*   flatNodes,
+    size_t        nNodes,
+    size_t        nodeBytes,
+    const void*   flatQuads,
+    size_t        nQuads,
+    size_t        quadBytes,
+    const int*    dfsBodyOrder,
+    const double* bodyPos4,
+    const int*    bodyType,
+    int           nBodies,
+    double        eps2_0,
+    double        eps2_1,
+    double        eps2_2,
+    int           useQuad)
+{
+    size_t nodesBytesTotal = 0, quadsBytesTotal = 0, dfsBytesTotal = 0;
+    size_t pos4BytesTotal = 0, typeBytesTotal = 0, acc4BytesTotal = 0;
+
+    if (checkedMulSize(nNodes, nodeBytes, &nodesBytesTotal) != 0 ||
+        checkedMulSize(nQuads, quadBytes, &quadsBytesTotal) != 0 ||
+        checkedMulSize((size_t)nBodies, sizeof(int), &dfsBytesTotal) != 0 ||
+        checkedMulSize((size_t)nBodies, 4u * sizeof(double), &pos4BytesTotal) != 0 ||
+        checkedMulSize((size_t)nBodies, sizeof(int), &typeBytesTotal) != 0 ||
+        checkedMulSize((size_t)nBodies, 4u * sizeof(double), &acc4BytesTotal) != 0) {
+        return -1;
+    }
+
+    const size_t prevCapType = g_cuda.capBodyTypeBytes;
+    if (cudaEnsureBuffer(&g_cuda.bufNodes, &g_cuda.capNodesBytes, nodesBytesTotal, 1) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufQuads, &g_cuda.capQuadsBytes,
+                         (useQuad && nQuads > 0) ? quadsBytesTotal : NB_OCL_MIN_BUF_BYTES, 1) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufDfsOrder, &g_cuda.capDfsOrderBytes, dfsBytesTotal, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufBodyPos4, &g_cuda.capBodyPos4Bytes, pos4BytesTotal, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufBodyType, &g_cuda.capBodyTypeBytes, typeBytesTotal, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufOutAcc4, &g_cuda.capOutAcc4Bytes, acc4BytesTotal, 0) != 0) {
+        return -1;
+    }
+    if (g_cuda.capBodyTypeBytes != prevCapType) g_cuda.bodyTypeUploadedBytes = 0;
+
+    cudaEnsurePinned(0, flatNodes, nodesBytesTotal);
+    if (useQuad && nQuads > 0 && quadsBytesTotal > 0) {
+        cudaEnsurePinned(1, flatQuads, quadsBytesTotal);
+    }
+    cudaEnsurePinned(2, dfsBodyOrder, dfsBytesTotal);
+    cudaEnsurePinned(3, bodyPos4, pos4BytesTotal);
+
+    CUresult cr;
+    if ((cr = g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufNodes, flatNodes, nodesBytesTotal, g_cuda.stream)) != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] H2D bufNodes failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    if (useQuad && nQuads > 0 && quadsBytesTotal > 0) {
+        if ((cr = g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufQuads, flatQuads, quadsBytesTotal, g_cuda.stream)) != CUDA_SUCCESS) {
+            fprintf(stderr, "[nbody_cuda] H2D bufQuads failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+            return -1;
+        }
+    }
+    if ((cr = g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufDfsOrder, dfsBodyOrder, dfsBytesTotal, g_cuda.stream)) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufBodyPos4, bodyPos4, pos4BytesTotal, g_cuda.stream)) != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] H2D dfs/pos4 failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    if (g_cuda.bodyTypeUploadedBytes != typeBytesTotal) {
+        if ((cr = g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufBodyType, bodyType, typeBytesTotal, g_cuda.stream)) != CUDA_SUCCESS) {
+            return -1;
+        }
+        g_cuda.bodyTypeUploadedBytes = typeBytesTotal;
+    }
+
+    int kNodes = (int)nNodes;
+    int kQuads = (useQuad && nQuads > 0) ? (int)nQuads : 0;
+    int kBodies = nBodies;
+    double kEps0 = eps2_0;
+    double kEps1 = eps2_1;
+    double kEps2 = eps2_2;
+    int kUseQuad = useQuad ? 1 : 0;
+
+    void* params[13] = {
+        &g_cuda.bufNodes,
+        &kNodes,
+        &g_cuda.bufQuads,
+        &kQuads,
+        &g_cuda.bufDfsOrder,
+        &g_cuda.bufBodyPos4,
+        &g_cuda.bufBodyType,
+        &kBodies,
+        &kEps0,
+        &kEps1,
+        &kEps2,
+        &kUseQuad,
+        &g_cuda.bufOutAcc4
+    };
+
+    unsigned blk = g_cuda.blockSize ? g_cuda.blockSize : NB_CUDA_EMBEDDED_WG_SIZE;
+    unsigned grid = ((unsigned)nBodies + blk - 1u) / blk;
+    cr = g_cuda.cuLaunchKernel(g_cuda.func, grid, 1u, 1u, blk, 1u, 1u, 0u, g_cuda.stream, params, NULL);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuLaunchKernel failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+#if defined(_WIN32)
+    if (g_cuda.cuStreamQuery) {
+        (void)g_cuda.cuStreamQuery(g_cuda.stream);
+    }
+#endif
+    return 0;
+}
+
+static int cudaCollectGravity(int nBodies, double* outAcc4)
+{
+    size_t acc4BytesTotal = 0;
+    if (checkedMulSize((size_t)nBodies, 4u * sizeof(double), &acc4BytesTotal) != 0) {
+        return -1;
+    }
+    cudaEnsurePinned(4, outAcc4, acc4BytesTotal);
+    CUresult cr = g_cuda.cuMemcpyDtoHAsync_v2(outAcc4, g_cuda.bufOutAcc4, acc4BytesTotal, g_cuda.stream);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] D2H outAcc4 failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    cr = g_cuda.cuStreamSynchronize(g_cuda.stream);
+    if (cr != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] cuStreamSynchronize failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+    return 0;
+}
+
 static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 {
     if (!kernelSource || kernelSource[0] == '\0') {
@@ -2215,20 +3026,68 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         return -1;
     }
 
-    if (g_ocl.ready || g_ocl.api.dll != NULL) {
+    if (g_ocl.ready || g_ocl.api.dll != NULL || g_cuda.ready || g_cuda.dll != NULL) {
         oclReleaseRuntimeOnly();
     }
 
-    if (loadOpenClDll(&g_ocl.api) != 0) {
+    const int backendPref = getGpuBackendPreference();
+    int cudaAvail = 0;
+    int oclAvail = 0;
+
+    if (backendPref != NB_GPU_PREF_OPENCL) {
+        cudaEnsureCachePath();
+        if (loadCudaDll(&g_cuda, backendPref == NB_GPU_PREF_CUDA) == 0) {
+            if (g_cuda.cuInit(0) == CUDA_SUCCESS) {
+                cudaAvail = 1;
+            } else {
+                cudaReleaseRuntimeOnly();
+            }
+        }
+    }
+
+    if (backendPref != NB_GPU_PREF_CUDA) {
+        if (loadOpenClDll(&g_ocl.api, !cudaAvail) == 0) {
+            oclAvail = 1;
+        }
+    }
+
+    if (!cudaAvail && !oclAvail) {
         oclReleaseRuntimeOnly();
         return -1;
     }
 
     OclGpuCandidate chosen;
     memset(&chosen, 0, sizeof(chosen));
-    if (selectGpuDeviceEx(&g_ocl.api, explicitDevIdx, getEffectiveAllowIgpuPolicy(), &chosen) != 0) {
+    if (selectGpuDeviceEx(&g_ocl.api, explicitDevIdx, getEffectiveAllowIgpuPolicy(),
+                          backendPref, cudaAvail, oclAvail, &chosen) != 0) {
         oclReleaseRuntimeOnly();
         return -1;
+    }
+
+    if (chosen.backend == NB_GPU_BACKEND_CUDA) {
+        if (cudaInitChosen(&chosen) == 0) {
+            if (g_ocl.api.dll) {
+#if defined(_WIN32)
+                (void)FreeLibrary(g_ocl.api.dll);
+#else
+                (void)dlclose(g_ocl.api.dll);
+#endif
+                memset(&g_ocl.api, 0, sizeof(g_ocl.api));
+            }
+            return 0;
+        }
+        cudaReleaseRuntimeOnly();
+        if (chosen.hasOclFallback && oclAvail && backendPref != NB_GPU_PREF_CUDA) {
+            fprintf(stderr,
+                    "[nbody_cuda] CUDA init failed on %s; falling back to OpenCL on the same GPU.\n",
+                    chosen.name);
+            chosen.backend = NB_GPU_BACKEND_OCL;
+        } else {
+            oclReleaseRuntimeOnly();
+            return -1;
+        }
+    } else {
+        cudaReleaseRuntimeOnly();
     }
 
     if (chosen.maxWorkGroupSize < NB_OCL_LOCAL_SIZE) {
@@ -2606,6 +3465,13 @@ int nbOclSubmitGravity(
         return -1;
     }
 
+    if (g_cuda.ready) {
+        return cudaSubmitGravity(flatNodes, nNodes, nodeBytes,
+                                 flatQuads, nQuads, quadBytes,
+                                 dfsBodyOrder, bodyPos4, bodyType,
+                                 nBodies, eps2_0, eps2_1, eps2_2, useQuad);
+    }
+
     size_t nodesBytesTotal = 0;
     size_t quadsBytesTotal = 0;
     size_t dfsBytesTotal = 0;
@@ -2861,6 +3727,10 @@ int nbOclCollectGravity(
         return -1;
     }
 
+    if (g_cuda.ready) {
+        return cudaCollectGravity(nBodies, outAcc4);
+    }
+
     size_t acc4BytesTotal = 0;
     if (checkedMulSize((size_t)nBodies, 4u * sizeof(double), &acc4BytesTotal) != 0) {
         fprintf(stderr, "[nbody_ocl] nbOclCollectGravity: buffer byte size overflow.\n");
@@ -2930,6 +3800,23 @@ void nbOclShutdown(void)
     oclReleaseRuntimeOnly();
     releaseHeldSlotMutex();
     restoreScheduling();
+}
+
+void nbOclUnpinHostPtr(const void* ptr)
+{
+    if (!ptr || !g_cuda.ready || !g_cuda.cuMemHostUnregister) {
+        return;
+    }
+    for (int pi = 0; pi < NB_CUDA_MAX_PINS; ++pi) {
+        if (g_cuda.pins[pi].ptr == (void*)ptr) {
+            if (g_cuda.stream && g_cuda.cuStreamSynchronize) {
+                (void)g_cuda.cuStreamSynchronize(g_cuda.stream);
+            }
+            (void)g_cuda.cuMemHostUnregister(g_cuda.pins[pi].ptr);
+            g_cuda.pins[pi].ptr = NULL;
+            g_cuda.pins[pi].bytes = 0;
+        }
+    }
 }
 
 double nbOclNowMs(void)
