@@ -33,7 +33,12 @@
 #include <stddef.h>
 #include <inttypes.h>
 #include <string.h>
-#if defined(__linux__)
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#elif defined(__linux__)
   #include <sys/mman.h>
 #endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
@@ -384,14 +389,15 @@ static FlatTreeBuf g_flatTree = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 
 static void* nbAllocAligned64(size_t bytes)
 {
-#ifdef _MSC_VER
-    return _aligned_malloc(bytes, 64);
-#elif defined(__MINGW32__) || defined(__MINGW64__)
-    return __mingw_aligned_malloc(bytes, 64);
+    if (bytes == 0)
+        return NULL;
+#if defined(_WIN32)
+    /* Exclusive 64 KB OS-page allocation avoids shared 4 KB page conflicts with cuMemHostRegister_v2. */
+    return VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 #else
     void* ptr = NULL;
   #if defined(__linux__)
-    const size_t align = (bytes >= (2u << 20)) ? (2u << 20) : 64u;
+    const size_t align = (bytes >= (2u << 20)) ? (2u << 20) : 4096u;
     if (posix_memalign(&ptr, align, bytes) != 0)
         return NULL;
     #ifdef MADV_HUGEPAGE
@@ -410,10 +416,8 @@ static void nbFreeAligned64(void* ptr)
 {
     if (!ptr)
         return;
-#ifdef _MSC_VER
-    _aligned_free(ptr);
-#elif defined(__MINGW32__) || defined(__MINGW64__)
-    __mingw_aligned_free(ptr);
+#if defined(_WIN32)
+    (void) VirtualFree(ptr, 0, MEM_RELEASE);
 #else
     free(ptr);
 #endif
@@ -421,6 +425,11 @@ static void nbFreeAligned64(void* ptr)
 
 void nbResetFlatTree(void)
 {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    nbOclUnpinHostPtr(g_flatTree.nodes);
+    nbOclUnpinHostPtr(g_flatTree.quads);
+    nbOclUnpinHostPtr(g_flatTree.dfsBodyOrder);
+#endif
     nbFreeAligned64(g_flatTree.nodes);
     nbFreeAligned64(g_flatTree.quads);
     nbFreeAligned64(g_flatTree.dfsBodyOrder);
@@ -459,6 +468,9 @@ static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32
             mw_fail("Failed to allocate FlatNode buffer (%d nodes)\n", newCap);
         if (preserveNodes > 0 && g_flatTree.nodes)
             memcpy(newNodes, g_flatTree.nodes, (size_t) preserveNodes * sizeof(FlatNode));
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        nbOclUnpinHostPtr(g_flatTree.nodes);
+#endif
         nbFreeAligned64(g_flatTree.nodes);
         g_flatTree.nodes = newNodes;
         g_flatTree.capNodes = newCap;
@@ -475,6 +487,9 @@ static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32
             mw_fail("Failed to allocate FlatQuad buffer (%d quads)\n", newCap);
         if (preserveQuads > 0 && g_flatTree.quads)
             memcpy(newQuads, g_flatTree.quads, (size_t) preserveQuads * sizeof(FlatQuad));
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        nbOclUnpinHostPtr(g_flatTree.quads);
+#endif
         nbFreeAligned64(g_flatTree.quads);
         g_flatTree.quads = newQuads;
         g_flatTree.capQuads = newCap;
@@ -491,6 +506,9 @@ static void nbEnsureFlatTreeCapacity(int32_t needNodes, int32_t needQuads, int32
             mw_fail("Failed to allocate dfsBodyOrder buffer (%d bodies)\n", newCap);
         if (preserveBodies > 0 && g_flatTree.dfsBodyOrder)
             memcpy(newBodies, g_flatTree.dfsBodyOrder, (size_t) preserveBodies * sizeof(int32_t));
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        nbOclUnpinHostPtr(g_flatTree.dfsBodyOrder);
+#endif
         nbFreeAligned64(g_flatTree.dfsBodyOrder);
         g_flatTree.dfsBodyOrder = newBodies;
         g_flatTree.capDfsBodies = newCap;
@@ -2299,6 +2317,8 @@ static int nbEnsureOclHostStage(int nbody)
         return -1;
     }
 
+    nbOclUnpinHostPtr(g_oclHostStage.bodyPos4);
+    nbOclUnpinHostPtr(g_oclHostStage.outAcc4);
     nbFreeAligned64(g_oclHostStage.bodyPos4);
     nbFreeAligned64(g_oclHostStage.bodyEps2Idx);
     nbFreeAligned64(g_oclHostStage.outAcc4);
