@@ -524,6 +524,7 @@ typedef struct OclGpuCandidate {
     char           name[256];
     char           vendor[128];
     char           driverVersion[128];
+    char           oclDriverVersion[128];
 } OclGpuCandidate;
 
 /* ============================================================================
@@ -1284,6 +1285,9 @@ static int selectGpuDeviceEx(
                                     gpus[matchedCuda].platform = cand.platform;
                                     gpus[matchedCuda].device = cand.device;
                                     gpus[matchedCuda].hasOclFallback = 1;
+                                    snprintf(gpus[matchedCuda].oclDriverVersion,
+                                             sizeof(gpus[matchedCuda].oclDriverVersion),
+                                             "%s", cand.driverVersion);
                                 }
                                 continue;
                             }
@@ -3117,6 +3121,10 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
                     "[nbody_cuda] CUDA init failed on %s; falling back to OpenCL on the same GPU.\n",
                     chosen.name);
             chosen.backend = NB_GPU_BACKEND_OCL;
+            if (chosen.oclDriverVersion[0] != '\0') {
+                snprintf(chosen.driverVersion, sizeof(chosen.driverVersion),
+                         "%s", chosen.oclDriverVersion);
+            }
         } else {
             oclReleaseRuntimeOnly();
             return -1;
