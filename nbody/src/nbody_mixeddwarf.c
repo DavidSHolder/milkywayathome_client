@@ -32,6 +32,7 @@ their copyright to their programs which execute similar algorithms.
 #include "nbody_dwarf_potential.h"
 #include "nbody_mass.h"
 #include "nbody_mixeddwarf.h"
+#include "nbody_grav.h"
 #include "nbody_types.h"
 #include "nbody_potential_types.h"
 #include "nbody_io.h"
@@ -2047,6 +2048,12 @@ int nbGenerateMixedDwarfCore(lua_State* luaSt, dsfmt_t* prng, unsigned int nbody
         /*getting the radii and velocities for the bodies*/
         for (i = 0; i < nbody; i++)
         {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+            if (mw_unlikely(nbody >= 1000u && i == (nbody * 4u) / 5u))
+            {
+                nbGpuPreinitAsyncStart();
+            }
+#endif
             counter = 0;
             do
             {

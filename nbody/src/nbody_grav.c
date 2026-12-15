@@ -3124,6 +3124,11 @@ int nbGpuPhase2IsActive(void)
     return g_nbGpuPhase2Active;
 }
 
+void nbGpuPreinitAsyncStart(void)
+{
+    nbOclPreinitAsyncStart(g_nbOclKernelSrc);
+}
+
 int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st)
 {
     if (g_nbGpuPhase2Active || !nbOclIsReady())
@@ -3278,8 +3283,10 @@ int nbGpuPhase2LeapfrogVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1)
                                   (double) X(acc_i1), (double) Y(acc_i1), (double) Z(acc_i1));
 }
 
-NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st)
+NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
+                                int doLeapfrogVel, mwvector acc_i1, int* outVelDone)
 {
+    if (outVelDone) *outVelDone = 0;
     if (!g_nbGpuPhase2Active)
         return nbGravMap(ctx, st);
 
@@ -3330,6 +3337,9 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st)
         (double) ctx->theta,
         (double) REAL_EPSILON,
         lmcX, lmcY, lmcZ,
+        doLeapfrogVel,
+        (double) ctx->timestep,
+        (double) X(acc_i1), (double) Y(acc_i1), (double) Z(acc_i1),
         &incest, &crFallback, &structErr);
 
     if (mw_unlikely(doProf))
@@ -3347,6 +3357,10 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st)
     {
         (void) nbGpuPhase2SyncToHost(ctx, st, 1);
         return nbGravMap(ctx, st);
+    }
+    if (doLeapfrogVel && outVelDone)
+    {
+        *outVelDone = 1;
     }
     if (incest)
     {

@@ -17,6 +17,8 @@
 
 #define NB_GPU_MAX_LEVELS 64
 
+#ifndef NB_OCL_FLAT_TYPES_DEFINED
+#define NB_OCL_FLAT_TYPES_DEFINED
 typedef struct
 {
     double x;
@@ -41,6 +43,7 @@ typedef struct
     double yz;
     double zz;
 } OclFlatQuad;
+#endif /* NB_OCL_FLAT_TYPES_DEFINED */
 
 typedef struct
 {
@@ -447,13 +450,19 @@ __kernel void nbLeapfrogVel(
 
 __kernel void nbExtAndLmcAdd(
     __global const double4*        restrict bodyPos4,
+    __global double4*              restrict bodyVel4,
     __global double4*              restrict outAcc4,
     __global const NbGpuPotParams* restrict pot,
     __global GpuTreeState*         restrict state,
     const int                               nBodies,
     const double                            lmcX,
     const double                            lmcY,
-    const double                            lmcZ)
+    const double                            lmcZ,
+    const int                               doLeapfrogVel,
+    const double                            dt,
+    const double                            acc_i1_x,
+    const double                            acc_i1_y,
+    const double                            acc_i1_z)
 {
     const int i = (int)get_global_id(0);
     if (i >= nBodies) {
@@ -465,117 +474,131 @@ __kernel void nbExtAndLmcAdd(
         atomic_or(&state->status[0], 1);
     }
 
-    if (!pot->hasExt) {
-        return;
-    }
+    double ax = a.x;
+    double ay = a.y;
+    double az = a.z;
 
-    const double4 p = bodyPos4[i];
-    const double px = p.x;
-    const double py = p.y;
-    const double pz = p.z;
-    const double px2 = px * px;
-    const double py2 = py * py;
-    const double pz2 = pz * pz;
-    const double posAbs = sqrt((px2 + py2) + pz2);
-    const double r = (posAbs <= 0.00390625) ? 0.00390625 : posAbs;
+    if (pot->hasExt) {
+        const double4 p = bodyPos4[i];
+        const double px = p.x;
+        const double py = p.y;
+        const double pz = p.z;
+        const double px2 = px * px;
+        const double py2 = py * py;
+        const double pz2 = pz * pz;
+        const double posAbs = sqrt((px2 + py2) + pz2);
+        const double r = (posAbs <= 0.00390625) ? 0.00390625 : posAbs;
 
-    double ex = 0.0;
-    double ey = 0.0;
-    double ez = 0.0;
+        double ex = 0.0;
+        double ey = 0.0;
+        double ez = 0.0;
 
-    /* Disk 1: Miyamoto-Nagai */
-    if (pot->disk1Type == 1) {
-        const double zp  = sqrt(pz2 + pot->disk1_b2);
-        const double azp = pot->disk1_a + zp;
-        const double rp  = (px2 + py2) + (azp * azp);
-        const double rth = nb_gpu_cr_pow1p5(rp, state->status);
-        ex = (pot->disk1_negM * px) / rth;
-        ey = (pot->disk1_negM * py) / rth;
-        ez = ((pot->disk1_negM * pz) * azp) / (zp * rth);
-    }
-
-    /* Disk 2: Miyamoto-Nagai */
-    if (pot->disk2Type == 1) {
-        const double zp  = sqrt(pz2 + pot->disk2_b2);
-        const double azp = pot->disk2_a + zp;
-        const double rp  = (px2 + py2) + (azp * azp);
-        const double rth = nb_gpu_cr_pow1p5(rp, state->status);
-        ex = ex + ((pot->disk2_negM * px) / rth);
-        ey = ey + ((pot->disk2_negM * py) / rth);
-        ez = ez + (((pot->disk2_negM * pz) * azp) / (zp * rth));
-    }
-
-    /* Halo */
-    if (pot->haloType == 1) {
-        /* LogarithmicHalo */
-        const double zq    = pz / pot->halo_p1;
-        const double denom = ((pot->halo_p0 + px2) + py2) + (zq * zq);
-        const double k     = pot->halo_p3 / denom;
-        ex = ex + (k * px);
-        ey = ey + (k * py);
-        ez = ez + ((k * pz) / pot->halo_p2);
-    } else if (pot->haloType == 2) {
-        /* NFWMassHalo / NFWHalo */
-        const double ha   = pot->halo_p0;
-        const double ar   = ha + r;
-        const double lval = nb_gpu_cr_log(ar / ha, state->status);
-        const double c    = (pot->halo_p1 / (r * r)) * ((lval / r) - (1.0 / ar));
-        ex = ex + (c * px);
-        ey = ey + (c * py);
-        ez = ez + (c * pz);
-    } else if (pot->haloType == 3) {
-        /* TriaxialHalo */
-        const double qzs  = pot->halo_p0;
-        const double rh2  = pot->halo_p1;
-        const double mv   = pot->halo_p2;
-        const double c1   = pot->halo_p3;
-        const double c2   = pot->halo_p4;
-        const double c3   = pot->halo_p5;
-        const double arst = (((rh2 + (c1 * px2)) + ((c3 * px) * py)) + (c2 * py2));
-        const double arst2 = (pz2 / qzs) + arst;
-        ex = ex + ((mv * ((pot->halo_p6 * px) + (c3 * py))) / arst2);
-        ey = ey + ((mv * ((pot->halo_p7 * py) + (c3 * px))) / arst2);
-        ez = ez + (((2.0 * mv) * pz) / ((qzs * arst) + pz2));
-    }
-
-    /* Spherical Bulge */
-    if (pot->sphType == 1) {
-        /* HernquistSpherical */
-        const double tmp = pot->sph_scale + r;
-        const double s   = pot->sph_negM / (r * (tmp * tmp));
-        ex = ex + (s * px);
-        ey = ey + (s * py);
-        ez = ez + (s * pz);
-    } else if (pot->sphType == 2) {
-        /* PlummerSpherical */
-        const double tmp = sqrt(pot->sph_scale2 + (r * r));
-        const double s   = pot->sph_negM / nb_gpu_cr_pow3(tmp, state->status);
-        ex = ex + (s * px);
-        ey = ey + (s * py);
-        ez = ez + (s * pz);
-    }
-
-    /* LMC */
-    if (pot->lmcType == 1 || pot->lmcType == 2) {
-        const double vx   = lmcX - px;
-        const double vy   = lmcY - py;
-        const double vz   = lmcZ - pz;
-        const double dist = sqrt(((vx * vx) + (vy * vy)) + (vz * vz));
-        double ls;
-        if (pot->lmcType == 1) {
-            const double tmp = sqrt(pot->lmc_scale2Sq + (dist * dist));
-            ls = pot->lmc_mass / nb_gpu_cr_pow3(tmp, state->status);
-        } else {
-            const double sd  = pot->lmc_scale + dist;
-            const double tmp = sd * sd;
-            ls = pot->lmc_mass / (tmp * dist);
+        /* Disk 1: Miyamoto-Nagai */
+        if (pot->disk1Type == 1) {
+            const double zp  = sqrt(pz2 + pot->disk1_b2);
+            const double azp = pot->disk1_a + zp;
+            const double rp  = (px2 + py2) + (azp * azp);
+            const double rth = nb_gpu_cr_pow1p5(rp, state->status);
+            ex = (pot->disk1_negM * px) / rth;
+            ey = (pot->disk1_negM * py) / rth;
+            ez = ((pot->disk1_negM * pz) * azp) / (zp * rth);
         }
-        ex = ex + (vx * ls);
-        ey = ey + (vy * ls);
-        ez = ez + (vz * ls);
+
+        /* Disk 2: Miyamoto-Nagai */
+        if (pot->disk2Type == 1) {
+            const double zp  = sqrt(pz2 + pot->disk2_b2);
+            const double azp = pot->disk2_a + zp;
+            const double rp  = (px2 + py2) + (azp * azp);
+            const double rth = nb_gpu_cr_pow1p5(rp, state->status);
+            ex = ex + ((pot->disk2_negM * px) / rth);
+            ey = ey + ((pot->disk2_negM * py) / rth);
+            ez = ez + (((pot->disk2_negM * pz) * azp) / (zp * rth));
+        }
+
+        /* Halo */
+        if (pot->haloType == 1) {
+            /* LogarithmicHalo */
+            const double zq    = pz / pot->halo_p1;
+            const double denom = ((pot->halo_p0 + px2) + py2) + (zq * zq);
+            const double k     = pot->halo_p3 / denom;
+            ex = ex + (k * px);
+            ey = ey + (k * py);
+            ez = ez + ((k * pz) / pot->halo_p2);
+        } else if (pot->haloType == 2) {
+            /* NFWMassHalo / NFWHalo */
+            const double ha   = pot->halo_p0;
+            const double ar   = ha + r;
+            const double lval = nb_gpu_cr_log(ar / ha, state->status);
+            const double c    = (pot->halo_p1 / (r * r)) * ((lval / r) - (1.0 / ar));
+            ex = ex + (c * px);
+            ey = ey + (c * py);
+            ez = ez + (c * pz);
+        } else if (pot->haloType == 3) {
+            /* TriaxialHalo */
+            const double qzs  = pot->halo_p0;
+            const double rh2  = pot->halo_p1;
+            const double mv   = pot->halo_p2;
+            const double c1   = pot->halo_p3;
+            const double c2   = pot->halo_p4;
+            const double c3   = pot->halo_p5;
+            const double arst = (((rh2 + (c1 * px2)) + ((c3 * px) * py)) + (c2 * py2));
+            const double arst2 = (pz2 / qzs) + arst;
+            ex = ex + ((mv * ((pot->halo_p6 * px) + (c3 * py))) / arst2);
+            ey = ey + ((mv * ((pot->halo_p7 * py) + (c3 * px))) / arst2);
+            ez = ez + (((2.0 * mv) * pz) / ((qzs * arst) + pz2));
+        }
+
+        /* Spherical Bulge */
+        if (pot->sphType == 1) {
+            /* HernquistSpherical */
+            const double tmp = pot->sph_scale + r;
+            const double s   = pot->sph_negM / (r * (tmp * tmp));
+            ex = ex + (s * px);
+            ey = ey + (s * py);
+            ez = ez + (s * pz);
+        } else if (pot->sphType == 2) {
+            /* PlummerSpherical */
+            const double tmp = sqrt(pot->sph_scale2 + (r * r));
+            const double s   = pot->sph_negM / nb_gpu_cr_pow3(tmp, state->status);
+            ex = ex + (s * px);
+            ey = ey + (s * py);
+            ez = ez + (s * pz);
+        }
+
+        /* LMC */
+        if (pot->lmcType == 1 || pot->lmcType == 2) {
+            const double vx   = lmcX - px;
+            const double vy   = lmcY - py;
+            const double vz   = lmcZ - pz;
+            const double dist = sqrt(((vx * vx) + (vy * vy)) + (vz * vz));
+            double ls;
+            if (pot->lmcType == 1) {
+                const double tmp = sqrt(pot->lmc_scale2Sq + (dist * dist));
+                ls = pot->lmc_mass / nb_gpu_cr_pow3(tmp, state->status);
+            } else {
+                const double sd  = pot->lmc_scale + dist;
+                const double tmp = sd * sd;
+                ls = pot->lmc_mass / (tmp * dist);
+            }
+            ex = ex + (vx * ls);
+            ey = ey + (vy * ls);
+            ez = ez + (vz * ls);
+        }
+
+        ax = a.x + ex;
+        ay = a.y + ey;
+        az = a.z + ez;
+        outAcc4[i] = (double4)(ax, ay, az, a.w);
     }
 
-    outAcc4[i] = (double4)(a.x + ex, a.y + ey, a.z + ez, a.w);
+    if (doLeapfrogVel) {
+        const double dtHalf = 0.5 * dt;
+        const double4 vel = bodyVel4[i];
+        bodyVel4[i] = (double4)(vel.x + ((ax + acc_i1_x) * dtHalf),
+                                vel.y + ((ay + acc_i1_y) * dtHalf),
+                                vel.z + ((az + acc_i1_z) * dtHalf),
+                                0.0);
+    }
 }
 
 /* ============================================================================
@@ -793,6 +816,140 @@ __kernel void nbTreeLevelCompact(
         const int dst = atomic_inc(&state->nActive[level + 1]);
         activeBodiesOut[dst] = activeBodiesIn[tid];
         activeCellOut[dst]   = child;
+    }
+}
+
+/*
+ * Single-WG deep-tail exact-midpoint octree finisher (d = startLevel .. maxDepth).
+ * Eliminates all empty tail launches AND all d > 17 host extension readbacks.
+ */
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void nbTreeTailFinish(
+    __global const double4* restrict bodyPos4,
+    __global GpuTreeCell*   restrict cells,
+    __global int*           restrict activeBodiesA,
+    __global int*           restrict activeCellA,
+    __global int*           restrict activeBodiesB,
+    __global int*           restrict activeCellB,
+    __global uchar*         restrict bodyOct,
+    __global int*           restrict cellOctCount,
+    __global int*           restrict cellOctLeaf,
+    __global int*           restrict cellOctChild,
+    __global GpuTreeState*  restrict state,
+    const int                        startLevel,
+    const int                        capCells,
+    const double                     realEpsilon)
+{
+    const int lid = (int)get_local_id(0);
+
+    for (int level = startLevel; level < NB_GPU_MAX_LEVELS - 1; ++level) {
+        if (state->status[3] != 0) {
+            return;
+        }
+        const int nAct = state->nActive[level];
+        if (nAct <= 0) {
+            return;
+        }
+
+        __global int* actBIn  = (level & 1) ? activeBodiesB : activeBodiesA;
+        __global int* actCIn  = (level & 1) ? activeCellB   : activeCellA;
+        __global int* actBOut = (level & 1) ? activeBodiesA : activeBodiesB;
+        __global int* actCOut = (level & 1) ? activeCellA   : activeCellB;
+
+        /* 1. Count */
+        for (int tid = lid; tid < nAct; tid += 256) {
+            const int bIdx = actBIn[tid];
+            const int cIdx = actCIn[tid];
+            const double4 p = bodyPos4[bIdx];
+            const GpuTreeCell c = cells[cIdx];
+            const int oct = (((c.cx <= p.x) ? 4 : 0) |
+                             ((c.cy <= p.y) ? 2 : 0) |
+                             ((c.cz <= p.z) ? 1 : 0));
+            bodyOct[tid] = (uchar)oct;
+            const int slot = (cIdx << 3) + oct;
+            atomic_inc(&cellOctCount[slot]);
+            cellOctLeaf[slot] = bIdx;
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+
+        /* 2. CreateCells */
+        const int lStart = state->levelStart[level];
+        const int lCnt   = state->levelCount[level];
+        for (int tid = lid; tid < lCnt; tid += 256) {
+            const int cIdx = lStart + tid;
+            const double cx    = cells[cIdx].cx;
+            const double cy    = cells[cIdx].cy;
+            const double cz    = cells[cIdx].cz;
+            const double qsize = cells[cIdx].qsize;
+            const int base = cIdx << 3;
+
+            for (int oct = 0; oct < 8; ++oct) {
+                const int cnt = cellOctCount[base + oct];
+                cellOctCount[base + oct] = 0;
+                if (cnt == 0) {
+                    cells[cIdx].subp[oct] = 0;
+                    cellOctChild[base + oct] = 0;
+                } else if (cnt == 1) {
+                    cells[cIdx].subp[oct] = -(cellOctLeaf[base + oct] + 1);
+                    cellOctChild[base + oct] = 0;
+                } else {
+                    if (qsize <= realEpsilon) {
+                        atomic_or(&state->status[2], 1);
+                        cells[cIdx].subp[oct] = 0;
+                        cellOctChild[base + oct] = 0;
+                        continue;
+                    }
+                    const int newCell = atomic_inc(&state->nTotalCells);
+                    if (newCell >= capCells) {
+                        atomic_or(&state->status[3], 1);
+                        cells[cIdx].subp[oct] = 0;
+                        cellOctChild[base + oct] = 0;
+                        continue;
+                    }
+                    cells[cIdx].subp[oct] = newCell;
+                    cellOctChild[base + oct] = newCell;
+
+                    cells[newCell].cx    = cx + (0.25 * ((oct & 4) ? qsize : -qsize));
+                    cells[newCell].cy    = cy + (0.25 * ((oct & 2) ? qsize : -qsize));
+                    cells[newCell].cz    = cz + (0.25 * ((oct & 1) ? qsize : -qsize));
+                    cells[newCell].qsize = 0.5 * qsize;
+
+                    const int nBase = newCell << 3;
+                    for (int k = 0; k < 8; ++k) {
+                        cellOctCount[nBase + k] = 0;
+                    }
+                }
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+
+        if (state->status[3] != 0) {
+            return;
+        }
+        if (lid == 0) {
+            const int nextCnt = state->nTotalCells - state->levelStart[level + 1];
+            state->levelCount[level + 1] = nextCnt;
+            if ((level + 2) < NB_GPU_MAX_LEVELS) {
+                state->levelStart[level + 2] = state->nTotalCells;
+            }
+            if (nextCnt > 0) {
+                state->maxDepth = level + 1;
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+
+        /* 3. Compact */
+        for (int tid = lid; tid < nAct; tid += 256) {
+            const int cIdx  = actCIn[tid];
+            const int oct   = (int)bodyOct[tid];
+            const int child = cellOctChild[(cIdx << 3) + oct];
+            if (child > 0) {
+                const int dst = atomic_inc(&state->nActive[level + 1]);
+                actBOut[dst] = actBIn[tid];
+                actCOut[dst] = child;
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
     }
 }
 
@@ -1066,5 +1223,289 @@ __kernel void nbTreeTopDownFlatten(
             nOff += 1;
             bOff += 1;
         }
+    }
+}
+
+/*
+ * Helper & Single-WG range kernels for shallow (d=0..2) and deep-tail (levelCount<=256)
+ * BottomUp CofMQuad and TopDown Flatten passes — zero grid-wide barriers.
+ */
+inline void nb_gpu_bottomup_cell(
+    __global const double4* restrict bodyPos4,
+    __global GpuTreeCell*   restrict cells,
+    __global GpuTreeState*  restrict state,
+    const int                        cIdx,
+    const int                        criterion,
+    const double                     theta,
+    const int                        useQuad)
+{
+    const double cx    = cells[cIdx].cx;
+    const double cy    = cells[cIdx].cy;
+    const double cz    = cells[cIdx].cz;
+    const double psize = cells[cIdx].qsize;
+
+    double totalMass = 0.0;
+    double cmx = 0.0, cmy = 0.0, cmz = 0.0;
+    int subNodes  = 1;
+    int subQuads  = useQuad ? 1 : 0;
+    int subBodies = 0;
+
+    int hasAny = 0;
+    for (int oct = 0; oct < 8; ++oct) {
+        const int ch = cells[cIdx].subp[oct];
+        if (ch > 0) {
+            hasAny = 1;
+            const double cm = cells[ch].mass;
+            totalMass = totalMass + cm;
+            cmx = cmx + (cells[ch].cmx * cm);
+            cmy = cmy + (cells[ch].cmy * cm);
+            cmz = cmz + (cells[ch].cmz * cm);
+            subNodes  += cells[ch].subtreeNodes;
+            subQuads  += cells[ch].subtreeQuads;
+            subBodies += cells[ch].subtreeBodies;
+        } else if (ch < 0) {
+            hasAny = 1;
+            const int bIdx = -(ch + 1);
+            const double4 bp = bodyPos4[bIdx];
+            const double bm = bp.w;
+            totalMass = totalMass + bm;
+            cmx = cmx + (bp.x * bm);
+            cmy = cmy + (bp.y * bm);
+            cmz = cmz + (bp.z * bm);
+            subNodes  += 1;
+            subBodies += 1;
+        }
+    }
+
+    if (!hasAny) {
+        cells[cIdx].cmx           = cx;
+        cells[cIdx].cmy           = cy;
+        cells[cIdx].cmz           = cz;
+        cells[cIdx].mass          = 0.0;
+        cells[cIdx].rcrit2        = -1.0;
+        cells[cIdx].qxx           = 0.0;
+        cells[cIdx].qxy           = 0.0;
+        cells[cIdx].qxz           = 0.0;
+        cells[cIdx].qyy           = 0.0;
+        cells[cIdx].qyz           = 0.0;
+        cells[cIdx].qzz           = 0.0;
+        cells[cIdx].subtreeNodes  = 1;
+        cells[cIdx].subtreeQuads  = useQuad ? 1 : 0;
+        cells[cIdx].subtreeBodies = 0;
+        return;
+    }
+
+    if (totalMass > 0.0) {
+        cmx = cmx / totalMass;
+        cmy = cmy / totalMass;
+        cmz = cmz / totalMass;
+    } else {
+        cmx = cx;
+        cmy = cy;
+        cmz = cz;
+    }
+
+    const double halfPsize = 0.5 * psize;
+    if (cmx < (cx - halfPsize) || cmx > (cx + halfPsize) ||
+        cmy < (cy - halfPsize) || cmy > (cy + halfPsize) ||
+        cmz < (cz - halfPsize) || cmz > (cz + halfPsize)) {
+        atomic_or(&state->status[2], 1);
+    }
+
+    double rcrit2;
+    if (theta == 0.0) {
+        const double rc = 2.0 * state->rsize;
+        rcrit2 = rc * rc;
+    } else if (criterion == 0) {
+        const double dx = cmx - cx;
+        const double dy = cmy - cy;
+        const double dz = cmz - cz;
+        const double rc = (psize / theta) + sqrt(((dx * dx) + (dy * dy)) + (dz * dz));
+        rcrit2 = rc * rc;
+    } else if (criterion == 1) {
+        double bmax2 = nb_gpu_bmax2_inc(cmx, cx, psize);
+        bmax2 = bmax2 + nb_gpu_bmax2_inc(cmy, cy, psize);
+        bmax2 = bmax2 + nb_gpu_bmax2_inc(cmz, cz, psize);
+        rcrit2 = bmax2 / (theta * theta);
+    } else {
+        const double rc = psize / theta;
+        rcrit2 = rc * rc;
+    }
+
+    cells[cIdx].cmx           = cmx;
+    cells[cIdx].cmy           = cmy;
+    cells[cIdx].cmz           = cmz;
+    cells[cIdx].mass          = totalMass;
+    cells[cIdx].rcrit2        = rcrit2;
+    cells[cIdx].subtreeNodes  = subNodes;
+    cells[cIdx].subtreeQuads  = subQuads;
+    cells[cIdx].subtreeBodies = subBodies;
+
+    if (useQuad) {
+        double qxx = 0.0, qxy = 0.0, qxz = 0.0;
+        double qyy = 0.0, qyz = 0.0, qzz = 0.0;
+        for (int oct = 0; oct < 8; ++oct) {
+            const int ch = cells[cIdx].subp[oct];
+            if (ch > 0) {
+                const double drx  = cells[ch].cmx - cmx;
+                const double dry  = cells[ch].cmy - cmy;
+                const double drz  = cells[ch].cmz - cmz;
+                const double drsq = ((drx * drx) + (dry * dry)) + (drz * drz);
+                const double m    = cells[ch].mass;
+
+                qxx = qxx + ((m * ((3.0 * (drx * drx)) - drsq)) + cells[ch].qxx);
+                qxy = qxy + ((m * (3.0 * (drx * dry)))          + cells[ch].qxy);
+                qxz = qxz + ((m * (3.0 * (drx * drz)))          + cells[ch].qxz);
+                qyy = qyy + ((m * ((3.0 * (dry * dry)) - drsq)) + cells[ch].qyy);
+                qyz = qyz + ((m * (3.0 * (dry * drz)))          + cells[ch].qyz);
+                qzz = qzz + ((m * ((3.0 * (drz * drz)) - drsq)) + cells[ch].qzz);
+            } else if (ch < 0) {
+                const int bIdx = -(ch + 1);
+                const double4 bp = bodyPos4[bIdx];
+                const double drx  = bp.x - cmx;
+                const double dry  = bp.y - cmy;
+                const double drz  = bp.z - cmz;
+                const double drsq = ((drx * drx) + (dry * dry)) + (drz * drz);
+                const double m    = bp.w;
+
+                qxx = qxx + (m * ((3.0 * (drx * drx)) - drsq));
+                qxy = qxy + (m * (3.0 * (drx * dry)));
+                qxz = qxz + (m * (3.0 * (drx * drz)));
+                qyy = qyy + (m * ((3.0 * (dry * dry)) - drsq));
+                qyz = qyz + (m * (3.0 * (dry * drz)));
+                qzz = qzz + (m * ((3.0 * (drz * drz)) - drsq));
+            }
+        }
+        cells[cIdx].qxx = qxx;
+        cells[cIdx].qxy = qxy;
+        cells[cIdx].qxz = qxz;
+        cells[cIdx].qyy = qyy;
+        cells[cIdx].qyz = qyz;
+        cells[cIdx].qzz = qzz;
+    }
+}
+
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void nbTreeBottomUpCofMQuadRange(
+    __global const double4* restrict bodyPos4,
+    __global GpuTreeCell*   restrict cells,
+    __global GpuTreeState*  restrict state,
+    const int                        dHigh,
+    const int                        dLow,
+    const int                        criterion,
+    const double                     theta,
+    const int                        useQuad)
+{
+    if (state->status[3] != 0) {
+        return;
+    }
+    const int lid = (int)get_local_id(0);
+    for (int d = dHigh; d >= dLow; --d) {
+        const int lStart = state->levelStart[d];
+        const int lCnt   = state->levelCount[d];
+        for (int tid = lid; tid < lCnt; tid += 256) {
+            nb_gpu_bottomup_cell(bodyPos4, cells, state, lStart + tid, criterion, theta, useQuad);
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+}
+
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void nbTreeTopDownFlattenRange(
+    __global const double4*     restrict bodyPos4,
+    __global const int*         restrict bodyEps2Idx,
+    __global GpuTreeCell*       restrict cells,
+    __global OclFlatNode*       restrict flatNodes,
+    __global OclFlatQuad*       restrict flatQuads,
+    __global int*               restrict dfsBodyOrder,
+    __global const GpuTreeState* restrict state,
+    const int                            dLow,
+    const int                            dHigh,
+    const int                            useQuad)
+{
+    if (state->status[3] != 0) {
+        return;
+    }
+    const int lid = (int)get_local_id(0);
+    for (int d = dLow; d <= dHigh; ++d) {
+        const int lStart = state->levelStart[d];
+        const int lCnt   = state->levelCount[d];
+        for (int tid = lid; tid < lCnt; tid += 256) {
+            const int cIdx = lStart + tid;
+            int myNode, myQuad, myBody;
+            if (d == 0) {
+                myNode = 0;
+                myQuad = 0;
+                myBody = 0;
+                cells[cIdx].flatNodeStart = 0;
+                cells[cIdx].flatQuadStart = 0;
+                cells[cIdx].dfsBodyStart  = 0;
+            } else {
+                myNode = cells[cIdx].flatNodeStart;
+                myQuad = cells[cIdx].flatQuadStart;
+                myBody = cells[cIdx].dfsBodyStart;
+            }
+
+            OclFlatNode fn;
+            fn.x       = cells[cIdx].cmx;
+            fn.y       = cells[cIdx].cmy;
+            fn.z       = cells[cIdx].cmz;
+            fn.mass    = cells[cIdx].mass;
+            fn.rcrit2  = cells[cIdx].rcrit2;
+            fn.nextIdx = myNode + cells[cIdx].subtreeNodes;
+            fn.quadIdx = useQuad ? myQuad : -1;
+            fn.bodyIdx = -1;
+            fn.eps2Idx = -1;
+            fn.pad0    = 0;
+            fn.pad1    = 0;
+            flatNodes[myNode] = fn;
+
+            if (useQuad) {
+                OclFlatQuad fq;
+                fq.xx = cells[cIdx].qxx;
+                fq.xy = cells[cIdx].qxy;
+                fq.xz = cells[cIdx].qxz;
+                fq.yy = cells[cIdx].qyy;
+                fq.yz = cells[cIdx].qyz;
+                fq.zz = cells[cIdx].qzz;
+                flatQuads[myQuad] = fq;
+            }
+
+            int nOff = myNode + 1;
+            int qOff = myQuad + (useQuad ? 1 : 0);
+            int bOff = myBody;
+
+            for (int oct = 0; oct < 8; ++oct) {
+                const int ch = cells[cIdx].subp[oct];
+                if (ch > 0) {
+                    cells[ch].flatNodeStart = nOff;
+                    cells[ch].flatQuadStart = qOff;
+                    cells[ch].dfsBodyStart  = bOff;
+                    nOff += cells[ch].subtreeNodes;
+                    qOff += cells[ch].subtreeQuads;
+                    bOff += cells[ch].subtreeBodies;
+                } else if (ch < 0) {
+                    const int bIdx = -(ch + 1);
+                    const double4 bp = bodyPos4[bIdx];
+                    OclFlatNode bfn;
+                    bfn.x       = bp.x;
+                    bfn.y       = bp.y;
+                    bfn.z       = bp.z;
+                    bfn.mass    = bp.w;
+                    bfn.rcrit2  = -1.0;
+                    bfn.nextIdx = nOff + 1;
+                    bfn.quadIdx = -1;
+                    bfn.bodyIdx = bIdx;
+                    bfn.eps2Idx = bodyEps2Idx[bIdx];
+                    bfn.pad0    = 0;
+                    bfn.pad1    = 0;
+                    flatNodes[nOff] = bfn;
+                    dfsBodyOrder[bOff] = bIdx;
+                    nOff += 1;
+                    bOff += 1;
+                }
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
     }
 }

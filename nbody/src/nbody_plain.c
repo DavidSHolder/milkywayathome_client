@@ -386,9 +386,10 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
         nbOclProfileAddLeapfrogMs(nbOclProfileNowMs() - tLf);
 #endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    int gpuVelDone = 0;
     if (nbGpuPhase2IsActive())
     {
-        rc = nbGpuPhase2GravStep(ctx, st);
+        rc = nbGpuPhase2GravStep(ctx, st, 1, acc_i1, &gpuVelDone);
     }
     else
 #endif
@@ -400,7 +401,11 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
         tLf = nbOclProfileNowMs();
 #endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
-    if (nbGpuPhase2IsActive())
+    if (gpuVelDone)
+    {
+        /* Already fused into nbExtAndLmcAdd on GPU */
+    }
+    else if (nbGpuPhase2IsActive())
     {
         if (nbGpuPhase2LeapfrogVel(ctx, st, acc_i1) != 0)
         {
@@ -466,7 +471,8 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (nbGpuPhase2TryBegin(ctx, st))
     {
-        rc |= nbGpuPhase2GravStep(ctx, st);
+        mwvector zeroAcc = ZERO_VECTOR;
+        rc |= nbGpuPhase2GravStep(ctx, st, 0, zeroAcc, NULL);
     }
     else
     {
