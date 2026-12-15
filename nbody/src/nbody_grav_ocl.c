@@ -576,6 +576,39 @@ typedef struct CudaState {
     size_t       bodyTypeUploadedBytes;
     CUdeviceptr  bufOutAcc4;
     size_t       capOutAcc4Bytes;
+
+    /* r5 Full GPU-Resident Phase 2 CUDA state */
+    int          p2Ready;
+    int          p2PrevMaxDepth;
+    CUfunction   kLeapfrogPosVel;
+    CUfunction   kLeapfrogVel;
+    CUfunction   kExtAndLmcAdd;
+    CUfunction   kTreeBBoxInit;
+    CUfunction   kTreeLevelCount;
+    CUfunction   kTreeLevelCreateCells;
+    CUfunction   kTreeLevelCompact;
+    CUfunction   kTreeTailFinish;
+    CUfunction   kTreeBottomUpCofMQuad;
+    CUfunction   kTreeBottomUpCofMQuadRange;
+    CUfunction   kTreeTopDownFlatten;
+    CUfunction   kTreeTopDownFlattenRange;
+    CUdeviceptr  bufBodyVel4;
+    size_t       capBodyVel4Bytes;
+    CUdeviceptr  bufPotParams;
+    CUdeviceptr  bufTreeState;
+    CUdeviceptr  bufTreeCells;
+    CUdeviceptr  bufCellOctCount;
+    CUdeviceptr  bufCellOctLeaf;
+    CUdeviceptr  bufCellOctChild;
+    size_t       capTreeCells;
+    CUdeviceptr  bufActBodiesA;
+    CUdeviceptr  bufActBodiesB;
+    CUdeviceptr  bufActCellA;
+    CUdeviceptr  bufActCellB;
+    CUdeviceptr  bufBodyOct;
+    size_t       capActBodies;
+    void*        pinnedTreeStateHost;
+    int          pinnedTreeStateReg;
 } CudaState;
 
 static CudaState g_cuda;
@@ -1056,9 +1089,33 @@ static void cudaReleaseRuntimeOnly(void)
                     g_cuda.pins[pi].bytes = 0;
                 }
             }
+            if (g_cuda.pinnedTreeStateHost && g_cuda.pinnedTreeStateReg) {
+                (void)g_cuda.cuMemHostUnregister(g_cuda.pinnedTreeStateHost);
+                g_cuda.pinnedTreeStateReg = 0;
+            }
+        }
+        if (g_cuda.pinnedTreeStateHost) {
+#if defined(_WIN32)
+            (void)VirtualFree(g_cuda.pinnedTreeStateHost, 0, MEM_RELEASE);
+#else
+            free(g_cuda.pinnedTreeStateHost);
+#endif
+            g_cuda.pinnedTreeStateHost = NULL;
         }
         if (g_cuda.cuMemFree_v2) {
-            if (g_cuda.bufOutAcc4)  { (void)g_cuda.cuMemFree_v2(g_cuda.bufOutAcc4); }
+            if (g_cuda.bufBodyOct)      { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyOct); }
+            if (g_cuda.bufActCellB)     { (void)g_cuda.cuMemFree_v2(g_cuda.bufActCellB); }
+            if (g_cuda.bufActCellA)     { (void)g_cuda.cuMemFree_v2(g_cuda.bufActCellA); }
+            if (g_cuda.bufActBodiesB)   { (void)g_cuda.cuMemFree_v2(g_cuda.bufActBodiesB); }
+            if (g_cuda.bufActBodiesA)   { (void)g_cuda.cuMemFree_v2(g_cuda.bufActBodiesA); }
+            if (g_cuda.bufCellOctChild) { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctChild); }
+            if (g_cuda.bufCellOctLeaf)  { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctLeaf); }
+            if (g_cuda.bufCellOctCount) { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctCount); }
+            if (g_cuda.bufTreeCells)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufTreeCells); }
+            if (g_cuda.bufTreeState)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufTreeState); }
+            if (g_cuda.bufPotParams)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufPotParams); }
+            if (g_cuda.bufBodyVel4)     { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyVel4); }
+            if (g_cuda.bufOutAcc4)      { (void)g_cuda.cuMemFree_v2(g_cuda.bufOutAcc4); }
             if (g_cuda.bufBodyType) { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyType); }
             if (g_cuda.bufBodyPos4) { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyPos4); }
             if (g_cuda.bufDfsOrder) { (void)g_cuda.cuMemFree_v2(g_cuda.bufDfsOrder); }
@@ -3465,12 +3522,11 @@ static void runPreinitWorkerBody(void)
 {
     g_preinit.initRc = nbOclInitOnDevice(g_preinit.kernelSource, g_preinit.claimedDev);
     if (g_preinit.initRc == 0) {
+        (void)nbOclPhase2Init(NULL);
         if (g_cuda.ready) {
             if (g_cuda.cuCtxSetCurrent) {
                 (void)g_cuda.cuCtxSetCurrent(NULL);
             }
-        } else {
-            (void)nbOclPhase2Init(NULL);
         }
     }
 }
@@ -4168,10 +4224,439 @@ static int ensureP2BodyScratchBuffers(size_t nBodies)
     return 0;
 }
 
+static int cudaEnsureP2TreeCellBuffers(size_t neededCells)
+{
+    if (g_cuda.bufTreeCells && g_cuda.capTreeCells >= neededCells) {
+        return 0;
+    }
+    size_t newCap = neededCells;
+    if (g_cuda.capTreeCells > 0 && newCap < g_cuda.capTreeCells * 2u) {
+        newCap = g_cuda.capTreeCells * 2u;
+    }
+
+    if (g_cuda.bufTreeCells)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufTreeCells);    g_cuda.bufTreeCells = 0; }
+    if (g_cuda.bufCellOctCount) { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctCount); g_cuda.bufCellOctCount = 0; }
+    if (g_cuda.bufCellOctLeaf)  { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctLeaf);  g_cuda.bufCellOctLeaf = 0; }
+    if (g_cuda.bufCellOctChild) { (void)g_cuda.cuMemFree_v2(g_cuda.bufCellOctChild); g_cuda.bufCellOctChild = 0; }
+    g_cuda.capTreeCells = 0;
+
+    if (g_cuda.cuMemAlloc_v2(&g_cuda.bufTreeCells,    newCap * 176u) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufCellOctCount, newCap * 8u * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufCellOctLeaf,  newCap * 8u * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufCellOctChild, newCap * 8u * sizeof(int)) != CUDA_SUCCESS) {
+        return -1;
+    }
+    g_cuda.capTreeCells = newCap;
+    return 0;
+}
+
+static int cudaEnsureP2BodyScratchBuffers(size_t nBodies)
+{
+    if (g_cuda.bufActBodiesA && g_cuda.capActBodies >= nBodies) {
+        return 0;
+    }
+    if (g_cuda.bufActBodiesA) { (void)g_cuda.cuMemFree_v2(g_cuda.bufActBodiesA); g_cuda.bufActBodiesA = 0; }
+    if (g_cuda.bufActBodiesB) { (void)g_cuda.cuMemFree_v2(g_cuda.bufActBodiesB); g_cuda.bufActBodiesB = 0; }
+    if (g_cuda.bufActCellA)   { (void)g_cuda.cuMemFree_v2(g_cuda.bufActCellA);   g_cuda.bufActCellA = 0; }
+    if (g_cuda.bufActCellB)   { (void)g_cuda.cuMemFree_v2(g_cuda.bufActCellB);   g_cuda.bufActCellB = 0; }
+    if (g_cuda.bufBodyOct)    { (void)g_cuda.cuMemFree_v2(g_cuda.bufBodyOct);    g_cuda.bufBodyOct = 0; }
+    g_cuda.capActBodies = 0;
+
+    const size_t minN = (nBodies > 64u) ? nBodies : 64u;
+    if (g_cuda.cuMemAlloc_v2(&g_cuda.bufActBodiesA, minN * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufActBodiesB, minN * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufActCellA,   minN * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufActCellB,   minN * sizeof(int)) != CUDA_SUCCESS ||
+        g_cuda.cuMemAlloc_v2(&g_cuda.bufBodyOct,    minN * sizeof(unsigned char)) != CUDA_SUCCESS) {
+        return -1;
+    }
+    g_cuda.capActBodies = minN;
+    return 0;
+}
+
+static int cudaPhase2Init(void)
+{
+    if (!g_cuda.ready || !g_cuda.mod) {
+        return -1;
+    }
+    if (g_cuda.p2Ready) {
+        return 0;
+    }
+
+    CUresult cr;
+    if ((cr = g_cuda.cuModuleGetFunction(&g_cuda.kLeapfrogPosVel,            g_cuda.mod, "nbLeapfrogPosVel")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kLeapfrogVel,               g_cuda.mod, "nbLeapfrogVel")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kExtAndLmcAdd,              g_cuda.mod, "nbExtAndLmcAdd")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeBBoxInit,              g_cuda.mod, "nbTreeBBoxInit")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeLevelCount,            g_cuda.mod, "nbTreeLevelCount")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeLevelCreateCells,      g_cuda.mod, "nbTreeLevelCreateCells")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeLevelCompact,          g_cuda.mod, "nbTreeLevelCompact")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeTailFinish,            g_cuda.mod, "nbTreeTailFinish")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeBottomUpCofMQuad,      g_cuda.mod, "nbTreeBottomUpCofMQuad")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeBottomUpCofMQuadRange, g_cuda.mod, "nbTreeBottomUpCofMQuadRange")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeTopDownFlatten,        g_cuda.mod, "nbTreeTopDownFlatten")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&g_cuda.kTreeTopDownFlattenRange,   g_cuda.mod, "nbTreeTopDownFlattenRange")) != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] Phase 2 cuModuleGetFunction failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+    if ((cr = g_cuda.cuMemAlloc_v2(&g_cuda.bufPotParams, sizeof(NbGpuPotParams))) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuMemAlloc_v2(&g_cuda.bufTreeState, sizeof(GpuTreeStateHost))) != CUDA_SUCCESS) {
+        fprintf(stderr, "[nbody_cuda] Phase 2 small buffer alloc failed (%s, %d).\n", cudaErrName(cr), (int)cr);
+        return -1;
+    }
+
+    if (!g_cuda.pinnedTreeStateHost) {
+#if defined(_WIN32)
+        g_cuda.pinnedTreeStateHost = VirtualAlloc(NULL, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        void* p = NULL;
+        if (posix_memalign(&p, 4096u, 4096u) == 0) {
+            g_cuda.pinnedTreeStateHost = p;
+        }
+#endif
+        if (g_cuda.pinnedTreeStateHost && g_cuda.pinEnabled && g_cuda.cuMemHostRegister_v2) {
+            if (g_cuda.cuMemHostRegister_v2(g_cuda.pinnedTreeStateHost, 4096u, 0u) == CUDA_SUCCESS) {
+                g_cuda.pinnedTreeStateReg = 1;
+            }
+        }
+    }
+
+    g_cuda.p2Ready = 1;
+    return 0;
+}
+
+static int cudaPhase2UploadState(
+    const double*         bodyPos4,
+    const double*         bodyVel4,
+    const double*         outAcc4,
+    const int*            bodyType,
+    int                   nBodies,
+    const NbGpuPotParams* potParams,
+    double                initialRsize)
+{
+    const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
+    const size_t typeBytes = (size_t)nBodies * sizeof(int);
+    const size_t dfsBytes  = (size_t)nBodies * sizeof(int);
+    const size_t initCells = (size_t)nBodies * 2u + 4096u;
+    const size_t initNodes = ((size_t)nBodies + initCells) * 64u;
+    const size_t initQuads = initCells * 48u;
+
+    if (cudaEnsureBuffer(&g_cuda.bufBodyPos4, &g_cuda.capBodyPos4Bytes, pos4Bytes, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufBodyVel4, &g_cuda.capBodyVel4Bytes, pos4Bytes, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufOutAcc4,  &g_cuda.capOutAcc4Bytes,  pos4Bytes, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufBodyType, &g_cuda.capBodyTypeBytes, typeBytes, 0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufDfsOrder, &g_cuda.capDfsOrderBytes, dfsBytes,  0) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufNodes,    &g_cuda.capNodesBytes,    initNodes, 1) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufQuads,    &g_cuda.capQuadsBytes,    initQuads, 1) != 0 ||
+        cudaEnsureP2TreeCellBuffers(initCells) != 0 ||
+        cudaEnsureP2BodyScratchBuffers((size_t)nBodies) != 0) {
+        return -1;
+    }
+
+    GpuTreeStateHost st;
+    memset(&st, 0, sizeof(st));
+    st.rsize = initialRsize;
+
+    if (g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufBodyPos4, bodyPos4, pos4Bytes, g_cuda.stream) != CUDA_SUCCESS ||
+        g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufBodyVel4, bodyVel4, pos4Bytes, g_cuda.stream) != CUDA_SUCCESS) {
+        return -1;
+    }
+    if (outAcc4) {
+        if (g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufOutAcc4, outAcc4, pos4Bytes, g_cuda.stream) != CUDA_SUCCESS) {
+            return -1;
+        }
+    }
+    if (g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufBodyType,  bodyType,  typeBytes, g_cuda.stream) != CUDA_SUCCESS ||
+        g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufPotParams, potParams, sizeof(NbGpuPotParams), g_cuda.stream) != CUDA_SUCCESS ||
+        g_cuda.cuMemcpyHtoDAsync_v2(g_cuda.bufTreeState, &st,       sizeof(GpuTreeStateHost), g_cuda.stream) != CUDA_SUCCESS ||
+        g_cuda.cuStreamSynchronize(g_cuda.stream) != CUDA_SUCCESS) {
+        return -1;
+    }
+
+    g_cuda.bodyTypeUploadedBytes = typeBytes;
+    g_cuda.p2PrevMaxDepth        = 0;
+    return 0;
+}
+
+static int cudaPhase2DownloadState(
+    int     nBodies,
+    double* bodyPos4,
+    double* bodyVel4,
+    double* outAcc4,
+    double* outRsize,
+    int*    outIncest,
+    int*    outCrlibmFallback)
+{
+    const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
+    GpuTreeStateHost stLocal;
+    GpuTreeStateHost* stPtr = g_cuda.pinnedTreeStateHost
+        ? (GpuTreeStateHost*)g_cuda.pinnedTreeStateHost
+        : &stLocal;
+
+    if (bodyPos4 && g_cuda.cuMemcpyDtoHAsync_v2(bodyPos4, g_cuda.bufBodyPos4, pos4Bytes, g_cuda.stream) != CUDA_SUCCESS) return -1;
+    if (bodyVel4 && g_cuda.cuMemcpyDtoHAsync_v2(bodyVel4, g_cuda.bufBodyVel4, pos4Bytes, g_cuda.stream) != CUDA_SUCCESS) return -1;
+    if (outAcc4  && g_cuda.cuMemcpyDtoHAsync_v2(outAcc4,  g_cuda.bufOutAcc4,  pos4Bytes, g_cuda.stream) != CUDA_SUCCESS) return -1;
+    if (g_cuda.cuMemcpyDtoHAsync_v2(stPtr, g_cuda.bufTreeState, sizeof(GpuTreeStateHost), g_cuda.stream) != CUDA_SUCCESS) return -1;
+    if (g_cuda.cuStreamSynchronize(g_cuda.stream) != CUDA_SUCCESS) return -1;
+
+    if (outRsize)          *outRsize          = stPtr->rsize;
+    if (outIncest)         *outIncest         = stPtr->status[0];
+    if (outCrlibmFallback) *outCrlibmFallback = stPtr->status[1];
+    return 0;
+}
+
+static int cudaPhase2LeapfrogPosVel(
+    int nBodies, double dt, double acc_i_x, double acc_i_y, double acc_i_z)
+{
+    void* params[8] = {
+        &g_cuda.bufBodyPos4, &g_cuda.bufBodyVel4, &g_cuda.bufOutAcc4,
+        &nBodies, &dt, &acc_i_x, &acc_i_y, &acc_i_z
+    };
+    unsigned grid = ((unsigned)nBodies + 63u) / 64u;
+    return (g_cuda.cuLaunchKernel(g_cuda.kLeapfrogPosVel, grid, 1u, 1u, 64u, 1u, 1u, 0u,
+                                  g_cuda.stream, params, NULL) == CUDA_SUCCESS) ? 0 : -1;
+}
+
+static int cudaPhase2LeapfrogVel(
+    int nBodies, double dt, double acc_i1_x, double acc_i1_y, double acc_i1_z)
+{
+    void* params[7] = {
+        &g_cuda.bufBodyVel4, &g_cuda.bufOutAcc4,
+        &nBodies, &dt, &acc_i1_x, &acc_i1_y, &acc_i1_z
+    };
+    unsigned grid = ((unsigned)nBodies + 63u) / 64u;
+    return (g_cuda.cuLaunchKernel(g_cuda.kLeapfrogVel, grid, 1u, 1u, 64u, 1u, 1u, 0u,
+                                  g_cuda.stream, params, NULL) == CUDA_SUCCESS) ? 0 : -1;
+}
+
+static int cudaEnqueueTreeLevelRange(int nBodies, int dStart, int dEnd, double realEpsilon)
+{
+    int capCellsArg = (int)g_cuda.capTreeCells;
+    const unsigned bodyGrid = ((unsigned)nBodies + 63u) / 64u;
+
+    for (int d = dStart; d < dEnd && d < NB_GPU_MAX_LEVELS - 1; ++d) {
+        CUdeviceptr actBIn  = (d & 1) ? g_cuda.bufActBodiesB : g_cuda.bufActBodiesA;
+        CUdeviceptr actCIn  = (d & 1) ? g_cuda.bufActCellB   : g_cuda.bufActCellA;
+        CUdeviceptr actBOut = (d & 1) ? g_cuda.bufActBodiesA : g_cuda.bufActBodiesB;
+        CUdeviceptr actCOut = (d & 1) ? g_cuda.bufActCellA   : g_cuda.bufActCellB;
+        int lvlArg = d;
+
+        void* pCount[9] = {
+            &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &actBIn, &actCIn,
+            &g_cuda.bufBodyOct, &g_cuda.bufCellOctCount, &g_cuda.bufCellOctLeaf,
+            &g_cuda.bufTreeState, &lvlArg
+        };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeLevelCount, bodyGrid, 1u, 1u, 64u, 1u, 1u, 0u,
+                                  g_cuda.stream, pCount, NULL) != CUDA_SUCCESS) return -1;
+
+        unsigned maxCellsAtLevel;
+        if (d == 0)      maxCellsAtLevel = 1u;
+        else if (d == 1) maxCellsAtLevel = 8u;
+        else if (d == 2) maxCellsAtLevel = 64u;
+        else if (d == 3) maxCellsAtLevel = 512u;
+        else             maxCellsAtLevel = (unsigned)(nBodies / 2 + 64);
+        unsigned cellGrid = (maxCellsAtLevel + 63u) / 64u;
+
+        void* pCreate[8] = {
+            &g_cuda.bufTreeCells, &g_cuda.bufCellOctCount, &g_cuda.bufCellOctLeaf,
+            &g_cuda.bufCellOctChild, &g_cuda.bufTreeState, &lvlArg, &capCellsArg, &realEpsilon
+        };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeLevelCreateCells, cellGrid, 1u, 1u, 64u, 1u, 1u, 0u,
+                                  g_cuda.stream, pCreate, NULL) != CUDA_SUCCESS) return -1;
+
+        void* pComp[8] = {
+            &actBIn, &actCIn, &g_cuda.bufBodyOct, &g_cuda.bufCellOctChild,
+            &actBOut, &actCOut, &g_cuda.bufTreeState, &lvlArg
+        };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeLevelCompact, bodyGrid, 1u, 1u, 64u, 1u, 1u, 0u,
+                                  g_cuda.stream, pComp, NULL) != CUDA_SUCCESS) return -1;
+    }
+    return 0;
+}
+
+static int cudaPhase2GravStep(
+    int    nBodies,
+    double eps2_0,
+    double eps2_1,
+    double eps2_2,
+    int    useQuad,
+    int    criterion,
+    double theta,
+    double realEpsilon,
+    double lmcX, double lmcY, double lmcZ,
+    int    doLeapfrogVel,
+    double dt,
+    double acc_i1_x, double acc_i1_y, double acc_i1_z,
+    int*   outIncest,
+    int*   outCrlibmFallback,
+    int*   outStructErr)
+{
+    GpuTreeStateHost stLocal;
+    GpuTreeStateHost* stPtr = g_cuda.pinnedTreeStateHost
+        ? (GpuTreeStateHost*)g_cuda.pinnedTreeStateHost
+        : &stLocal;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        void* pBBox[7] = {
+            &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &g_cuda.bufCellOctCount,
+            &g_cuda.bufActBodiesA, &g_cuda.bufActCellA, &g_cuda.bufTreeState, &nBodies
+        };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeBBoxInit, 1u, 1u, 1u, 256u, 1u, 1u, 0u,
+                                  g_cuda.stream, pBBox, NULL) != CUDA_SUCCESS) return -1;
+
+        int dSplit = (g_cuda.p2PrevMaxDepth > 0) ? g_cuda.p2PrevMaxDepth : 14;
+        if (dSplit < 6) dSplit = 6;
+        if (dSplit > 16) dSplit = 16;
+        if (cudaEnqueueTreeLevelRange(nBodies, 0, dSplit, realEpsilon) != 0) return -1;
+
+        int startArg = dSplit;
+        int capArg   = (int)g_cuda.capTreeCells;
+        void* pTail[14] = {
+            &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells,
+            &g_cuda.bufActBodiesA, &g_cuda.bufActCellA,
+            &g_cuda.bufActBodiesB, &g_cuda.bufActCellB,
+            &g_cuda.bufBodyOct, &g_cuda.bufCellOctCount,
+            &g_cuda.bufCellOctLeaf, &g_cuda.bufCellOctChild,
+            &g_cuda.bufTreeState, &startArg, &capArg, &realEpsilon
+        };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeTailFinish, 1u, 1u, 1u, 256u, 1u, 1u, 0u,
+                                  g_cuda.stream, pTail, NULL) != CUDA_SUCCESS) return -1;
+
+        if (g_cuda.cuMemcpyDtoHAsync_v2(stPtr, g_cuda.bufTreeState, sizeof(GpuTreeStateHost), g_cuda.stream) != CUDA_SUCCESS ||
+            g_cuda.cuStreamSynchronize(g_cuda.stream) != CUDA_SUCCESS) {
+            return -1;
+        }
+
+        if (stPtr->status[3] != 0 && attempt == 0) {
+            if (cudaEnsureP2TreeCellBuffers(g_cuda.capTreeCells * 2u) != 0) return -1;
+            continue;
+        }
+        break;
+    }
+
+    if (outIncest)         *outIncest         = stPtr->status[0];
+    if (outCrlibmFallback) *outCrlibmFallback = stPtr->status[1];
+    if (outStructErr)      *outStructErr      = stPtr->status[2];
+
+    if (stPtr->status[2] != 0 || stPtr->status[3] != 0) {
+        return 3;
+    }
+
+    const int maxDepth    = stPtr->maxDepth;
+    const int nTotalCells = stPtr->nTotalCells;
+    const int nNodes      = nTotalCells + stPtr->nActiveRoot;
+    const int nQuads      = useQuad ? nTotalCells : 0;
+    const size_t nodesBytes = (size_t)nNodes * 64u;
+    const size_t quadsBytes = (useQuad && nQuads > 0) ? ((size_t)nQuads * 48u) : NB_OCL_MIN_BUF_BYTES;
+
+    g_cuda.p2PrevMaxDepth = maxDepth;
+
+    if (cudaEnsureBuffer(&g_cuda.bufNodes, &g_cuda.capNodesBytes, nodesBytes, 1) != 0 ||
+        cudaEnsureBuffer(&g_cuda.bufQuads, &g_cuda.capQuadsBytes, quadsBytes, 1) != 0) {
+        return -1;
+    }
+
+    int dTail = maxDepth + 1;
+    while (dTail > 3 && stPtr->levelCount[dTail - 1] <= 64) {
+        --dTail;
+    }
+
+    int critArg = criterion;
+    int quadArg = useQuad ? 1 : 0;
+
+    if (maxDepth <= 2) {
+        int dHi = maxDepth, dLo = 0;
+        void* p[8] = { &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &g_cuda.bufTreeState, &dHi, &dLo, &critArg, &theta, &quadArg };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeBottomUpCofMQuadRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+    } else {
+        if (dTail <= maxDepth) {
+            int dHi = maxDepth, dLo = dTail;
+            void* p[8] = { &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &g_cuda.bufTreeState, &dHi, &dLo, &critArg, &theta, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeBottomUpCofMQuadRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+        for (int d = dTail - 1; d >= 3; --d) {
+            int cnt = stPtr->levelCount[d];
+            if (cnt <= 0) continue;
+            int lvl = d;
+            unsigned grid = ((unsigned)cnt + 63u) / 64u;
+            void* p[7] = { &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &g_cuda.bufTreeState, &lvl, &critArg, &theta, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeBottomUpCofMQuad, grid, 1u, 1u, 64u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+        {
+            int dHi = 2, dLo = 0;
+            void* p[8] = { &g_cuda.bufBodyPos4, &g_cuda.bufTreeCells, &g_cuda.bufTreeState, &dHi, &dLo, &critArg, &theta, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeBottomUpCofMQuadRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+    }
+
+    if (maxDepth <= 2) {
+        int dLo = 0, dHi = maxDepth;
+        void* p[10] = { &g_cuda.bufBodyPos4, &g_cuda.bufBodyType, &g_cuda.bufTreeCells, &g_cuda.bufNodes, &g_cuda.bufQuads, &g_cuda.bufDfsOrder, &g_cuda.bufTreeState, &dLo, &dHi, &quadArg };
+        if (g_cuda.cuLaunchKernel(g_cuda.kTreeTopDownFlattenRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+    } else {
+        {
+            int dLo = 0, dHi = 2;
+            void* p[10] = { &g_cuda.bufBodyPos4, &g_cuda.bufBodyType, &g_cuda.bufTreeCells, &g_cuda.bufNodes, &g_cuda.bufQuads, &g_cuda.bufDfsOrder, &g_cuda.bufTreeState, &dLo, &dHi, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeTopDownFlattenRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+        for (int d = 3; d < dTail; ++d) {
+            int cnt = stPtr->levelCount[d];
+            if (cnt <= 0) continue;
+            int lvl = d;
+            unsigned grid = ((unsigned)cnt + 63u) / 64u;
+            void* p[9] = { &g_cuda.bufBodyPos4, &g_cuda.bufBodyType, &g_cuda.bufTreeCells, &g_cuda.bufNodes, &g_cuda.bufQuads, &g_cuda.bufDfsOrder, &g_cuda.bufTreeState, &lvl, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeTopDownFlatten, grid, 1u, 1u, 64u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+        if (dTail <= maxDepth) {
+            int dLo = dTail, dHi = maxDepth;
+            void* p[10] = { &g_cuda.bufBodyPos4, &g_cuda.bufBodyType, &g_cuda.bufTreeCells, &g_cuda.bufNodes, &g_cuda.bufQuads, &g_cuda.bufDfsOrder, &g_cuda.bufTreeState, &dLo, &dHi, &quadArg };
+            if (g_cuda.cuLaunchKernel(g_cuda.kTreeTopDownFlattenRange, 1u, 1u, 1u, 256u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+        }
+    }
+
+    {
+        int kNodes = nNodes, kQuads = nQuads, kBodies = nBodies;
+        void* p[13] = {
+            &g_cuda.bufNodes, &kNodes, &g_cuda.bufQuads, &kQuads,
+            &g_cuda.bufDfsOrder, &g_cuda.bufBodyPos4, &g_cuda.bufBodyType,
+            &kBodies, &eps2_0, &eps2_1, &eps2_2, &quadArg, &g_cuda.bufOutAcc4
+        };
+        unsigned blk = g_cuda.blockSize ? g_cuda.blockSize : NB_CUDA_EMBEDDED_WG_SIZE;
+        unsigned grid = ((unsigned)nBodies + blk - 1u) / blk;
+        if (g_cuda.cuLaunchKernel(g_cuda.func, grid, 1u, 1u, blk, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+    }
+
+    {
+        int kBodies = nBodies;
+        int doLfArg = doLeapfrogVel ? 1 : 0;
+        void* p[14] = {
+            &g_cuda.bufBodyPos4, &g_cuda.bufBodyVel4, &g_cuda.bufOutAcc4,
+            &g_cuda.bufPotParams, &g_cuda.bufTreeState, &kBodies,
+            &lmcX, &lmcY, &lmcZ, &doLfArg, &dt, &acc_i1_x, &acc_i1_y, &acc_i1_z
+        };
+        unsigned grid = ((unsigned)nBodies + 63u) / 64u;
+        if (g_cuda.cuLaunchKernel(g_cuda.kExtAndLmcAdd, grid, 1u, 1u, 64u, 1u, 1u, 0u, g_cuda.stream, p, NULL) != CUDA_SUCCESS) return -1;
+    }
+
+#if defined(_WIN32)
+    if (g_cuda.cuStreamQuery) {
+        (void)g_cuda.cuStreamQuery(g_cuda.stream);
+    }
+#endif
+    return 0;
+}
+
 int nbOclPhase2Init(const char* phase2KernelSrc)
 {
     (void)phase2KernelSrc;
-    if (!g_ocl.ready || g_cuda.ready || !g_ocl.program) {
+    if (!g_ocl.ready) {
+        return -1;
+    }
+    if (g_cuda.ready) {
+        return cudaPhase2Init();
+    }
+    if (!g_ocl.program) {
         return -1;
     }
     if (g_ocl.p2Ready) {
@@ -4219,7 +4704,8 @@ p2_fail:
 
 int nbOclPhase2IsReady(void)
 {
-    return (g_ocl.ready && !g_cuda.ready && g_ocl.p2Ready) ? 1 : 0;
+    if (!g_ocl.ready) return 0;
+    return g_cuda.ready ? g_cuda.p2Ready : g_ocl.p2Ready;
 }
 
 int nbOclPhase2UploadState(
@@ -4233,6 +4719,9 @@ int nbOclPhase2UploadState(
 {
     if (!nbOclPhase2IsReady() || nBodies <= 0 || !bodyPos4 || !bodyVel4 || !bodyType || !potParams) {
         return -1;
+    }
+    if (g_cuda.ready) {
+        return cudaPhase2UploadState(bodyPos4, bodyVel4, outAcc4, bodyType, nBodies, potParams, initialRsize);
     }
 
     const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
@@ -4291,6 +4780,10 @@ int nbOclPhase2DownloadState(
     if (!nbOclPhase2IsReady() || nBodies <= 0) {
         return -1;
     }
+    if (g_cuda.ready) {
+        return cudaPhase2DownloadState(nBodies, bodyPos4, bodyVel4, outAcc4,
+                                       outRsize, outIncest, outCrlibmFallback);
+    }
     const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
     GpuTreeStateHost st;
     memset(&st, 0, sizeof(st));
@@ -4323,6 +4816,9 @@ int nbOclPhase2LeapfrogPosVel(
     double acc_i_x, double acc_i_y, double acc_i_z)
 {
     if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+    if (g_cuda.ready) {
+        return cudaPhase2LeapfrogPosVel(nBodies, dt, acc_i_x, acc_i_y, acc_i_z);
+    }
     cl_kernel k = g_ocl.kLeapfrogPosVel;
     cl_int nArg = (cl_int)nBodies;
     cl_int err = CL_SUCCESS;
@@ -4348,6 +4844,9 @@ int nbOclPhase2LeapfrogVel(
     double acc_i1_x, double acc_i1_y, double acc_i1_z)
 {
     if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+    if (g_cuda.ready) {
+        return cudaPhase2LeapfrogVel(nBodies, dt, acc_i1_x, acc_i1_y, acc_i1_z);
+    }
     cl_kernel k = g_ocl.kLeapfrogVel;
     cl_int nArg = (cl_int)nBodies;
     cl_int err = CL_SUCCESS;
@@ -4451,6 +4950,12 @@ int nbOclPhase2GravStep(
     int*   outStructErr)
 {
     if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+    if (g_cuda.ready) {
+        return cudaPhase2GravStep(nBodies, eps2_0, eps2_1, eps2_2, useQuad, criterion, theta,
+                                  realEpsilon, lmcX, lmcY, lmcZ, doLeapfrogVel, dt,
+                                  acc_i1_x, acc_i1_y, acc_i1_z,
+                                  outIncest, outCrlibmFallback, outStructErr);
+    }
 
     const size_t wg = 64u;
     const size_t wg256 = 256u;
