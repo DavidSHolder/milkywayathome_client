@@ -638,15 +638,17 @@ void nbTreeBBoxInit(
     if (lid == 0) {
         double rs = state->rsize;
         const double limit = 2.0 * lmax[0];
-        while (rs < limit) {
+        int bboxIters = 0;
+        while (rs < limit && bboxIters < 64) {
             rs = rs * 2.0;
+            ++bboxIters;
         }
         state->rsize = rs;
         state->nTotalCells = 1;
         state->nActiveRoot = 0;
         state->maxDepth = 0;
         /* status[0] (incest) and status[1] (crlibmFallback) are sticky until host clears them */
-        state->status[2] = 0;
+        state->status[2] = (!(limit == limit) || rs < limit) ? 1 : 0;
         state->status[3] = 0;
         for (int d = 0; d < NB_GPU_MAX_LEVELS; ++d) {
             state->levelStart[d] = 0;
