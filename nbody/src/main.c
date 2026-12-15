@@ -635,6 +635,9 @@ int main(int argc, const char* argv[])
         nbPrintVersion(TRUE, FALSE);
     }
 
+    fprintf(stderr, "[nbody_build] r4 (v%u.%02u unified-gpu, commit %.8s)\n",
+            NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
+
     nbSetDefaultFlags(&nbf);
     if (nbSetNumThreads(nbf.numThreads))
     {
