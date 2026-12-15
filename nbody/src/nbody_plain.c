@@ -426,6 +426,13 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
 //    mw_printf("LMC velocity: [%.15f,%.15f,%.15f]\n",X(st->LMCvel[0]),Y(st->LMCvel[0]),Z(st->LMCvel[0]));
 
     st->step++;
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    /* If an overflow CPU task was just promoted onto GPU during nbGravMap, upgrade it into GPU Phase 2 now. */
+    if (!nbStatusIsFatal(rc))
+    {
+        (void) nbGpuPhase2TryPromote(ctx, st);
+    }
+#endif
     #ifdef NBODY_BLENDER_OUTPUT
         blenderPrintBodies(st, ctx);
         printf("Frame: %d\n", (int)(st->step));

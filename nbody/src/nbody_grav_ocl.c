@@ -39,9 +39,9 @@ void nbOclShutdown(void) {}
 void nbOclUnpinHostPtr(const void* ptr) { (void)ptr; }
 int  nbOclPhase2Init(const char* s) { (void)s; return -1; }
 int  nbOclPhase2IsReady(void) { return 0; }
-int  nbOclPhase2UploadState(const double* a, const double* b, const int* c, int d,
+int  nbOclPhase2UploadState(const double* a, const double* b, const double* c0, const int* c, int d,
                             const double* e, int f, const NbGpuPotParams* g, double h)
-{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return -1; }
+{ (void)a;(void)b;(void)c0;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return -1; }
 int  nbOclPhase2DownloadState(int a, double* b, double* c, double* d, double* e, int* f, int* g)
 { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return -1; }
 int  nbOclPhase2LeapfrogPosVel(int a, double b, double c, double d, double e)
@@ -4156,6 +4156,7 @@ int nbOclPhase2IsReady(void)
 int nbOclPhase2UploadState(
     const double*         bodyPos4,
     const double*         bodyVel4,
+    const double*         outAcc4,
     const int*            bodyEps2Idx,
     int                   nBodies,
     const double*         eps2Matrix,
@@ -4197,6 +4198,10 @@ int nbOclPhase2UploadState(
     if (err != CL_SUCCESS) return -1;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyVel4, CL_FALSE, 0, pos4Bytes, bodyVel4, 0, NULL, NULL);
     if (err != CL_SUCCESS) return -1;
+    if (outAcc4) {
+        err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufOutAcc4, CL_FALSE, 0, pos4Bytes, outAcc4, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyType, CL_FALSE, 0, typeBytes, bodyEps2Idx, 0, NULL, NULL);
     if (err != CL_SUCCESS) return -1;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufEps2,     CL_FALSE, 0, eps2Bytes, eps2Matrix, 0, NULL, NULL);

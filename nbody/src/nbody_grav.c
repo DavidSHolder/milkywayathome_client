@@ -3124,6 +3124,13 @@ int nbGpuPhase2IsActive(void)
     return g_nbGpuPhase2Active;
 }
 
+int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st)
+{
+    if (g_nbGpuPhase2Active || !nbOclIsReady())
+        return 0;
+    return nbGpuPhase2TryBegin(ctx, st);
+}
+
 int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
 {
     if (g_nbGpuPhase2Active)
@@ -3159,9 +3166,11 @@ int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
         return 0;
 
     double* pos4 = g_oclHostStage.bodyPos4;
-    double* vel4 = g_oclHostStage.outAcc4; /* reuse staging buffer for initial vel4 upload */
+    double* vel4 = (double*) g_oclHostStage.extAccBuf; /* mwvector is 4 doubles */
+    double* acc4 = (st->step > 0) ? g_oclHostStage.outAcc4 : NULL;
     int*    beps = g_oclHostStage.bodyEps2Idx;
     const Body* bodies = st->bodytab;
+    const mwvector* accels = st->acctab;
 
     for (int i = 0; i < nbody; ++i)
     {
@@ -3175,10 +3184,17 @@ int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
         vel4[4 * i + 1] = Y(v);
         vel4[4 * i + 2] = Z(v);
         vel4[4 * i + 3] = 0.0;
+        if (acc4)
+        {
+            acc4[4 * i + 0] = X(accels[i]);
+            acc4[4 * i + 1] = Y(accels[i]);
+            acc4[4 * i + 2] = Z(accels[i]);
+            acc4[4 * i + 3] = 1.0;
+        }
         beps[i] = bodies[i].eps2Index;
     }
 
-    if (nbOclPhase2UploadState(pos4, vel4, beps, nbody,
+    if (nbOclPhase2UploadState(pos4, vel4, acc4, beps, nbody,
                                (const double*) ctx->eps2, (int) ctx->eps2_size,
                                &potParams, (double) st->tree.rsize) != 0)
     {

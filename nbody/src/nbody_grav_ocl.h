@@ -148,6 +148,7 @@ int  nbOclPhase2IsReady(void);
 int  nbOclPhase2UploadState(
     const double*         bodyPos4,
     const double*         bodyVel4,
+    const double*         outAcc4,
     const int*            bodyEps2Idx,
     int                   nBodies,
     const double*         eps2Matrix,
