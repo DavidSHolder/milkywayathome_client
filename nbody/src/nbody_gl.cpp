@@ -230,6 +230,7 @@ private:
     bool needsUpdate;
     bool paused;
     int eventPollPeriod;
+    char wuName[256];
 
     void loadShaders();
     void createBuffers();
@@ -442,7 +443,7 @@ static void errorHandler(int errorCode, const char* msg)
     fprintf(stderr, "GLFW error (%d): %s\n", errorCode, msg);
 }
 
-static void resizeHandler(GLFWwindow* window, int w, int h)
+static void nbglUpdateTextProjection(int w, int h)
 {
     if (w <= 0 || h <= 0)
     {
@@ -457,12 +458,52 @@ static void resizeHandler(GLFWwindow* window, int w, int h)
     const float fontHeight = 12.0f; // FIXME: hardcoded font height
     textCameraToClipMatrix = glm::ortho(0.0f, wf, -hf, 0.0f);
     textCameraToClipMatrix = glm::translate(textCameraToClipMatrix, glm::vec3(0.0f, -fontHeight, 0.0f));
-
     glViewport(0, 0, (GLsizei) w, (GLsizei) h);
+}
 
+static glm::mat4 nbglLoadingGalaxyMatrix(int tick)
+{
+    glm::mat4 m(1.0f);
+    m = glm::translate(m, glm::vec3(0.0f, 0.0f, -45.0f));
+    m = glm::rotate(m, -38.0f, glm::vec3(1.0f, 0.0f, 0.0f));
+    m = glm::rotate(m, (float) tick * 0.45f, glm::vec3(0.0f, 0.0f, 1.0f));
+    return m;
+}
 
-    globalGraphicsContext->display();
-    glfwSwapBuffers(window);
+static void loadingResizeHandler(GLFWwindow* window, int w, int h)
+{
+    (void) window;
+    nbglUpdateTextProjection(w, h);
+}
+
+static void loadingKeyHandler(GLFWwindow* window, int key, int scancode, int action)
+{
+    (void) scancode;
+    if (action == GLFW_PRESS && (key == GLFW_KEY_ESCAPE || key == GLFW_KEY_Q))
+    {
+        glfwSetWindowShouldClose(window, GL_TRUE);
+    }
+}
+
+static void resizeHandler(GLFWwindow* window, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+    {
+        return;
+    }
+
+    float wf = (float) w;
+    float hf = (float) h;
+    float aspectRatio = wf / hf;
+    cameraToClipMatrix = glm::perspective(90.0f, aspectRatio, zNearView, zFarView);
+
+    nbglUpdateTextProjection(w, h);
+
+    if (globalGraphicsContext)
+    {
+        globalGraphicsContext->display();
+        glfwSwapBuffers(window);
+    }
 }
 
 static void closeHandler(GLFWwindow* window)
@@ -783,13 +824,20 @@ static void nbglSetHandlers(GLFWwindow* window)
 bool NBodyGraphics::waitForSceneData()
 {
     int ownerPID = OPA_load_int(&this->scene->ownerPID);
-
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glfwSwapBuffers(this->window);
+    int tick = 0;
 
     while (!this->readSceneData())
     {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClearDepth(1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (this->galaxyModel)
+        {
+            this->galaxyModel->draw(nbglLoadingGalaxyMatrix(tick));
+        }
+        this->text.drawLoadingText(this->wuName, (tick / 15) & 3,
+                                   "Simulation starting, waiting for first timestep");
+        glfwSwapBuffers(this->window);
         glfwPollEvents();
 
         if (glfwWindowShouldClose(this->window))
@@ -811,7 +859,8 @@ bool NBodyGraphics::waitForSceneData()
             return true;
         }
 
-        mwMilliSleep(10);
+        ++tick;
+        mwMilliSleep(25);
     }
 
     return false;
@@ -843,6 +892,7 @@ NBodyGraphics::NBodyGraphics(scene_t* scene_, GLFWwindow* window_, const VisArgs
       paused(false),
       eventPollPeriod(glm::clamp(args->eventPollPeriod, 0, MAX_EVENT_POLL_PERIOD))
 {
+    snprintf(this->wuName, sizeof(this->wuName), "%s", args->wuName);
     this->loadShaders();
     this->createBuffers();
     this->prepareVAOs();
@@ -1242,7 +1292,7 @@ void NBodyGraphics::loadColors()
 
 void NBodyGraphics::prepareContext()
 {
-    this->text.prepareConstantText(this->scene);
+    this->text.prepareConstantText(this->scene, this->wuName);
 
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClearDepth(1.0);
@@ -1508,7 +1558,13 @@ static void nbglRequestGLVersion()
 
 static GLFWwindow* nbglPrepareWindow(const VisArgs* args)
 {
+    char titleBuf[320];
     const char* title = "Milkyway@Home N-body";
+    if (args->wuName[0] != '\0')
+    {
+        snprintf(titleBuf, sizeof(titleBuf), "Milkyway@Home N-body - %s", args->wuName);
+        title = titleBuf;
+    }
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
     if (!monitor)
     {
@@ -1580,9 +1636,11 @@ static bool nbglInitGL3W()
 
 #endif /* USE_GL3W */
 
-int nbglRunGraphics(scene_t* scene, const VisArgs* args)
+int nbglRunGraphicsWithConnect(scene_t* initialScene, const VisArgs* args, NBGLConnectSceneFn connectFn)
 {
-    if (!scene)
+    scene_t* scene = initialScene;
+
+    if (!scene && !connectFn)
     {
         mw_printf("No scene to display\n");
         return 1;
@@ -1599,6 +1657,7 @@ int nbglRunGraphics(scene_t* scene, const VisArgs* args)
     GLFWwindow* window = nbglPrepareWindow(args);
     if (!window)
     {
+        glfwTerminate();
         return 1;
     }
 
@@ -1608,11 +1667,90 @@ int nbglRunGraphics(scene_t* scene, const VisArgs* args)
 
     if (nbglInitGL3W())
     {
+        glfwTerminate();
         return 1;
     }
 
     srand((unsigned int) time(NULL));
     nbglPrintGLVersion();
+
+    {
+        int initW = 0, initH = 0;
+        glfwGetWindowSize(window, &initW, &initH);
+        nbglUpdateTextProjection(initW, initH);
+    }
+    glEnable(GL_MULTISAMPLE);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthRange(0.0f, 1.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    if (!scene && connectFn)
+    {
+        glfwSetWindowSizeCallback(window, loadingResizeHandler);
+        glfwSetKeyCallback(window, loadingKeyHandler);
+
+        try
+        {
+            NBodyText loadingText(&robotoRegular12);
+            GalaxyModel loadingGalaxy;
+            int tick = 0;
+            int fatalError = 0;
+
+            while (!scene)
+            {
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClearDepth(1.0);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                loadingGalaxy.draw(nbglLoadingGalaxyMatrix(tick));
+                loadingText.drawLoadingText(args->wuName, (tick / 12) & 3,
+                                            "Initializing simulation (waiting for task setup)");
+                glfwSwapBuffers(window);
+                glfwPollEvents();
+
+                if (glfwWindowShouldClose(window))
+                {
+                    mw_printf("Graphics window closed during loading screen\n");
+                    glfwTerminate();
+                    return 0;
+                }
+
+                if (mw_status_quit_request() || mw_status_abort_request())
+                {
+                    mw_printf("BOINC requested quit during loading screen\n");
+                    glfwTerminate();
+                    return 0;
+                }
+
+                if ((tick % 5) == 0)
+                {
+                    scene = connectFn(args, &fatalError);
+                    if (fatalError)
+                    {
+                        glfwTerminate();
+                        return 1;
+                    }
+                }
+
+                if (!scene)
+                {
+                    ++tick;
+                    mwMilliSleep(30);
+                }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Exception during loading screen: " << e.what() << std::endl;
+            glfwTerminate();
+            return 1;
+        }
+    }
+
     nbglSetSceneSettings(scene, args);
 
     try
@@ -1642,4 +1780,9 @@ int nbglRunGraphics(scene_t* scene, const VisArgs* args)
     glfwTerminate();
 
     return 0;
+}
+
+int nbglRunGraphics(scene_t* scene, const VisArgs* args)
+{
+    return nbglRunGraphicsWithConnect(scene, args, NULL);
 }

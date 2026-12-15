@@ -111,8 +111,9 @@ private:
     void resetTextProgram();
 
 public:
-    void prepareConstantText(const scene_t* scene);
+    void prepareConstantText(const scene_t* scene, const char* wuName);
     void drawProgressText(const SceneData& sceneData);
+    void drawLoadingText(const char* wuName, int dotCount, const char* statusMsg);
     void drawHelpText();
 
     NBodyText(const texture_font_t* textFont);
