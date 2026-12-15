@@ -267,6 +267,68 @@ void NBodyText::drawProgressText(const SceneData& sceneData)
 }
 
 
+void NBodyText::drawLoadingText(const char* wuName, int dotCount, const char* statusMsg)
+{
+    wchar_t buf[768];
+    wchar_t wWu[256];
+    wchar_t wStatus[256];
+    const wchar_t* dots = L"...";
+
+    switch (dotCount & 3)
+    {
+        case 0: dots = L"";    break;
+        case 1: dots = L".";   break;
+        case 2: dots = L"..";  break;
+        default: dots = L"..."; break;
+    }
+
+    size_t j = 0;
+    if (wuName && wuName[0] != '\0')
+    {
+        for (; wuName[j] != '\0' && j + 1 < sizeof(wWu) / sizeof(wchar_t); ++j)
+        {
+            unsigned char c = (unsigned char) wuName[j];
+            wWu[j] = (c >= 32 && c < 127) ? (wchar_t) c : L'?';
+        }
+    }
+    wWu[j] = L'\0';
+
+    size_t k = 0;
+    const char* msg = (statusMsg && statusMsg[0] != '\0') ? statusMsg : "Initializing simulation";
+    for (; msg[k] != '\0' && k + 1 < sizeof(wStatus) / sizeof(wchar_t); ++k)
+    {
+        unsigned char c = (unsigned char) msg[k];
+        wStatus[k] = (c >= 32 && c < 127) ? (wchar_t) c : L'?';
+    }
+    wStatus[k] = L'\0';
+
+    if (wWu[0] != L'\0')
+    {
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                 L"Milkyway@Home N-body\n"
+                 L"WU: %ls\n\n"
+                 L"%ls%ls\n\n"
+                 L"Press Esc or Q to close\n",
+                 wWu, wStatus, dots);
+    }
+    else
+    {
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                 L"Milkyway@Home N-body\n\n"
+                 L"%ls%ls\n\n"
+                 L"Press Esc or Q to close\n",
+                 wStatus, dots);
+    }
+
+    TextPen pen(16.0f, -16.0f);
+    this->useTextProgram();
+    this->varText->clearText();
+    this->varText->addText(buf, pen);
+    this->varText->uploadText();
+    this->varText->drawTextItem();
+    this->resetTextProgram();
+}
+
 void NBodyText::drawHelpText()
 {
     this->useTextProgram();
@@ -352,24 +414,55 @@ void NBodyText::prepareHelpText()
     this->helpTextRightColumn->uploadText();
 }
 
-void NBodyText::prepareConstantText(const scene_t* scene)
+void NBodyText::prepareConstantText(const scene_t* scene, const char* wuName)
 {
     TextPen pen;
-    wchar_t buf[256];
+    wchar_t buf[512];
+    wchar_t wWu[256];
+    size_t j = 0;
+
+    if (wuName && wuName[0] != '\0')
+    {
+        for (; wuName[j] != '\0' && j + 1 < sizeof(wWu) / sizeof(wchar_t); ++j)
+        {
+            unsigned char c = (unsigned char) wuName[j];
+            wWu[j] = (c >= 32 && c < 127) ? (wchar_t) c : L'?';
+        }
+    }
+    wWu[j] = L'\0';
 
     if (scene->staticScene)
     {
-        swprintf(buf, sizeof(buf) / sizeof(wchar_t),
-                 L"Static N-body scene (%d particles)\n",
-                 scene->nbody);
+        if (wWu[0] != L'\0')
+        {
+            swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                     L"Static N-body scene (%d particles)\nWU: %ls\n",
+                     scene->nbody, wWu);
+        }
+        else
+        {
+            swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                     L"Static N-body scene (%d particles)\n",
+                     scene->nbody);
+        }
     }
     else
     {
-        swprintf(buf, sizeof(buf) / sizeof(wchar_t),
-                 L"N-body simulation (%d particles)\n",
-                 scene->nbody);
+        if (wWu[0] != L'\0')
+        {
+            swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                     L"N-body simulation (%d particles)\nWU: %ls\n",
+                     scene->nbody, wWu);
+        }
+        else
+        {
+            swprintf(buf, sizeof(buf) / sizeof(wchar_t),
+                     L"N-body simulation (%d particles)\n",
+                     scene->nbody);
+        }
     }
 
+    this->constText->clearText();
     this->constText->addText(buf, pen);
     this->constText->uploadText();
 

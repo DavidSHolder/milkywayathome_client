@@ -827,6 +827,88 @@ static int nbglGetExclusiveSceneAccess(scene_t* scene)
 }
 
 static scene_t* g_scene = NULL;
+static int nbglInstallExitHandlers(void);
+
+static void nbglReadWuNameFromInitData(char* out, size_t outSize)
+{
+    FILE* f;
+    char line[1024];
+    const char* envName;
+
+    if (!out || outSize == 0)
+        return;
+    out[0] = '\0';
+
+    envName = getenv("NBODY_WU_NAME");
+    if (envName && envName[0] != '\0')
+    {
+        snprintf(out, outSize, "%s", envName);
+        return;
+    }
+
+    f = fopen("init_data.xml", "r");
+    if (!f)
+        return;
+
+    while (fgets(line, sizeof(line), f))
+    {
+        const char* start = strstr(line, "<wu_name>");
+        if (start)
+        {
+            const char* end;
+            size_t len;
+            start += 9; /* strlen("<wu_name>") */
+            end = strstr(start, "</wu_name>");
+            if (!end)
+                break;
+            while (start < end && (*start == ' ' || *start == '\t'))
+                ++start;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+                --end;
+            len = (size_t)(end - start);
+            if (len >= outSize)
+                len = outSize - 1;
+            memcpy(out, start, len);
+            out[len] = '\0';
+            break;
+        }
+    }
+
+    fclose(f);
+}
+
+static scene_t* nbglTryConnectOnce(const VisArgs* args, int* outFatalError)
+{
+    scene_t* scene = NULL;
+
+    if (outFatalError)
+        *outFatalError = 0;
+
+  #if USE_BOINC_SHMEM
+    scene = (scene_t*) mw_graphics_get_shmem(NBODY_BIN_NAME);
+  #else
+    scene = nbglConnectSharedScene(args->instanceId);
+  #endif
+
+    if (!scene)
+    {
+        return NULL;
+    }
+
+    if (nbglCheckConnectedVersion(scene) || nbglGetExclusiveSceneAccess(scene))
+    {
+        nbglUnmapScene(scene);
+        if (outFatalError)
+            *outFatalError = 1;
+        return NULL;
+    }
+
+    mw_report("Process %d acquired instance id %d\n", (int) getpid(), args->instanceId);
+
+    nbglInstallExitHandlers();
+    g_scene = scene;
+    return scene;
+}
 
 static void nbglCleanupAttached(void)
 {
@@ -920,25 +1002,19 @@ int main(int argc, const char* argv[])
         return 1;
     }
 
+    nbglReadWuNameFromInitData(flags.wuName, sizeof(flags.wuName));
+    if (flags.file && flags.wuName[0] == '\0')
+    {
+        const char* base = strrchr(flags.file, '/');
+        const char* b2 = strrchr(flags.file, '\\');
+        if (b2 && (!base || b2 > base))
+            base = b2;
+        snprintf(flags.wuName, sizeof(flags.wuName), "%s", base ? (base + 1) : flags.file);
+    }
+
     if (!flags.file)
     {
-        scene = nbglConnectSharedScene(flags.instanceId);
-        if (!scene)
-        {
-            freeVisArgs(&flags);
-            return 1;
-        }
-
-        if (nbglCheckConnectedVersion(scene) || nbglGetExclusiveSceneAccess(scene))
-        {
-            freeVisArgs(&flags);
-            return 1;
-        }
-
-        mw_report("Process %d acquired instance id %d\n", (int) getpid(), flags.instanceId);
-
-        nbglInstallExitHandlers();
-        g_scene = scene;
+        rc = nbglRunGraphicsWithConnect(NULL, &flags, nbglTryConnectOnce);
     }
     else
     {
@@ -948,9 +1024,8 @@ int main(int argc, const char* argv[])
             freeVisArgs(&flags);
             return 1;
         }
+        rc = nbglRunGraphics(scene, &flags);
     }
-
-    rc = nbglRunGraphics(scene, &flags);
 
     if (flags.file)
     {

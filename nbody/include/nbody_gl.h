@@ -73,11 +73,15 @@ typedef struct
     int pid;
     char* file;
     int instanceId;
+    char wuName[256];
 } VisArgs;
 
-#define EMPTY_VIS_ARGS { FALSE, FALSE, 0, 0, 0, 0, FALSE, FALSE, FALSE, 0.0f, 0.0f, 0.0f, FALSE, FALSE, FALSE, FALSE, FALSE, 0, NULL, -1 }
+#define EMPTY_VIS_ARGS { FALSE, FALSE, 0, 0, 0, 0, FALSE, FALSE, FALSE, 0.0f, 0.0f, 0.0f, FALSE, FALSE, FALSE, FALSE, FALSE, 0, NULL, -1, "" }
+
+typedef scene_t* (*NBGLConnectSceneFn)(const VisArgs* args, int* outFatalError);
 
 int nbglRunGraphics(scene_t* scene, const VisArgs* args);
+int nbglRunGraphicsWithConnect(scene_t* initialScene, const VisArgs* args, NBGLConnectSceneFn connectFn);
 
 #ifdef __cplusplus
 }
