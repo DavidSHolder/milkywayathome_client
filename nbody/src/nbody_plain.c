@@ -363,7 +363,20 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
         tLf = nbOclProfileNowMs();
 #endif
 
-    advancePosVel(st, st->nbody, dt, acc_i);   /* acc_i and acc_i1 are accelerations due to the shifting Milky Way */
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    if (nbGpuPhase2IsActive())
+    {
+        if (nbGpuPhase2LeapfrogPosVel(ctx, st, acc_i) != 0)
+        {
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            advancePosVel(st, st->nbody, dt, acc_i);
+        }
+    }
+    else
+#endif
+    {
+        advancePosVel(st, st->nbody, dt, acc_i);   /* acc_i and acc_i1 are accelerations due to the shifting Milky Way */
+    }
     if(ctx->LMC){
 	acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime), dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel, ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
         advancePosVel_LMC(st, dt, acc_LMC, acc_i);
@@ -372,16 +385,34 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     if (mw_unlikely(doProf))
         nbOclProfileAddLeapfrogMs(nbOclProfileNowMs() - tLf);
 #endif
-    //printf("LMC position: %f %f %f, LMC mass: %f, LMC scale: %f \n", X(st->LMCpos), Y(st->LMCpos), 
-    //       Z(st->LMCpos), ctx->LMCmass, ctx->LMCscale);
-    //mw_printf("LMC position: %f %f %f, LMC mass: %f, LMC scale: %f \n", X(st->LMCpos), Y(st->LMCpos), 
-    //       Z(st->LMCpos), ctx->LMCmass, ctx->LMCscale);
-    rc = nbGravMap(ctx, st);
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    if (nbGpuPhase2IsActive())
+    {
+        rc = nbGpuPhase2GravStep(ctx, st);
+    }
+    else
+#endif
+    {
+        rc = nbGravMap(ctx, st);
+    }
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (mw_unlikely(doProf))
         tLf = nbOclProfileNowMs();
 #endif
-    advanceVelocities(st, st->nbody, dt, acc_i1);
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    if (nbGpuPhase2IsActive())
+    {
+        if (nbGpuPhase2LeapfrogVel(ctx, st, acc_i1) != 0)
+        {
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            advanceVelocities(st, st->nbody, dt, acc_i1);
+        }
+    }
+    else
+#endif
+    {
+        advanceVelocities(st, st->nbody, dt, acc_i1);
+    }
     if(ctx->LMC){
 	acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime), dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel, ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
         advanceVelocities_LMC(st, dt, acc_LMC, acc_i1);
@@ -425,7 +456,18 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
     }
 
     NBodyStatus rc = NBODY_SUCCESS;
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    if (nbGpuPhase2TryBegin(ctx, st))
+    {
+        rc |= nbGpuPhase2GravStep(ctx, st);
+    }
+    else
+    {
+        rc |= nbGravMap(ctx, st); /* Calculate accelerations for 1st step this episode */
+    }
+#else
     rc |= nbGravMap(ctx, st); /* Calculate accelerations for 1st step this episode */
+#endif
     if (nbStatusIsFatal(rc))
         return rc;
 
@@ -482,20 +524,62 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
         
         if(curStep / Nstep >= ctx->BestLikeStart && ctx->useBestLike)
         {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+            if (nbGpuPhase2IsActive())
+                rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
+#endif
             get_likelihood(ctx, st, nbf);
         }
     
         if (nbStatusIsFatal(rc))   /* advance N-body system */
+        {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+            if (nbGpuPhase2IsActive())
+                (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+#endif
             return rc;
+        }
 
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        if (nbGpuPhase2IsActive() && nbTimeToCheckpoint(ctx, st))
+        {
+            rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
+            if (nbStatusIsFatal(rc))
+                return rc;
+        }
+#endif
         rc |= nbCheckpoint(ctx, st);
         if (nbStatusIsFatal(rc))
             return rc;
         /* We report the progress at step + 1. 0 is the original
            center of mass. */
         nbReportProgress(ctx, st);
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        if (nbGpuPhase2IsActive())
+        {
+            if (nbSceneHasAttachedViewer(st))
+            {
+                rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
+                nbUpdateDisplayedBodies(ctx, st);
+            }
+        }
+        else
+        {
+            nbUpdateDisplayedBodies(ctx, st);
+        }
+#else
         nbUpdateDisplayedBodies(ctx, st);
+#endif
     }
+
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    if (nbGpuPhase2IsActive())
+    {
+        rc |= nbGpuPhase2SyncToHost(ctx, st, 1);
+        if (nbStatusIsFatal(rc))
+            return rc;
+    }
+#endif
     
     #ifdef NBODY_BLENDER_OUTPUT
         blenderPrintMisc(st, ctx, startCmPos, perpendicularCmPos);

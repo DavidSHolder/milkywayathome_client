@@ -37,6 +37,21 @@ int nbOclRunGravity(const void* a, size_t b, size_t c, const void* d, size_t e, 
 { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o; return -1; }
 void nbOclShutdown(void) {}
 void nbOclUnpinHostPtr(const void* ptr) { (void)ptr; }
+int  nbOclPhase2Init(const char* s) { (void)s; return -1; }
+int  nbOclPhase2IsReady(void) { return 0; }
+int  nbOclPhase2UploadState(const double* a, const double* b, const int* c, int d,
+                            const double* e, int f, const NbGpuPotParams* g, double h)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return -1; }
+int  nbOclPhase2DownloadState(int a, double* b, double* c, double* d, double* e, int* f, int* g)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return -1; }
+int  nbOclPhase2LeapfrogPosVel(int a, double b, double c, double d, double e)
+{ (void)a;(void)b;(void)c;(void)d;(void)e; return -1; }
+int  nbOclPhase2LeapfrogVel(int a, double b, double c, double d, double e)
+{ (void)a;(void)b;(void)c;(void)d;(void)e; return -1; }
+int  nbOclPhase2GravStep(int a, int b, double c, int d, int e, double f, double g,
+                         double h, double i, double j, int* k, int* l, int* m)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m; return -1; }
+int  nbOclCheckPendingRelease(unsigned int step) { (void)step; return 0; }
 double nbOclNowMs(void)
 {
 #if defined(_WIN32)
@@ -400,6 +415,38 @@ typedef struct OclState {
     HANDLE           hiResTimer;
     int              hiResTimerTried;
 #endif
+
+    /* r5 Full GPU-Resident Phase 2 OpenCL state */
+    int              isAmd;
+    char             devName[256];
+    char             devVendor[128];
+    char             driverVersion[128];
+    int              p2Ready;
+    cl_program       p2Program;
+    cl_kernel        kLeapfrogPosVel;
+    cl_kernel        kLeapfrogVel;
+    cl_kernel        kExtAndLmcAdd;
+    cl_kernel        kTreeBBoxInit;
+    cl_kernel        kTreeLevelCount;
+    cl_kernel        kTreeLevelCreateCells;
+    cl_kernel        kTreeLevelCompact;
+    cl_kernel        kTreeBottomUpCofMQuad;
+    cl_kernel        kTreeTopDownFlatten;
+    cl_mem           bufBodyVel4;
+    size_t           capBodyVel4Bytes;
+    cl_mem           bufPotParams;
+    cl_mem           bufTreeCells;
+    size_t           capTreeCells;
+    cl_mem           bufTreeState;
+    cl_mem           bufCellOctCount;
+    cl_mem           bufCellOctLeaf;
+    cl_mem           bufCellOctChild;
+    cl_mem           bufActBodiesA;
+    cl_mem           bufActBodiesB;
+    cl_mem           bufActCellA;
+    cl_mem           bufActCellB;
+    cl_mem           bufBodyOct;
+    size_t           capActBodies;
 } OclState;
 
 static OclState g_ocl;
@@ -2681,17 +2728,41 @@ static void oclReleaseRuntimeOnly(void)
     }
 
     if (g_ocl.api.clReleaseMemObject) {
-        if (g_ocl.bufOutAcc4)  { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufOutAcc4); }
-        if (g_ocl.bufEps2)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufEps2); }
-        if (g_ocl.bufBodyType) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyType); }
-        if (g_ocl.bufBodyPos4) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyPos4); }
-        if (g_ocl.bufDfsOrder) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufDfsOrder); }
-        if (g_ocl.bufQuads)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufQuads); }
-        if (g_ocl.bufNodes)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufNodes); }
+        if (g_ocl.bufBodyOct)      { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyOct); }
+        if (g_ocl.bufActCellB)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActCellB); }
+        if (g_ocl.bufActCellA)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActCellA); }
+        if (g_ocl.bufActBodiesB)   { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActBodiesB); }
+        if (g_ocl.bufActBodiesA)   { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActBodiesA); }
+        if (g_ocl.bufCellOctChild) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctChild); }
+        if (g_ocl.bufCellOctLeaf)  { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctLeaf); }
+        if (g_ocl.bufCellOctCount) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctCount); }
+        if (g_ocl.bufTreeState)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufTreeState); }
+        if (g_ocl.bufTreeCells)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufTreeCells); }
+        if (g_ocl.bufPotParams)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufPotParams); }
+        if (g_ocl.bufBodyVel4)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyVel4); }
+        if (g_ocl.bufOutAcc4)      { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufOutAcc4); }
+        if (g_ocl.bufEps2)         { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufEps2); }
+        if (g_ocl.bufBodyType)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyType); }
+        if (g_ocl.bufBodyPos4)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyPos4); }
+        if (g_ocl.bufDfsOrder)     { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufDfsOrder); }
+        if (g_ocl.bufQuads)        { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufQuads); }
+        if (g_ocl.bufNodes)        { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufNodes); }
     }
 
-    if (g_ocl.kernel && g_ocl.api.clReleaseKernel) {
-        (void)g_ocl.api.clReleaseKernel(g_ocl.kernel);
+    if (g_ocl.api.clReleaseKernel) {
+        if (g_ocl.kTreeTopDownFlatten)   { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeTopDownFlatten); }
+        if (g_ocl.kTreeBottomUpCofMQuad) { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeBottomUpCofMQuad); }
+        if (g_ocl.kTreeLevelCompact)     { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeLevelCompact); }
+        if (g_ocl.kTreeLevelCreateCells) { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeLevelCreateCells); }
+        if (g_ocl.kTreeLevelCount)       { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeLevelCount); }
+        if (g_ocl.kTreeBBoxInit)         { (void)g_ocl.api.clReleaseKernel(g_ocl.kTreeBBoxInit); }
+        if (g_ocl.kExtAndLmcAdd)         { (void)g_ocl.api.clReleaseKernel(g_ocl.kExtAndLmcAdd); }
+        if (g_ocl.kLeapfrogVel)          { (void)g_ocl.api.clReleaseKernel(g_ocl.kLeapfrogVel); }
+        if (g_ocl.kLeapfrogPosVel)       { (void)g_ocl.api.clReleaseKernel(g_ocl.kLeapfrogPosVel); }
+        if (g_ocl.kernel)                { (void)g_ocl.api.clReleaseKernel(g_ocl.kernel); }
+    }
+    if (g_ocl.p2Program && g_ocl.api.clReleaseProgram) {
+        (void)g_ocl.api.clReleaseProgram(g_ocl.p2Program);
     }
     if (g_ocl.program && g_ocl.api.clReleaseProgram) {
         (void)g_ocl.api.clReleaseProgram(g_ocl.program);
@@ -3183,6 +3254,10 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     g_ocl.platform = chosen.platform;
     g_ocl.device = chosen.device;
     g_ocl.vendorId = chosen.vendorId;
+    g_ocl.isAmd = chosen.isAmd;
+    snprintf(g_ocl.devName, sizeof(g_ocl.devName), "%s", chosen.name);
+    snprintf(g_ocl.devVendor, sizeof(g_ocl.devVendor), "%s", chosen.vendor);
+    snprintf(g_ocl.driverVersion, sizeof(g_ocl.driverVersion), "%s", chosen.driverVersion);
 
     /* Portable EMA high-res sleep policy: auto enables on non-AMD (NVIDIA/Intel busy-spin). */
     {
@@ -3579,20 +3654,20 @@ int nbOclSubmitGravity(
     const size_t prevCapBodyType = g_ocl.capBodyTypeBytes;
     const size_t prevCapEps2     = g_ocl.capEps2Bytes;
     if (ensureBufferCapacity(&g_ocl.bufNodes, &g_ocl.capNodesBytes,
-                             nodesBytesTotal, CL_MEM_READ_ONLY, 1) != 0 ||
+                             nodesBytesTotal, CL_MEM_READ_WRITE, 1) != 0 ||
         ensureBufferCapacity(&g_ocl.bufQuads, &g_ocl.capQuadsBytes,
                              (useQuad && nQuads > 0) ? quadsBytesTotal : NB_OCL_MIN_BUF_BYTES,
-                             CL_MEM_READ_ONLY, 1) != 0 ||
+                             CL_MEM_READ_WRITE, 1) != 0 ||
         ensureBufferCapacity(&g_ocl.bufDfsOrder, &g_ocl.capDfsOrderBytes,
-                             dfsBytesTotal, CL_MEM_READ_ONLY, 0) != 0 ||
+                             dfsBytesTotal, CL_MEM_READ_WRITE, 0) != 0 ||
         ensureBufferCapacity(&g_ocl.bufBodyPos4, &g_ocl.capBodyPos4Bytes,
-                             pos4BytesTotal, CL_MEM_READ_ONLY, 0) != 0 ||
+                             pos4BytesTotal, CL_MEM_READ_WRITE, 0) != 0 ||
         ensureBufferCapacity(&g_ocl.bufBodyType, &g_ocl.capBodyTypeBytes,
                              typeBytesTotal, CL_MEM_READ_ONLY, 0) != 0 ||
         ensureBufferCapacity(&g_ocl.bufEps2, &g_ocl.capEps2Bytes,
                              eps2BytesTotal, CL_MEM_READ_ONLY, 0) != 0 ||
         ensureBufferCapacity(&g_ocl.bufOutAcc4, &g_ocl.capOutAcc4Bytes,
-                             acc4BytesTotal, CL_MEM_WRITE_ONLY, 0) != 0) {
+                             acc4BytesTotal, CL_MEM_READ_WRITE, 0) != 0) {
         return -1;
     }
     if (g_ocl.capBodyTypeBytes != prevCapBodyType) {
@@ -3896,6 +3971,592 @@ int nbOclRunGravity(
         return -1;
     }
     return nbOclCollectGravity(nBodies, outAcc4);
+}
+
+/* ============================================================================
+ * r5 Full GPU-Resident Phase 2 OpenCL Implementation (0.0 drift, 0 FP64 FMA)
+ * ============================================================================ */
+
+#define NB_GPU_MAX_LEVELS 64
+
+typedef struct GpuTreeStateHost {
+    double rsize;
+    int    nTotalCells;
+    int    nActiveRoot;
+    int    maxDepth;
+    int    pad0;
+    int    status[4];
+    int    levelStart[NB_GPU_MAX_LEVELS];
+    int    levelCount[NB_GPU_MAX_LEVELS];
+    int    nActive[NB_GPU_MAX_LEVELS];
+} GpuTreeStateHost;
+
+typedef char p2_host_pot_chk[(sizeof(NbGpuPotParams) == 192) ? 1 : -1];
+typedef char p2_host_state_chk[(sizeof(GpuTreeStateHost) == 808) ? 1 : -1];
+
+static size_t roundUpWg(size_t n, size_t wg)
+{
+    if (n == 0) return wg;
+    return ((n + wg - 1u) / wg) * wg;
+}
+
+static int ensureP2TreeCellBuffers(size_t neededCells)
+{
+    if (g_ocl.bufTreeCells && g_ocl.capTreeCells >= neededCells) {
+        return 0;
+    }
+    size_t newCap = neededCells;
+    if (g_ocl.capTreeCells > 0 && newCap < g_ocl.capTreeCells * 2u) {
+        newCap = g_ocl.capTreeCells * 2u;
+    }
+
+    if (g_ocl.bufTreeCells)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufTreeCells);    g_ocl.bufTreeCells = NULL; }
+    if (g_ocl.bufCellOctCount) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctCount); g_ocl.bufCellOctCount = NULL; }
+    if (g_ocl.bufCellOctLeaf)  { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctLeaf);  g_ocl.bufCellOctLeaf = NULL; }
+    if (g_ocl.bufCellOctChild) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufCellOctChild); g_ocl.bufCellOctChild = NULL; }
+    g_ocl.capTreeCells = 0;
+
+    cl_int err = CL_SUCCESS;
+    g_ocl.bufTreeCells    = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, newCap * 176u, NULL, &err);
+    if (!g_ocl.bufTreeCells || err != CL_SUCCESS) return -1;
+    g_ocl.bufCellOctCount = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, newCap * 8u * sizeof(int), NULL, &err);
+    if (!g_ocl.bufCellOctCount || err != CL_SUCCESS) return -1;
+    g_ocl.bufCellOctLeaf  = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, newCap * 8u * sizeof(int), NULL, &err);
+    if (!g_ocl.bufCellOctLeaf || err != CL_SUCCESS) return -1;
+    g_ocl.bufCellOctChild = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, newCap * 8u * sizeof(int), NULL, &err);
+    if (!g_ocl.bufCellOctChild || err != CL_SUCCESS) return -1;
+
+    g_ocl.capTreeCells = newCap;
+    return 0;
+}
+
+static int ensureP2BodyScratchBuffers(size_t nBodies)
+{
+    if (g_ocl.bufActBodiesA && g_ocl.capActBodies >= nBodies) {
+        return 0;
+    }
+    if (g_ocl.bufActBodiesA) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActBodiesA); g_ocl.bufActBodiesA = NULL; }
+    if (g_ocl.bufActBodiesB) { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActBodiesB); g_ocl.bufActBodiesB = NULL; }
+    if (g_ocl.bufActCellA)   { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActCellA);   g_ocl.bufActCellA = NULL; }
+    if (g_ocl.bufActCellB)   { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufActCellB);   g_ocl.bufActCellB = NULL; }
+    if (g_ocl.bufBodyOct)    { (void)g_ocl.api.clReleaseMemObject(g_ocl.bufBodyOct);    g_ocl.bufBodyOct = NULL; }
+    g_ocl.capActBodies = 0;
+
+    cl_int err = CL_SUCCESS;
+    const size_t minN = (nBodies > 64u) ? nBodies : 64u;
+    g_ocl.bufActBodiesA = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, minN * sizeof(int), NULL, &err);
+    if (!g_ocl.bufActBodiesA || err != CL_SUCCESS) return -1;
+    g_ocl.bufActBodiesB = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, minN * sizeof(int), NULL, &err);
+    if (!g_ocl.bufActBodiesB || err != CL_SUCCESS) return -1;
+    g_ocl.bufActCellA   = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, minN * sizeof(int), NULL, &err);
+    if (!g_ocl.bufActCellA || err != CL_SUCCESS) return -1;
+    g_ocl.bufActCellB   = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, minN * sizeof(int), NULL, &err);
+    if (!g_ocl.bufActCellB || err != CL_SUCCESS) return -1;
+    g_ocl.bufBodyOct    = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, minN * sizeof(unsigned char), NULL, &err);
+    if (!g_ocl.bufBodyOct || err != CL_SUCCESS) return -1;
+
+    g_ocl.capActBodies = minN;
+    return 0;
+}
+
+int nbOclPhase2Init(const char* phase2KernelSrc)
+{
+    if (!g_ocl.ready || g_cuda.ready || !phase2KernelSrc) {
+        return -1;
+    }
+    if (g_ocl.p2Ready) {
+        return 0;
+    }
+
+    OclGpuCandidate fakeCand;
+    memset(&fakeCand, 0, sizeof(fakeCand));
+    fakeCand.isAmd = g_ocl.isAmd;
+    snprintf(fakeCand.name, sizeof(fakeCand.name), "%s", g_ocl.devName);
+    snprintf(fakeCand.vendor, sizeof(fakeCand.vendor), "%s", g_ocl.devVendor);
+    snprintf(fakeCand.driverVersion, sizeof(fakeCand.driverVersion), "%s", g_ocl.driverVersion);
+
+    char cachePath[NB_OCL_PATH_MAX];
+    const int haveCachePath = (buildCacheFilePath(&fakeCand, phase2KernelSrc, 256u, 2, cachePath, sizeof(cachePath)) == 0);
+    int cacheHit = 0;
+
+    if (haveCachePath) {
+        g_ocl.p2Program = tryLoadCachedProgram(&g_ocl.api, g_ocl.context, g_ocl.device, cachePath);
+        if (g_ocl.p2Program != NULL) {
+            cacheHit = 1;
+        }
+    }
+
+    cl_int err = CL_SUCCESS;
+    if (!cacheHit) {
+        const char* srcPtrs[1] = { phase2KernelSrc };
+        const size_t srcLens[1] = { strlen(phase2KernelSrc) };
+        g_ocl.p2Program = g_ocl.api.clCreateProgramWithSource(g_ocl.context, 1u, srcPtrs, srcLens, &err);
+        if (!g_ocl.p2Program || err != CL_SUCCESS) {
+            fprintf(stderr, "[nbody_ocl] Phase2 clCreateProgramWithSource failed (%s, %d).\n",
+                    oclErrStr(err), (int)err);
+            return -1;
+        }
+        const char* buildOpts = g_ocl.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD;
+        err = g_ocl.api.clBuildProgram(g_ocl.p2Program, 1u, &g_ocl.device, buildOpts, NULL, NULL);
+        printBuildLogIfNeeded(&g_ocl.api, g_ocl.p2Program, g_ocl.device, err);
+        if (err != CL_SUCCESS) {
+            (void)g_ocl.api.clReleaseProgram(g_ocl.p2Program);
+            g_ocl.p2Program = NULL;
+            return -1;
+        }
+        if (haveCachePath) {
+            unsigned char* binBytes = NULL;
+            size_t binSize = 0;
+            if (extractProgramBinary(&g_ocl.api, g_ocl.p2Program, g_ocl.device, &binBytes, &binSize) == 0) {
+                saveBinaryAtomic(cachePath, binBytes, binSize);
+                free(binBytes);
+            }
+        }
+    }
+
+    g_ocl.kLeapfrogPosVel       = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbLeapfrogPosVel", &err);
+    if (!g_ocl.kLeapfrogPosVel || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kLeapfrogVel          = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbLeapfrogVel", &err);
+    if (!g_ocl.kLeapfrogVel || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kExtAndLmcAdd         = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbExtAndLmcAdd", &err);
+    if (!g_ocl.kExtAndLmcAdd || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeBBoxInit         = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeBBoxInit", &err);
+    if (!g_ocl.kTreeBBoxInit || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeLevelCount       = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeLevelCount", &err);
+    if (!g_ocl.kTreeLevelCount || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeLevelCreateCells = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeLevelCreateCells", &err);
+    if (!g_ocl.kTreeLevelCreateCells || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeLevelCompact     = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeLevelCompact", &err);
+    if (!g_ocl.kTreeLevelCompact || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeBottomUpCofMQuad = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeBottomUpCofMQuad", &err);
+    if (!g_ocl.kTreeBottomUpCofMQuad || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.kTreeTopDownFlatten   = g_ocl.api.clCreateKernel(g_ocl.p2Program, "nbTreeTopDownFlatten", &err);
+    if (!g_ocl.kTreeTopDownFlatten || err != CL_SUCCESS) goto p2_fail;
+
+    g_ocl.bufPotParams = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_ONLY, sizeof(NbGpuPotParams), NULL, &err);
+    if (!g_ocl.bufPotParams || err != CL_SUCCESS) goto p2_fail;
+    g_ocl.bufTreeState = g_ocl.api.clCreateBuffer(g_ocl.context, CL_MEM_READ_WRITE, sizeof(GpuTreeStateHost), NULL, &err);
+    if (!g_ocl.bufTreeState || err != CL_SUCCESS) goto p2_fail;
+
+    g_ocl.p2Ready = 1;
+    fprintf(stderr, "[nbody_ocl] Phase 2 GPU-resident kernels ready | Cache: %s\n",
+            cacheHit ? "HIT" : "MISS");
+    return 0;
+
+p2_fail:
+    fprintf(stderr, "[nbody_ocl] Phase 2 kernel/buffer init failed (%s, %d).\n", oclErrStr(err), (int)err);
+    return -1;
+}
+
+int nbOclPhase2IsReady(void)
+{
+    return (g_ocl.ready && !g_cuda.ready && g_ocl.p2Ready) ? 1 : 0;
+}
+
+int nbOclPhase2UploadState(
+    const double*         bodyPos4,
+    const double*         bodyVel4,
+    const int*            bodyEps2Idx,
+    int                   nBodies,
+    const double*         eps2Matrix,
+    int                   eps2Size,
+    const NbGpuPotParams* potParams,
+    double                initialRsize)
+{
+    if (!nbOclPhase2IsReady() || nBodies <= 0 || !bodyPos4 || !bodyVel4 || !bodyEps2Idx || !eps2Matrix || !potParams) {
+        return -1;
+    }
+
+    const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
+    const size_t typeBytes = (size_t)nBodies * sizeof(int);
+    const size_t dfsBytes  = (size_t)nBodies * sizeof(int);
+    const size_t eps2Bytes = (size_t)eps2Size * (size_t)eps2Size * sizeof(double);
+    const size_t initCells = (size_t)nBodies * 2u + 4096u;
+    const size_t initNodes = ((size_t)nBodies + initCells) * 64u;
+    const size_t initQuads = initCells * 48u;
+
+    if (ensureBufferCapacity(&g_ocl.bufBodyPos4, &g_ocl.capBodyPos4Bytes, pos4Bytes, CL_MEM_READ_WRITE, 0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufBodyVel4, &g_ocl.capBodyVel4Bytes, pos4Bytes, CL_MEM_READ_WRITE, 0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufOutAcc4,  &g_ocl.capOutAcc4Bytes,  pos4Bytes, CL_MEM_READ_WRITE, 0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufBodyType, &g_ocl.capBodyTypeBytes, typeBytes, CL_MEM_READ_ONLY,  0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufDfsOrder, &g_ocl.capDfsOrderBytes, dfsBytes,  CL_MEM_READ_WRITE, 0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufEps2,     &g_ocl.capEps2Bytes,     eps2Bytes, CL_MEM_READ_ONLY,  0) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufNodes,    &g_ocl.capNodesBytes,    initNodes, CL_MEM_READ_WRITE, 1) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufQuads,    &g_ocl.capQuadsBytes,    initQuads, CL_MEM_READ_WRITE, 1) != 0 ||
+        ensureP2TreeCellBuffers(initCells) != 0 ||
+        ensureP2BodyScratchBuffers((size_t)nBodies) != 0) {
+        return -1;
+    }
+
+    GpuTreeStateHost st;
+    memset(&st, 0, sizeof(st));
+    st.rsize = initialRsize;
+
+    cl_int err;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyPos4, CL_FALSE, 0, pos4Bytes, bodyPos4, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyVel4, CL_FALSE, 0, pos4Bytes, bodyVel4, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyType, CL_FALSE, 0, typeBytes, bodyEps2Idx, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufEps2,     CL_FALSE, 0, eps2Bytes, eps2Matrix, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufPotParams, CL_FALSE, 0, sizeof(NbGpuPotParams), potParams, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+    err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE,  0, sizeof(GpuTreeStateHost), &st, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+
+    g_ocl.bodyTypeUploadedBytes = typeBytes;
+    g_ocl.eps2UploadedBytes     = eps2Bytes;
+    return 0;
+}
+
+int nbOclPhase2DownloadState(
+    int     nBodies,
+    double* bodyPos4,
+    double* bodyVel4,
+    double* outAcc4,
+    double* outRsize,
+    int*    outIncest,
+    int*    outCrlibmFallback)
+{
+    if (!nbOclPhase2IsReady() || nBodies <= 0) {
+        return -1;
+    }
+    const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
+    GpuTreeStateHost st;
+    memset(&st, 0, sizeof(st));
+
+    cl_int err;
+    if (bodyPos4) {
+        err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufBodyPos4, CL_FALSE, 0, pos4Bytes, bodyPos4, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+    if (bodyVel4) {
+        err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufBodyVel4, CL_FALSE, 0, pos4Bytes, bodyVel4, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+    if (outAcc4) {
+        err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufOutAcc4, CL_FALSE, 0, pos4Bytes, outAcc4, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+    err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE, 0, sizeof(GpuTreeStateHost), &st, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return -1;
+
+    if (outRsize)          *outRsize          = st.rsize;
+    if (outIncest)         *outIncest         = st.status[0];
+    if (outCrlibmFallback) *outCrlibmFallback = st.status[1];
+    return 0;
+}
+
+int nbOclPhase2LeapfrogPosVel(
+    int    nBodies,
+    double dt,
+    double acc_i_x, double acc_i_y, double acc_i_z)
+{
+    if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+    cl_kernel k = g_ocl.kLeapfrogPosVel;
+    cl_int nArg = (cl_int)nBodies;
+    cl_int err = CL_SUCCESS;
+    err |= g_ocl.api.clSetKernelArg(k, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+    err |= g_ocl.api.clSetKernelArg(k, 1, sizeof(cl_mem), &g_ocl.bufBodyVel4);
+    err |= g_ocl.api.clSetKernelArg(k, 2, sizeof(cl_mem), &g_ocl.bufOutAcc4);
+    err |= g_ocl.api.clSetKernelArg(k, 3, sizeof(cl_int), &nArg);
+    err |= g_ocl.api.clSetKernelArg(k, 4, sizeof(double), &dt);
+    err |= g_ocl.api.clSetKernelArg(k, 5, sizeof(double), &acc_i_x);
+    err |= g_ocl.api.clSetKernelArg(k, 6, sizeof(double), &acc_i_y);
+    err |= g_ocl.api.clSetKernelArg(k, 7, sizeof(double), &acc_i_z);
+    if (err != CL_SUCCESS) return -1;
+
+    size_t localSz  = 64u;
+    size_t globalSz = roundUpWg((size_t)nBodies, localSz);
+    err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, k, 1u, NULL, &globalSz, &localSz, 0, NULL, NULL);
+    return (err == CL_SUCCESS) ? 0 : -1;
+}
+
+int nbOclPhase2LeapfrogVel(
+    int    nBodies,
+    double dt,
+    double acc_i1_x, double acc_i1_y, double acc_i1_z)
+{
+    if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+    cl_kernel k = g_ocl.kLeapfrogVel;
+    cl_int nArg = (cl_int)nBodies;
+    cl_int err = CL_SUCCESS;
+    err |= g_ocl.api.clSetKernelArg(k, 0, sizeof(cl_mem), &g_ocl.bufBodyVel4);
+    err |= g_ocl.api.clSetKernelArg(k, 1, sizeof(cl_mem), &g_ocl.bufOutAcc4);
+    err |= g_ocl.api.clSetKernelArg(k, 2, sizeof(cl_int), &nArg);
+    err |= g_ocl.api.clSetKernelArg(k, 3, sizeof(double), &dt);
+    err |= g_ocl.api.clSetKernelArg(k, 4, sizeof(double), &acc_i1_x);
+    err |= g_ocl.api.clSetKernelArg(k, 5, sizeof(double), &acc_i1_y);
+    err |= g_ocl.api.clSetKernelArg(k, 6, sizeof(double), &acc_i1_z);
+    if (err != CL_SUCCESS) return -1;
+
+    size_t localSz  = 64u;
+    size_t globalSz = roundUpWg((size_t)nBodies, localSz);
+    err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, k, 1u, NULL, &globalSz, &localSz, 0, NULL, NULL);
+    return (err == CL_SUCCESS) ? 0 : -1;
+}
+
+static int enqueueTreeLevelRange(int nBodies, int dStart, int dEnd, double realEpsilon)
+{
+    const cl_int capCellsArg = (cl_int)g_ocl.capTreeCells;
+    const size_t wg = 64u;
+    const size_t bodyGlobal = roundUpWg((size_t)nBodies, wg);
+
+    for (int d = dStart; d < dEnd && d < NB_GPU_MAX_LEVELS - 1; ++d) {
+        cl_mem actBIn  = (d & 1) ? g_ocl.bufActBodiesB : g_ocl.bufActBodiesA;
+        cl_mem actCIn  = (d & 1) ? g_ocl.bufActCellB   : g_ocl.bufActCellA;
+        cl_mem actBOut = (d & 1) ? g_ocl.bufActBodiesA : g_ocl.bufActBodiesB;
+        cl_mem actCOut = (d & 1) ? g_ocl.bufActCellA   : g_ocl.bufActCellB;
+        cl_int lvlArg  = (cl_int)d;
+        cl_int err     = CL_SUCCESS;
+
+        /* 1. Count bodies into (cell, oct) */
+        cl_kernel kc = g_ocl.kTreeLevelCount;
+        err |= g_ocl.api.clSetKernelArg(kc, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(kc, 1, sizeof(cl_mem), &g_ocl.bufTreeCells);
+        err |= g_ocl.api.clSetKernelArg(kc, 2, sizeof(cl_mem), &actBIn);
+        err |= g_ocl.api.clSetKernelArg(kc, 3, sizeof(cl_mem), &actCIn);
+        err |= g_ocl.api.clSetKernelArg(kc, 4, sizeof(cl_mem), &g_ocl.bufBodyOct);
+        err |= g_ocl.api.clSetKernelArg(kc, 5, sizeof(cl_mem), &g_ocl.bufCellOctCount);
+        err |= g_ocl.api.clSetKernelArg(kc, 6, sizeof(cl_mem), &g_ocl.bufCellOctLeaf);
+        err |= g_ocl.api.clSetKernelArg(kc, 7, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kc, 8, sizeof(cl_int), &lvlArg);
+        if (err != CL_SUCCESS) return -1;
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kc, 1u, NULL, &bodyGlobal, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+
+        /* 2. Create child cells for octants with count >= 2 */
+        cl_kernel kr = g_ocl.kTreeLevelCreateCells;
+        err  = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(kr, 0, sizeof(cl_mem), &g_ocl.bufTreeCells);
+        err |= g_ocl.api.clSetKernelArg(kr, 1, sizeof(cl_mem), &g_ocl.bufCellOctCount);
+        err |= g_ocl.api.clSetKernelArg(kr, 2, sizeof(cl_mem), &g_ocl.bufCellOctLeaf);
+        err |= g_ocl.api.clSetKernelArg(kr, 3, sizeof(cl_mem), &g_ocl.bufCellOctChild);
+        err |= g_ocl.api.clSetKernelArg(kr, 4, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kr, 5, sizeof(cl_int), &lvlArg);
+        err |= g_ocl.api.clSetKernelArg(kr, 6, sizeof(cl_int), &capCellsArg);
+        err |= g_ocl.api.clSetKernelArg(kr, 7, sizeof(double), &realEpsilon);
+        if (err != CL_SUCCESS) return -1;
+
+        size_t maxCellsAtLevel;
+        if (d == 0)      maxCellsAtLevel = 1u;
+        else if (d == 1) maxCellsAtLevel = 8u;
+        else if (d == 2) maxCellsAtLevel = 64u;
+        else if (d == 3) maxCellsAtLevel = 512u;
+        else             maxCellsAtLevel = (size_t)(nBodies / 2 + 64);
+        size_t cellGlobal = roundUpWg(maxCellsAtLevel, wg);
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kr, 1u, NULL, &cellGlobal, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+
+        /* 3. Compact active bodies into next level */
+        cl_kernel kp = g_ocl.kTreeLevelCompact;
+        err  = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(kp, 0, sizeof(cl_mem), &actBIn);
+        err |= g_ocl.api.clSetKernelArg(kp, 1, sizeof(cl_mem), &actCIn);
+        err |= g_ocl.api.clSetKernelArg(kp, 2, sizeof(cl_mem), &g_ocl.bufBodyOct);
+        err |= g_ocl.api.clSetKernelArg(kp, 3, sizeof(cl_mem), &g_ocl.bufCellOctChild);
+        err |= g_ocl.api.clSetKernelArg(kp, 4, sizeof(cl_mem), &actBOut);
+        err |= g_ocl.api.clSetKernelArg(kp, 5, sizeof(cl_mem), &actCOut);
+        err |= g_ocl.api.clSetKernelArg(kp, 6, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kp, 7, sizeof(cl_int), &lvlArg);
+        if (err != CL_SUCCESS) return -1;
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kp, 1u, NULL, &bodyGlobal, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+    return 0;
+}
+
+int nbOclPhase2GravStep(
+    int    nBodies,
+    int    eps2Size,
+    double eps2Min,
+    int    useQuad,
+    int    criterion,
+    double theta,
+    double realEpsilon,
+    double lmcX, double lmcY, double lmcZ,
+    int*   outIncest,
+    int*   outCrlibmFallback,
+    int*   outStructErr)
+{
+    if (!nbOclPhase2IsReady() || nBodies <= 0) return -1;
+
+    const size_t wg = 64u;
+    GpuTreeStateHost st;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        /* 1. Bounding box & root init (1 workgroup, 256 threads) */
+        cl_kernel kb = g_ocl.kTreeBBoxInit;
+        cl_int nArg = (cl_int)nBodies;
+        cl_int err = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(kb, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(kb, 1, sizeof(cl_mem), &g_ocl.bufTreeCells);
+        err |= g_ocl.api.clSetKernelArg(kb, 2, sizeof(cl_mem), &g_ocl.bufCellOctCount);
+        err |= g_ocl.api.clSetKernelArg(kb, 3, sizeof(cl_mem), &g_ocl.bufActBodiesA);
+        err |= g_ocl.api.clSetKernelArg(kb, 4, sizeof(cl_mem), &g_ocl.bufActCellA);
+        err |= g_ocl.api.clSetKernelArg(kb, 5, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kb, 6, sizeof(cl_int), &nArg);
+        if (err != CL_SUCCESS) return -1;
+        size_t bboxGlobal = 256u, bboxLocal = 256u;
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kb, 1u, NULL, &bboxGlobal, &bboxLocal, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+
+        /* 2. Batched top-down exact-midpoint partitioning (first 18 levels, 0 syncs) */
+        int curEnd = 18;
+        if (enqueueTreeLevelRange(nBodies, 0, curEnd, realEpsilon) != 0) return -1;
+
+        /* Single tiny 808-byte readback to check completion, exact level counts, and sticky flags */
+        err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE, 0, sizeof(st), &st, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+
+        while (st.status[2] == 0 && st.status[3] == 0 &&
+               curEnd < NB_GPU_MAX_LEVELS - 1 && st.nActive[curEnd] > 0) {
+            int nextEnd = curEnd + 4;
+            if (nextEnd > NB_GPU_MAX_LEVELS - 1) nextEnd = NB_GPU_MAX_LEVELS - 1;
+            if (enqueueTreeLevelRange(nBodies, curEnd, nextEnd, realEpsilon) != 0) return -1;
+            curEnd = nextEnd;
+            err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE, 0, sizeof(st), &st, 0, NULL, NULL);
+            if (err != CL_SUCCESS) return -1;
+        }
+
+        if (st.status[3] != 0 && attempt == 0) {
+            /* Cell buffer overflow: double capacity and retry cleanly */
+            if (ensureP2TreeCellBuffers(g_ocl.capTreeCells * 2u) != 0) return -1;
+            continue;
+        }
+        break;
+    }
+
+    if (outIncest)         *outIncest         = st.status[0];
+    if (outCrlibmFallback) *outCrlibmFallback = st.status[1];
+    if (outStructErr)      *outStructErr      = st.status[2];
+
+    if (st.status[2] != 0 || st.status[3] != 0) {
+        return 3; /* structure error or overflow */
+    }
+
+    const int nTotalCells = st.nTotalCells;
+    const int nNodes      = nTotalCells + st.nActiveRoot;
+    const int nQuads      = useQuad ? nTotalCells : 0;
+    const size_t nodesBytes = (size_t)nNodes * 64u;
+    const size_t quadsBytes = (useQuad && nQuads > 0) ? ((size_t)nQuads * 48u) : NB_OCL_MIN_BUF_BYTES;
+
+    if (ensureBufferCapacity(&g_ocl.bufNodes, &g_ocl.capNodesBytes, nodesBytes, CL_MEM_READ_WRITE, 1) != 0 ||
+        ensureBufferCapacity(&g_ocl.bufQuads, &g_ocl.capQuadsBytes, quadsBytes, CL_MEM_READ_WRITE, 1) != 0) {
+        return -1;
+    }
+
+    /* 3. Bottom-up exact 0..7 CofM + Quad + subtree sizes (0 syncs) */
+    cl_int critArg = (cl_int)criterion;
+    cl_int quadArg = useQuad ? 1 : 0;
+    for (int d = st.maxDepth; d >= 0; --d) {
+        if (st.levelCount[d] <= 0) continue;
+        cl_kernel kbu = g_ocl.kTreeBottomUpCofMQuad;
+        cl_int lvlArg = (cl_int)d;
+        cl_int err = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(kbu, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(kbu, 1, sizeof(cl_mem), &g_ocl.bufTreeCells);
+        err |= g_ocl.api.clSetKernelArg(kbu, 2, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kbu, 3, sizeof(cl_int), &lvlArg);
+        err |= g_ocl.api.clSetKernelArg(kbu, 4, sizeof(cl_int), &critArg);
+        err |= g_ocl.api.clSetKernelArg(kbu, 5, sizeof(double), &theta);
+        err |= g_ocl.api.clSetKernelArg(kbu, 6, sizeof(cl_int), &quadArg);
+        if (err != CL_SUCCESS) return -1;
+        size_t gSz = roundUpWg((size_t)st.levelCount[d], wg);
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kbu, 1u, NULL, &gSz, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+
+    /* 4. Top-down DFS flattening into FlatNode[], FlatQuad[], dfsBodyOrder[] (0 syncs) */
+    for (int d = 0; d <= st.maxDepth; ++d) {
+        if (st.levelCount[d] <= 0) continue;
+        cl_kernel kfl = g_ocl.kTreeTopDownFlatten;
+        cl_int lvlArg = (cl_int)d;
+        cl_int err = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(kfl, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(kfl, 1, sizeof(cl_mem), &g_ocl.bufBodyType);
+        err |= g_ocl.api.clSetKernelArg(kfl, 2, sizeof(cl_mem), &g_ocl.bufTreeCells);
+        err |= g_ocl.api.clSetKernelArg(kfl, 3, sizeof(cl_mem), &g_ocl.bufNodes);
+        err |= g_ocl.api.clSetKernelArg(kfl, 4, sizeof(cl_mem), &g_ocl.bufQuads);
+        err |= g_ocl.api.clSetKernelArg(kfl, 5, sizeof(cl_mem), &g_ocl.bufDfsOrder);
+        err |= g_ocl.api.clSetKernelArg(kfl, 6, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(kfl, 7, sizeof(cl_int), &lvlArg);
+        err |= g_ocl.api.clSetKernelArg(kfl, 8, sizeof(cl_int), &quadArg);
+        if (err != CL_SUCCESS) return -1;
+        size_t gSz = roundUpWg((size_t)st.levelCount[d], wg);
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, kfl, 1u, NULL, &gSz, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+
+    /* 5. Untouched nbGravity_flat kernel directly on GPU-resident tree & bodies (0 syncs) */
+    {
+        cl_int nNodesArg = (cl_int)nNodes;
+        cl_int nQuadsArg = (cl_int)nQuads;
+        cl_int nBodiesArg = (cl_int)nBodies;
+        cl_int eps2SzArg = (cl_int)eps2Size;
+        cl_int err = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  0, sizeof(cl_mem), &g_ocl.bufNodes);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  1, sizeof(cl_int), &nNodesArg);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  2, sizeof(cl_mem), &g_ocl.bufQuads);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  3, sizeof(cl_int), &nQuadsArg);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  4, sizeof(cl_mem), &g_ocl.bufDfsOrder);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  5, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  6, sizeof(cl_mem), &g_ocl.bufBodyType);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  7, sizeof(cl_int), &nBodiesArg);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  8, sizeof(cl_mem), &g_ocl.bufEps2);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel,  9, sizeof(cl_int), &eps2SzArg);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel, 10, sizeof(double), &eps2Min);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel, 11, sizeof(cl_int), &quadArg);
+        err |= g_ocl.api.clSetKernelArg(g_ocl.kernel, 12, sizeof(cl_mem), &g_ocl.bufOutAcc4);
+        if (err != CL_SUCCESS) return -1;
+
+        size_t localSz  = g_ocl.localSize;
+        size_t globalSz = roundUpWg((size_t)nBodies, localSz);
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, g_ocl.kernel, 1u, NULL, &globalSz, &localSz, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+
+    /* 6. External galactic potential + LMC + skipSelf incest check (0 syncs) */
+    {
+        cl_kernel ke = g_ocl.kExtAndLmcAdd;
+        cl_int nBodiesArg = (cl_int)nBodies;
+        cl_int err = CL_SUCCESS;
+        err |= g_ocl.api.clSetKernelArg(ke, 0, sizeof(cl_mem), &g_ocl.bufBodyPos4);
+        err |= g_ocl.api.clSetKernelArg(ke, 1, sizeof(cl_mem), &g_ocl.bufOutAcc4);
+        err |= g_ocl.api.clSetKernelArg(ke, 2, sizeof(cl_mem), &g_ocl.bufPotParams);
+        err |= g_ocl.api.clSetKernelArg(ke, 3, sizeof(cl_mem), &g_ocl.bufTreeState);
+        err |= g_ocl.api.clSetKernelArg(ke, 4, sizeof(cl_int), &nBodiesArg);
+        err |= g_ocl.api.clSetKernelArg(ke, 5, sizeof(double), &lmcX);
+        err |= g_ocl.api.clSetKernelArg(ke, 6, sizeof(double), &lmcY);
+        err |= g_ocl.api.clSetKernelArg(ke, 7, sizeof(double), &lmcZ);
+        if (err != CL_SUCCESS) return -1;
+
+        size_t globalSz = roundUpWg((size_t)nBodies, wg);
+        err = g_ocl.api.clEnqueueNDRangeKernel(g_ocl.queue, ke, 1u, NULL, &globalSz, &wg, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return -1;
+    }
+
+    (void)g_ocl.api.clFlush(g_ocl.queue);
+    return 0;
+}
+
+int nbOclCheckPendingRelease(unsigned int step)
+{
+    (void)step;
+    if (g_slot.manualMode || g_slot.noGpuOnHost || g_slot.heldDev < 0) {
+        return 0;
+    }
+    /* Peek at whether the next nbOclEnsureStepReady poll will release this GPU slot. */
+    const unsigned int nextIdx = g_slot.stepCalls;
+    if ((nextIdx & (NB_OCL_POLL_INTERVAL - 1u)) != 0u) {
+        return 0;
+    }
+    OclSlotConfig tmpCfg;
+    loadSlotConfig(&tmpCfg);
+    int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? tmpCfg.gpuSlots[g_slot.heldDev] : 0;
+    return (g_slot.heldSlot >= limit) ? 1 : 0;
 }
 
 void nbOclShutdown(void)

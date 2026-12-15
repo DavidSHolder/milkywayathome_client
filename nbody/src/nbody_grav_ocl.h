@@ -108,6 +108,82 @@ void nbOclShutdown(void);
 void nbOclUnpinHostPtr(const void* ptr);
 double nbOclNowMs(void);
 
+/* ============================================================================
+ * r5 Full GPU-Resident Phase 2 API (OpenCL; 0.0 drift, 0 user FP64 FMA)
+ * ============================================================================ */
+
+typedef struct NbGpuPotParams {
+    double disk1_a;
+    double disk1_b2;
+    double disk1_negM;
+    double disk2_a;
+    double disk2_b2;
+    double disk2_negM;
+    double halo_p0;
+    double halo_p1;
+    double halo_p2;
+    double halo_p3;
+    double halo_p4;
+    double halo_p5;
+    double halo_p6;
+    double halo_p7;
+    double sph_scale;
+    double sph_scale2;
+    double sph_negM;
+    double lmc_mass;
+    double lmc_scale;
+    double lmc_scale2Sq;
+    int    hasExt;
+    int    disk1Type;
+    int    disk2Type;
+    int    haloType;
+    int    sphType;
+    int    lmcType;
+    int    pad0;
+    int    pad1;
+} NbGpuPotParams;
+
+int  nbOclPhase2Init(const char* phase2KernelSrc);
+int  nbOclPhase2IsReady(void);
+int  nbOclPhase2UploadState(
+    const double*         bodyPos4,
+    const double*         bodyVel4,
+    const int*            bodyEps2Idx,
+    int                   nBodies,
+    const double*         eps2Matrix,
+    int                   eps2Size,
+    const NbGpuPotParams* potParams,
+    double                initialRsize);
+int  nbOclPhase2DownloadState(
+    int     nBodies,
+    double* bodyPos4,
+    double* bodyVel4,
+    double* outAcc4,
+    double* outRsize,
+    int*    outIncest,
+    int*    outCrlibmFallback);
+int  nbOclPhase2LeapfrogPosVel(
+    int    nBodies,
+    double dt,
+    double acc_i_x, double acc_i_y, double acc_i_z);
+int  nbOclPhase2LeapfrogVel(
+    int    nBodies,
+    double dt,
+    double acc_i1_x, double acc_i1_y, double acc_i1_z);
+int  nbOclPhase2GravStep(
+    int    nBodies,
+    int    eps2Size,
+    double eps2Min,
+    int    useQuad,
+    int    criterion,
+    double theta,
+    double realEpsilon,
+    double lmcX, double lmcY, double lmcZ,
+    int*   outIncest,
+    int*   outCrlibmFallback,
+    int*   outStructErr);
+int  nbOclCheckPendingRelease(unsigned int step);
+
 /* Returns static vtable binding for backend-agnostic callers. */
 const NbGpuBackend* nbOclGetBackend(void);
 

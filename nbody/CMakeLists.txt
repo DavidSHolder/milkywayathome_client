@@ -223,10 +223,23 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     DEPENDS "${NBODY_OCL_KERNEL_CL}" "${PROJECT_SOURCE_DIR}/cmake/EmbedOclKernel.cmake"
     COMMENT "Embedding nbody_grav_kernel.cl into nbody_grav_kernel_src.h"
     VERBATIM)
+  set(NBODY_OCL_PHASE2_CL  "${NBODY_SRC_DIR}/nbody_phase2_kernel.cl")
+  set(NBODY_OCL_PHASE2_HDR "${CMAKE_CURRENT_BINARY_DIR}/nbody_phase2_kernel_src.h")
+  add_custom_command(
+    OUTPUT "${NBODY_OCL_PHASE2_HDR}"
+    COMMAND ${CMAKE_COMMAND}
+            -DINPUT=${NBODY_OCL_PHASE2_CL}
+            -DOUTPUT=${NBODY_OCL_PHASE2_HDR}
+            -DVAR_NAME=g_nbOclPhase2KernelSrc
+            -DGUARD_NAME=NBODY_PHASE2_KERNEL_SRC_H
+            -P "${PROJECT_SOURCE_DIR}/cmake/EmbedOclKernel.cmake"
+    DEPENDS "${NBODY_OCL_PHASE2_CL}" "${PROJECT_SOURCE_DIR}/cmake/EmbedOclKernel.cmake"
+    COMMENT "Embedding nbody_phase2_kernel.cl into nbody_phase2_kernel_src.h"
+    VERBATIM)
   include_directories("${CMAKE_CURRENT_BINARY_DIR}")
   include_directories("${NBODY_SRC_DIR}")
   list(APPEND nbody_lib_src ${NBODY_SRC_DIR}/nbody_grav_ocl.c)
-  list(APPEND nbody_lib_headers ${NBODY_SRC_DIR}/nbody_grav_ocl.h "${NBODY_OCL_KERNEL_HDR}")
+  list(APPEND nbody_lib_headers ${NBODY_SRC_DIR}/nbody_grav_ocl.h "${NBODY_OCL_KERNEL_HDR}" "${NBODY_OCL_PHASE2_HDR}")
   if(NOT NBODY_DYNAMIC_OCL)
     add_definitions(-DNBODY_CPU_ONLY=1)
   endif()
