@@ -209,6 +209,8 @@ if(NBODY_OPENCL)
   list(APPEND nbody_lib_headers ${NBODY_INCLUDE_DIR}/nbody_cl.h)
 endif()
 
+option(NBODY_DYNAMIC_OCL "Enable dynamic CUDA/OpenCL GPU gravity offload" ON)
+
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(NBODY_OCL_KERNEL_CL  "${NBODY_SRC_DIR}/nbody_grav_kernel.cl")
   set(NBODY_OCL_KERNEL_HDR "${CMAKE_CURRENT_BINARY_DIR}/nbody_grav_kernel_src.h")
@@ -225,6 +227,9 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   include_directories("${NBODY_SRC_DIR}")
   list(APPEND nbody_lib_src ${NBODY_SRC_DIR}/nbody_grav_ocl.c)
   list(APPEND nbody_lib_headers ${NBODY_SRC_DIR}/nbody_grav_ocl.h "${NBODY_OCL_KERNEL_HDR}")
+  if(NOT NBODY_DYNAMIC_OCL)
+    add_definitions(-DNBODY_CPU_ONLY=1)
+  endif()
 endif()
 
 

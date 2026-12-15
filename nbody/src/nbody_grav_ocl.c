@@ -15,6 +15,44 @@
 #endif
 
 #include "nbody_grav_ocl.h"
+
+#ifdef NBODY_CPU_ONLY
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+int nbOclInit(const char* kernelSource) { (void)kernelSource; return -1; }
+int nbOclIsReady(void) { return 0; }
+int nbOclEnsureStepReady(const char* kernelSource, unsigned int step) { (void)kernelSource; (void)step; return 0; }
+int nbOclSubmitGravity(const void* a, size_t b, size_t c, const void* d, size_t e, size_t f,
+                       const int* g, const double* h, const int* i, int j,
+                       const double* k, int l, double m, int n)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n; return -1; }
+int nbOclCollectGravity(int nBodies, double* outAcc4) { (void)nBodies; (void)outAcc4; return -1; }
+int nbOclRunGravity(const void* a, size_t b, size_t c, const void* d, size_t e, size_t f,
+                    const int* g, const double* h, const int* i, int j,
+                    const double* k, int l, double m, int n, double* o)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o; return -1; }
+void nbOclShutdown(void) {}
+void nbOclUnpinHostPtr(const void* ptr) { (void)ptr; }
+double nbOclNowMs(void)
+{
+#if defined(_WIN32)
+    static double invFreq = 0.0;
+    LARGE_INTEGER cnt;
+    if (invFreq == 0.0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); invFreq = (f.QuadPart > 0) ? (1000.0 / (double)f.QuadPart) : 0.0; }
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * invFreq;
+#else
+    struct timespec ts;
+    return (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? ((double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6) : 0.0;
+#endif
+}
+static const NbGpuBackend g_nbCpuOnlyBackend = { "cpu", nbOclInit, nbOclIsReady, nbOclRunGravity, nbOclShutdown };
+const NbGpuBackend* nbOclGetBackend(void) { return &g_nbCpuOnlyBackend; }
+#else
 #include "nbody_grav_cuda_ptx.h"
 
 #if !defined(_WIN32) && !defined(__linux__)
@@ -3920,3 +3958,4 @@ const NbGpuBackend* nbOclGetBackend(void)
 {
     return &g_nbOclBackend;
 }
+#endif /* NBODY_CPU_ONLY */
