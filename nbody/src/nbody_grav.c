@@ -44,6 +44,7 @@
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
   #include "nbody_grav_ocl.h"
   #include "nbody_grav_kernel_src.h" /* CMake-generated header defining g_nbOclKernelSrc */
+  #include "nbody_phase2_kernel_src.h" /* CMake-generated header defining g_nbOclPhase2KernelSrc */
 #endif
 #ifdef _MSC_VER
   #include <malloc.h>
@@ -3010,4 +3011,380 @@ NBodyStatus nbGravMap(const NBodyCtx* ctx, NBodyState* st)
 
     return nbIncestStatusCheck(ctx, st); /* Check if incest occured during step */
 }
+
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+static int g_nbGpuPhase2Active = 0;
+
+static int nbGpuPhase2EnvEnabled(void)
+{
+    static int s_p2Env = -1;
+    if (mw_unlikely(s_p2Env < 0))
+    {
+        const char* env = getenv("NBODY_GPU_PHASE2");
+        s_p2Env = (env && env[0] == '0') ? 0 : 1;
+    }
+    return s_p2Env;
+}
+
+static int nbGpuPhase2PackPotParams(const NBodyCtx* ctx, NbGpuPotParams* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (ctx->potentialType == EXTERNAL_POTENTIAL_NONE)
+    {
+        out->hasExt = 0;
+        return 0;
+    }
+    if (ctx->potentialType != EXTERNAL_POTENTIAL_DEFAULT)
+        return -1;
+
+    const Potential* pot = &ctx->pot;
+    out->hasExt = 1;
+
+    if (pot->disk.type == MiyamotoNagaiDisk)
+    {
+        out->disk1Type  = 1;
+        out->disk1_a    = pot->disk.scaleLength;
+        out->disk1_b2   = pot->disk.scaleHeight * pot->disk.scaleHeight;
+        out->disk1_negM = -pot->disk.mass;
+    }
+    else if (pot->disk.type != NoDisk)
+    {
+        return -1;
+    }
+
+    if (pot->disk2.type == MiyamotoNagaiDisk)
+    {
+        out->disk2Type  = 1;
+        out->disk2_a    = pot->disk2.scaleLength;
+        out->disk2_b2   = pot->disk2.scaleHeight * pot->disk2.scaleHeight;
+        out->disk2_negM = -pot->disk2.mass;
+    }
+    else if (pot->disk2.type != NoDisk)
+    {
+        return -1;
+    }
+
+    if (pot->halo.type == LogarithmicHalo)
+    {
+        const double v0 = pot->halo.vhalo;
+        const double q  = pot->halo.flattenZ;
+        const double d  = pot->halo.scaleLength;
+        out->haloType = 1;
+        out->halo_p0  = d * d;
+        out->halo_p1  = q;
+        out->halo_p2  = q * q;
+        out->halo_p3  = (-2.0 * v0) * v0;
+    }
+    else if (pot->halo.type == NFWMassHalo || pot->halo.type == NFWHalo)
+    {
+        const double a = pot->halo.scaleLength;
+        const double M = (pot->halo.type == NFWMassHalo)
+            ? pot->halo.mass
+            : ((pot->halo.vhalo * pot->halo.vhalo) * a / 0.2162165954);
+        out->haloType = 2;
+        out->halo_p0  = a;
+        out->halo_p1  = -M;
+    }
+    else if (pot->halo.type == TriaxialHalo)
+    {
+        const double qzs      = pot->halo.flattenZ * pot->halo.flattenZ;
+        const double rhalosqr = pot->halo.scaleLength * pot->halo.scaleLength;
+        const double mvsqr    = -(pot->halo.vhalo * pot->halo.vhalo);
+        out->haloType = 3;
+        out->halo_p0  = qzs;
+        out->halo_p1  = rhalosqr;
+        out->halo_p2  = mvsqr;
+        out->halo_p3  = pot->halo.c1;
+        out->halo_p4  = pot->halo.c2;
+        out->halo_p5  = pot->halo.c3;
+        out->halo_p6  = 2.0 * pot->halo.c1;
+        out->halo_p7  = 2.0 * pot->halo.c2;
+    }
+    else if (pot->halo.type != NoHalo)
+    {
+        return -1;
+    }
+
+    if (pot->sphere[0].type == HernquistSpherical)
+    {
+        out->sphType   = 1;
+        out->sph_scale = pot->sphere[0].scale;
+        out->sph_negM  = -pot->sphere[0].mass;
+    }
+    else if (pot->sphere[0].type == PlummerSpherical)
+    {
+        out->sphType    = 2;
+        out->sph_scale  = pot->sphere[0].scale;
+        out->sph_scale2 = pot->sphere[0].scale * pot->sphere[0].scale;
+        out->sph_negM   = -pot->sphere[0].mass;
+    }
+    else if (pot->sphere[0].type != NoSpherical)
+    {
+        return -1;
+    }
+
+    if (ctx->LMC)
+    {
+        int lmcFn = (int) round(ctx->LMCfunction);
+        if (lmcFn != 1 && lmcFn != 2)
+            return -1;
+        out->lmcType      = lmcFn;
+        out->lmc_mass     = ctx->LMCmass;
+        out->lmc_scale    = ctx->LMCscale;
+        out->lmc_scale2Sq = ctx->LMCscale * ctx->LMCscale;
+    }
+    else
+    {
+        out->lmcType = 0;
+    }
+
+    return 0;
+}
+
+int nbGpuPhase2IsActive(void)
+{
+    return g_nbGpuPhase2Active;
+}
+
+int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
+{
+    if (g_nbGpuPhase2Active)
+        return 1;
+    if (!nbGpuPhase2EnvEnabled())
+        return 0;
+    if (nbOclVerifyEnabled())
+        return 0;
+    if (ctx->criterion != TreeCode && ctx->criterion != SW93 && ctx->criterion != BH86)
+        return 0;
+    if (st->nbody <= 0)
+        return 0;
+
+    NbGpuPotParams potParams;
+    if (nbGpuPhase2PackPotParams(ctx, &potParams) != 0)
+        return 0;
+
+    const int doProf = nbOclProfileEnabled();
+    const int wasReady = nbOclIsReady();
+    double t0 = (doProf && !wasReady) ? nbOclNowMs() : 0.0;
+
+    if (!nbOclEnsureStepReady(g_nbOclKernelSrc, st->step))
+        return 0;
+
+    if (nbOclPhase2Init(g_nbOclPhase2KernelSrc) != 0)
+        return 0;
+
+    if (mw_unlikely(doProf && !wasReady))
+        g_oclProf.initMs += (nbOclNowMs() - t0);
+
+    const int nbody = st->nbody;
+    if (nbEnsureOclHostStage(nbody) != 0)
+        return 0;
+
+    double* pos4  = g_oclHostStage.bodyPos4;
+    double* vel4  = (double*) g_oclHostStage.extAccBuf;
+    double* acc4  = (st->step > 0) ? g_oclHostStage.outAcc4 : NULL;
+    int*    btype = g_oclHostStage.bodyType;
+    const Body* bodies = st->bodytab;
+    const mwvector* accels = st->acctab;
+
+    for (int i = 0; i < nbody; ++i)
+    {
+        const mwvector p = Pos(&bodies[i]);
+        const mwvector v = Vel(&bodies[i]);
+        pos4[4 * i + 0] = X(p);
+        pos4[4 * i + 1] = Y(p);
+        pos4[4 * i + 2] = Z(p);
+        pos4[4 * i + 3] = Mass(&bodies[i]);
+        vel4[4 * i + 0] = X(v);
+        vel4[4 * i + 1] = Y(v);
+        vel4[4 * i + 2] = Z(v);
+        vel4[4 * i + 3] = 0.0;
+        if (acc4)
+        {
+            acc4[4 * i + 0] = X(accels[i]);
+            acc4[4 * i + 1] = Y(accels[i]);
+            acc4[4 * i + 2] = Z(accels[i]);
+            acc4[4 * i + 3] = 1.0;
+        }
+        btype[i] = (int) bodies[i].bodynode.type;
+    }
+
+    if (nbOclPhase2UploadState(pos4, vel4, acc4, btype, nbody,
+                               &potParams, (double) st->tree.rsize) != 0)
+    {
+        return 0;
+    }
+
+    g_nbGpuPhase2Active = 1;
+    return 1;
+}
+
+int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st)
+{
+    if (g_nbGpuPhase2Active || !nbOclIsReady())
+        return 0;
+    return nbGpuPhase2TryBegin(ctx, st);
+}
+
+NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate)
+{
+    if (!g_nbGpuPhase2Active)
+        return NBODY_SUCCESS;
+
+    const int nbody = st->nbody;
+    if (nbEnsureOclHostStage(nbody) != 0)
+    {
+        if (deactivate) g_nbGpuPhase2Active = 0;
+        return NBODY_ERROR;
+    }
+
+    double* pos4 = g_oclHostStage.bodyPos4;
+    double* acc4 = g_oclHostStage.outAcc4;
+    double* vel4 = (double*) g_oclHostStage.extAccBuf;
+    double  rsizeOut = (double) st->tree.rsize;
+    int     incest = 0;
+    int     crFallback = 0;
+
+    if (nbOclPhase2DownloadState(nbody, pos4, vel4, acc4, &rsizeOut, &incest, &crFallback) != 0)
+    {
+        if (deactivate) g_nbGpuPhase2Active = 0;
+        return NBODY_ERROR;
+    }
+
+    Body* bodies = st->bodytab;
+    mwvector* accels = st->acctab;
+    for (int i = 0; i < nbody; ++i)
+    {
+        X(Pos(&bodies[i])) = pos4[4 * i + 0];
+        Y(Pos(&bodies[i])) = pos4[4 * i + 1];
+        Z(Pos(&bodies[i])) = pos4[4 * i + 2];
+        X(Vel(&bodies[i])) = vel4[4 * i + 0];
+        Y(Vel(&bodies[i])) = vel4[4 * i + 1];
+        Z(Vel(&bodies[i])) = vel4[4 * i + 2];
+        X(accels[i])       = acc4[4 * i + 0];
+        Y(accels[i])       = acc4[4 * i + 1];
+        Z(accels[i])       = acc4[4 * i + 2];
+        W(accels[i])       = 0.0;
+    }
+    st->tree.rsize = (real) rsizeOut;
+
+    if (incest)
+    {
+        nbReportTreeIncest(ctx, st);
+    }
+    if (crFallback)
+    {
+        fprintf(stderr, "[nbody_ocl] Phase 2 crlibm halfway fallback flagged.\n");
+    }
+
+    if (deactivate)
+        g_nbGpuPhase2Active = 0;
+
+    return nbIncestStatusCheck(ctx, st);
+}
+
+int nbGpuPhase2LeapfrogPosVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i)
+{
+    if (!g_nbGpuPhase2Active)
+        return -1;
+    return nbOclPhase2LeapfrogPosVel(st->nbody, (double) ctx->timestep,
+                                     (double) X(acc_i), (double) Y(acc_i), (double) Z(acc_i));
+}
+
+int nbGpuPhase2LeapfrogVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1)
+{
+    if (!g_nbGpuPhase2Active)
+        return -1;
+    return nbOclPhase2LeapfrogVel(st->nbody, (double) ctx->timestep,
+                                  (double) X(acc_i1), (double) Y(acc_i1), (double) Z(acc_i1));
+}
+
+NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st)
+{
+    if (!g_nbGpuPhase2Active)
+        return nbGravMap(ctx, st);
+
+    if (nbOclCheckPendingRelease(st->step))
+    {
+        NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1);
+        if (nbStatusIsFatal(syncRc))
+            return syncRc;
+        (void) nbOclEnsureStepReady(g_nbOclKernelSrc, st->step);
+        return nbGravMap(ctx, st);
+    }
+
+    if (!nbOclEnsureStepReady(g_nbOclKernelSrc, st->step))
+    {
+        g_nbGpuPhase2Active = 0;
+        return nbGravMap(ctx, st);
+    }
+
+    const int doProf = nbOclProfileEnabled();
+    double t0 = 0.0;
+    if (mw_unlikely(doProf))
+    {
+        g_oclProf.gravCalls++;
+        t0 = nbOclNowMs();
+    }
+
+    int critCode = 0;
+    if (ctx->criterion == SW93)      critCode = 1;
+    else if (ctx->criterion == BH86) critCode = 2;
+
+    double lmcX = 0.0, lmcY = 0.0, lmcZ = 0.0;
+    if (ctx->LMC)
+    {
+        lmcX = (double) X(st->LMCpos);
+        lmcY = (double) Y(st->LMCpos);
+        lmcZ = (double) Z(st->LMCpos);
+    }
+
+    int incest = 0, crFallback = 0, structErr = 0;
+    int rc = nbOclPhase2GravStep(
+        st->nbody,
+        (double) ctx->eps2[0],
+        (double) ctx->eps2[1],
+        (double) ctx->eps2[2],
+        ctx->useQuad ? 1 : 0,
+        critCode,
+        (double) ctx->theta,
+        (double) REAL_EPSILON,
+        lmcX, lmcY, lmcZ,
+        &incest, &crFallback, &structErr);
+
+    if (mw_unlikely(doProf))
+    {
+        g_oclProf.oclCollectWaitMs += (nbOclNowMs() - t0);
+    }
+
+    if (rc == 3 || structErr)
+    {
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        st->tree.structureError = TRUE;
+        return NBODY_TREE_STRUCTURE_ERROR;
+    }
+    if (rc != 0)
+    {
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        return nbGravMap(ctx, st);
+    }
+    if (incest)
+    {
+        nbReportTreeIncest(ctx, st);
+        NBodyStatus incRc = nbIncestStatusCheck(ctx, st);
+        if (nbStatusIsFatal(incRc))
+        {
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            return incRc;
+        }
+    }
+    if (crFallback)
+    {
+        fprintf(stderr, "[nbody_ocl] Phase 2 crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+    }
+
+    return nbIncestStatusCheck(ctx, st);
+}
+#endif
 

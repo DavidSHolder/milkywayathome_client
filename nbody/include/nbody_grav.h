@@ -38,6 +38,13 @@ int nbOclProfileEnabled(void);
 double nbOclProfileNowMs(void);
 void nbOclProfileAddLeapfrogMs(double ms);
 void nbOclProfileReport(void);
+int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st);
+int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st);
+int nbGpuPhase2IsActive(void);
+NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate);
+NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st);
+int nbGpuPhase2LeapfrogPosVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i);
+int nbGpuPhase2LeapfrogVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1);
 #endif
 
 #ifdef __cplusplus

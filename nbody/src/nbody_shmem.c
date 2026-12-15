@@ -612,6 +612,13 @@ static int nbFindCenterOfMass(mwvector* cmPos, NBodyState* st)
     return 0;
 }
 
+int nbSceneHasAttachedViewer(const NBodyState* st)
+{
+    if (!st || !st->scene)
+        return 0;
+    return (OPA_load_int(&st->scene->attachedPID) != 0) ? 1 : 0;
+}
+
 /* TODO: Should we quit if we are supposed to be blocking on graphics
  * and the graphics dies? */
 NBodyStatus nbUpdateDisplayedBodies(const NBodyCtx* ctx, NBodyState* st)
