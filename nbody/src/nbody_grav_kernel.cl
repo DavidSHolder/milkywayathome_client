@@ -6,6 +6,8 @@
  * Offsets: x=0, y=8, z=16, mass=24, rcrit2=32,
  *          nextIdx=40, quadIdx=44, bodyIdx=48, type=52, _pad=56..63.
  */
+#ifndef NB_OCL_FLAT_TYPES_DEFINED
+#define NB_OCL_FLAT_TYPES_DEFINED
 typedef struct
 {
     double x;
@@ -37,6 +39,7 @@ typedef struct
 
 typedef char ocl_flat_node_size_check[(sizeof(OclFlatNode) == 64) ? 1 : -1];
 typedef char ocl_flat_quad_size_check[(sizeof(OclFlatQuad) == 48) ? 1 : -1];
+#endif /* NB_OCL_FLAT_TYPES_DEFINED */
 
 /*
  * Strict IEEE-754 FP64, zero-FMA Barnes-Hut gravity kernel matching scalar
