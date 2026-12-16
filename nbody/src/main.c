@@ -636,10 +636,10 @@ int main(int argc, const char* argv[])
     }
 
 #ifdef NBODY_CPU_ONLY
-    fprintf(stderr, "[nbody_build] r4 (v%u.%02u cpu-simd, commit %.8s)\n",
+    fprintf(stderr, "[nbody_build] r5 (v%u.%02u cpu-simd, commit %.8s)\n",
             NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #else
-    fprintf(stderr, "[nbody_build] r4 (v%u.%02u unified-gpu, commit %.8s)\n",
+    fprintf(stderr, "[nbody_build] r5 (v%u.%02u gpu-phase2, commit %.8s)\n",
             NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #endif
 
