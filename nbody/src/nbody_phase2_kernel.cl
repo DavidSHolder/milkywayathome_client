@@ -616,21 +616,28 @@ void nbTreeBBoxInit(
     const int                        nBodies)
 {
     __local double lmax[256];
+    __local int    lbad[256];
     const int lid = (int)get_local_id(0);
 
     double localMax = 0.0;
+    int    localBad = 0;
     for (int i = lid; i < nBodies; i += 256) {
         const double4 p = bodyPos4[i];
+        if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) {
+            localBad = 1;
+        }
         localMax = fmax(localMax, fabs(p.x - 0.0));
         localMax = fmax(localMax, fabs(p.y - 0.0));
         localMax = fmax(localMax, fabs(p.z - 0.0));
     }
     lmax[lid] = localMax;
+    lbad[lid] = localBad;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     for (int s = 128; s > 0; s >>= 1) {
         if (lid < s) {
             lmax[lid] = fmax(lmax[lid], lmax[lid + s]);
+            lbad[lid] |= lbad[lid + s];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -639,16 +646,18 @@ void nbTreeBBoxInit(
         double rs = state->rsize;
         const double limit = 2.0 * lmax[0];
         int bboxIters = 0;
-        while (rs < limit && bboxIters < 64) {
-            rs = rs * 2.0;
-            ++bboxIters;
+        if (lbad[0] == 0 && isfinite(limit) && (rs > 0.0)) {
+            while (rs < limit && bboxIters < 64) {
+                rs = rs * 2.0;
+                ++bboxIters;
+            }
         }
         state->rsize = rs;
         state->nTotalCells = 1;
         state->nActiveRoot = 0;
         state->maxDepth = 0;
         /* status[0] (incest) and status[1] (crlibmFallback) are sticky until host clears them */
-        state->status[2] = (!(limit == limit) || rs < limit) ? 1 : 0;
+        state->status[2] = (lbad[0] != 0 || !isfinite(limit) || !(rs > 0.0) || rs < limit) ? 1 : 0;
         state->status[3] = 0;
         for (int d = 0; d < NB_GPU_MAX_LEVELS; ++d) {
             state->levelStart[d] = 0;
