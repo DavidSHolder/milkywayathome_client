@@ -1,5 +1,11 @@
+#if !defined(__OPENCL_C_VERSION__) || (__OPENCL_C_VERSION__ < 120)
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#endif
+#ifndef NB_OCL_TEST_FAULT_MAD
 #pragma OPENCL FP_CONTRACT OFF
+#else
+#pragma OPENCL FP_CONTRACT ON
+#endif
 
 /*
  * MilkyWay@home N-Body r5 Full GPU-Resident Phase 2 OpenCL Kernels
@@ -237,17 +243,16 @@ __constant double kGpuCrLogLo[129] = {
     0x1.abc9e3b39803fp-56
 };
 
-inline void nb_gpu_two_sqr(double x, double* p_out, double* e_out)
+inline double2 nb_gpu_two_sqr(double x)
 {
     const double p  = x * x;
     const double xh = as_double(as_ulong(x) & 0xFFFFFFFFF8000000UL);
     const double xl = x - xh;
     const double e  = (((xh * xh) - p) + ((xh + xh) * xl)) + (xl * xl);
-    *p_out = p;
-    *e_out = e;
+    return (double2)(p, e);
 }
 
-inline void nb_gpu_two_prod(double x, double y, double* p_out, double* e_out)
+inline double2 nb_gpu_two_prod(double x, double y)
 {
     const double p  = x * y;
     const double xh = as_double(as_ulong(x) & 0xFFFFFFFFF8000000UL);
@@ -255,34 +260,32 @@ inline void nb_gpu_two_prod(double x, double y, double* p_out, double* e_out)
     const double yh = as_double(as_ulong(y) & 0xFFFFFFFFF8000000UL);
     const double yl = y - yh;
     const double e  = ((((xh * yh) - p) + (xh * yl)) + (xl * yh)) + (xl * yl);
-    *p_out = p;
-    *e_out = e;
+    return (double2)(p, e);
 }
 
-inline void nb_gpu_two_sum(double a, double b, double* s_out, double* e_out)
+inline double2 nb_gpu_two_sum(double a, double b)
 {
     const double s = a + b;
     const double v = s - a;
     const double e = (a - (s - v)) + (b - v);
-    *s_out = s;
-    *e_out = e;
+    return (double2)(s, e);
 }
 
-inline void nb_gpu_fast_two_sum(double a, double b, double* s_out, double* e_out)
+inline double2 nb_gpu_fast_two_sum(double a, double b)
 {
     const double s = a + b;
     const double e = b - (s - a);
-    *s_out = s;
-    *e_out = e;
+    return (double2)(s, e);
 }
 
 inline double nb_gpu_cr_pow3(double x, __global int* status)
 {
-    double p2h, p2l, p3h, e, hi, r;
-    nb_gpu_two_sqr(x, &p2h, &p2l);
-    nb_gpu_two_prod(p2h, x, &p3h, &e);
-    const double lo = e + (p2l * x);
-    nb_gpu_fast_two_sum(p3h, lo, &hi, &r);
+    const double2 p2 = nb_gpu_two_sqr(x);
+    const double2 p3 = nb_gpu_two_prod(p2.x, x);
+    const double  lo = p3.y + (p2.y * x);
+    const double2 hr = nb_gpu_fast_two_sum(p3.x, lo);
+    const double  hi = hr.x;
+    const double  r  = hr.y;
 
     const double eps = fabs(hi) * 0x1.0p-90;
     const double up  = hi + (r + eps);
@@ -296,14 +299,15 @@ inline double nb_gpu_cr_pow3(double x, __global int* status)
 
 inline double nb_gpu_cr_pow1p5(double x, __global int* status)
 {
-    const double s = sqrt(x);
-    double s2h, s2l, ph, e, hi, r;
-    nb_gpu_two_sqr(s, &s2h, &s2l);
-    const double rem = (x - s2h) - s2l;
-    const double sl  = rem / (s + s);
-    nb_gpu_two_prod(x, s, &ph, &e);
-    const double lo = e + (x * sl);
-    nb_gpu_fast_two_sum(ph, lo, &hi, &r);
+    const double  s  = sqrt(x);
+    const double2 s2 = nb_gpu_two_sqr(s);
+    const double  rem = (x - s2.x) - s2.y;
+    const double  sl  = rem / (s + s);
+    const double2 p  = nb_gpu_two_prod(x, s);
+    const double  lo = p.y + (x * sl);
+    const double2 hr = nb_gpu_fast_two_sum(p.x, lo);
+    const double  hi = hr.x;
+    const double  r  = hr.y;
 
     const double eps = fabs(hi) * 0x1.0p-90;
     const double up  = hi + (r + eps);
@@ -320,22 +324,18 @@ inline double nb_gpu_cr_pow1p5(double x, __global int* status)
  * Evaluates deg-14 Taylor series + e*ln(2) + (-ln(rk)) in ~105-bit double-double
  * (max rel error < 2^-100.5), reducing halfway fallback rate to < 1 in 8.8 trillion.
  */
-inline void nb_gpu_dd_add(double ah, double al, double bh, double bl,
-                          double* oh, double* ol)
+inline double2 nb_gpu_dd_add(double ah, double al, double bh, double bl)
 {
-    double sh, sl, th, tl, vh, vl;
-    nb_gpu_two_sum(ah, bh, &sh, &sl);
-    nb_gpu_two_sum(al, bl, &th, &tl);
-    nb_gpu_fast_two_sum(sh, sl + th, &vh, &vl);
-    nb_gpu_fast_two_sum(vh, tl + vl, oh, ol);
+    const double2 s = nb_gpu_two_sum(ah, bh);
+    const double2 t = nb_gpu_two_sum(al, bl);
+    const double2 v = nb_gpu_fast_two_sum(s.x, s.y + t.x);
+    return nb_gpu_fast_two_sum(v.x, t.y + v.y);
 }
 
-inline void nb_gpu_dd_mul(double ah, double al, double bh, double bl,
-                          double* oh, double* ol)
+inline double2 nb_gpu_dd_mul(double ah, double al, double bh, double bl)
 {
-    double ph, pl;
-    nb_gpu_two_prod(ah, bh, &ph, &pl);
-    nb_gpu_fast_two_sum(ph, pl + ((ah * bl) + (al * bh)), oh, ol);
+    const double2 p = nb_gpu_two_prod(ah, bh);
+    return nb_gpu_fast_two_sum(p.x, p.y + ((ah * bl) + (al * bh)));
 }
 
 __constant double kGpuCrLogS2Hi[14] = {
@@ -360,18 +360,17 @@ inline double nb_gpu_cr_log_stage2(double x, double de, double lh, double ll,
         atomic_or(&status[1], 1);
         return 0.0;
     }
-    double sh = kGpuCrLogS2Hi[13], sl = kGpuCrLogS2Lo[13];
+    double2 acc = (double2)(kGpuCrLogS2Hi[13], kGpuCrLogS2Lo[13]);
     for (int i = 12; i >= 0; --i) {
-        double ph, pl;
-        nb_gpu_dd_mul(uh, ul, sh, sl, &ph, &pl);
-        nb_gpu_dd_add(kGpuCrLogS2Hi[i], kGpuCrLogS2Lo[i], ph, pl, &sh, &sl);
+        const double2 p = nb_gpu_dd_mul(uh, ul, acc.x, acc.y);
+        acc = nb_gpu_dd_add(kGpuCrLogS2Hi[i], kGpuCrLogS2Lo[i], p.x, p.y);
     }
-    double ph, pl;
-    nb_gpu_dd_mul(uh, ul, sh, sl, &ph, &pl);
-    double eh, el, th, tl, hi2, r2;
-    nb_gpu_dd_mul(de, 0.0, 0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56, &eh, &el);
-    nb_gpu_dd_add(eh, el, lh, ll, &th, &tl);
-    nb_gpu_dd_add(th, tl, ph, pl, &hi2, &r2);
+    const double2 p  = nb_gpu_dd_mul(uh, ul, acc.x, acc.y);
+    const double2 e2 = nb_gpu_dd_mul(de, 0.0, 0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56);
+    const double2 t  = nb_gpu_dd_add(e2.x, e2.y, lh, ll);
+    const double2 hr = nb_gpu_dd_add(t.x, t.y, p.x, p.y);
+    const double  hi2 = hr.x;
+    const double  r2  = hr.y;
 
     const double eps2 = (fabs(hi2) * 0x1.0p-96) + 0x1.0p-115;
     const double up2  = hi2 + (r2 + eps2);
@@ -390,13 +389,18 @@ inline double nb_gpu_cr_log_stage2(double x, double de, double lh, double ll,
 inline double nb_gpu_cr_log(double x, __global int* status)
 {
     const ulong b = as_ulong(x);
-    const int e = (int)((b >> 52) & 0x7FFUL) - 1023;
+    int e = (int)((b >> 52) & 0x7FFUL) - 1023;
     const ulong mb = b & 0x000FFFFFFFFFFFFFUL;
     const double m = as_double(mb | 0x3FF0000000000000UL);
-    const int k = (int)((mb + (1UL << 44)) >> 45);
+    int k = (int)((mb + (1UL << 44)) >> 45);
 
-    const double de  = (double)e;
     const double rk  = kGpuCrLogR[k];
+    /* Fold k == 128 (rk = 0.5) into e + 1, k = 0 so x near 1-eps avoids ln(2) hi/lo cancellation. */
+    if (k == 128) {
+        e = e + 1;
+        k = 0;
+    }
+    const double de  = (double)e;
     const double lh  = kGpuCrLogHi[k];
     const double ll  = kGpuCrLogLo[k];
 
@@ -405,24 +409,22 @@ inline double nb_gpu_cr_log(double x, __global int* status)
     const double ml = m - mh;
     const double t1 = (rk * mh) - 1.0;
     const double t2 = rk * ml;
-    double uh, ul;
-    nb_gpu_two_sum(t1, t2, &uh, &ul);
+    const double2 uhl = nb_gpu_two_sum(t1, t2);
+    const double uh = uhl.x;
+    const double ul = uhl.y;
 
     /* -0.5 * u^2 in double-double */
-    double u2h, u2l;
-    nb_gpu_two_sqr(uh, &u2h, &u2l);
-    const double q2h = -0.5 * u2h;
-    const double q2l = (-0.5 * u2l) - (uh * ul);
+    const double2 u2hl = nb_gpu_two_sqr(uh);
+    const double q2h = -0.5 * u2hl.x;
+    const double q2l = (-0.5 * u2hl.y) - (uh * ul);
 
     /* +1/3 * u^3 in double-double */
-    double u3h, u3e;
-    nb_gpu_two_prod(u2h, uh, &u3h, &u3e);
-    const double u3l = u3e + ((u2l * uh) + ((2.0 * (uh * ul)) * uh));
+    const double2 u3 = nb_gpu_two_prod(u2hl.x, uh);
+    const double u3l = u3.y + ((u2hl.y * uh) + ((2.0 * (uh * ul)) * uh));
     const double c3h = 0x1.5555555555555p-2;
     const double c3l = 0x1.5555555555555p-56;
-    double q3h, q3e;
-    nb_gpu_two_prod(u3h, c3h, &q3h, &q3e);
-    const double q3l = q3e + ((u3h * c3l) + (u3l * c3h));
+    const double2 q3 = nb_gpu_two_prod(u3.x, c3h);
+    const double q3l = q3.y + ((u3.x * c3l) + (u3l * c3h));
 
     /* Degree 4..11 polynomial tail in plain FP64 */
     const double u  = uh + ul;
@@ -438,14 +440,15 @@ inline double nb_gpu_cr_log(double x, __global int* status)
     p = (-0.25)      + (u * p);
     p = u4 * p;
 
-    double s1, e1, s2, e2, s3, e3, s4, e4, hi, r;
-    nb_gpu_two_sum(de * kGpuCrLn2Hi, lh, &s1, &e1);
-    nb_gpu_two_sum(s1, uh, &s2, &e2);
-    nb_gpu_two_sum(s2, q2h, &s3, &e3);
-    nb_gpu_two_sum(s3, q3h, &s4, &e4);
-    const double lo = ((((de * kGpuCrLn2Lo) + ll) + (((e1 + e2) + e3) + e4)) +
+    const double2 s1 = nb_gpu_two_sum(de * kGpuCrLn2Hi, lh);
+    const double2 s2 = nb_gpu_two_sum(s1.x, uh);
+    const double2 s3 = nb_gpu_two_sum(s2.x, q2h);
+    const double2 s4 = nb_gpu_two_sum(s3.x, q3.x);
+    const double lo = ((((de * kGpuCrLn2Lo) + ll) + (((s1.y + s2.y) + s3.y) + s4.y)) +
                        ((ul + q2l) + (q3l + p)));
-    nb_gpu_fast_two_sum(s4, lo, &hi, &r);
+    const double2 hr = nb_gpu_fast_two_sum(s4.x, lo);
+    const double hi = hr.x;
+    const double r  = hr.y;
 
     const double eps = (fabs(hi) * 0x1.0p-80) + 0x1.0p-110;
     const double up  = hi + (r + eps);
@@ -1586,4 +1589,78 @@ void nbTreeTopDownFlattenRange(
         }
         barrier(CLK_GLOBAL_MEM_FENCE);
     }
+}
+
+/* ============================================================================
+ * Stage A: 16-WI IEEE-754 & Double-Double Arithmetic Canary (Spec Sec. 4.1)
+ * All inputs are loaded from __global const double* to prevent constant folding.
+ * ============================================================================ */
+__kernel void nbStageACanary(
+    __global const double* restrict inBuf,
+    __global ulong*        restrict outBits,
+    __global int*          restrict status,
+    const int                       faultFlags)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= 16) {
+        return;
+    }
+
+    double res = 0.0;
+    if (gid == 0) {
+        /* #1 Non-FMA Contraction: (a * b) - c with a = b = 1 + 2^-52, c = 1 + 2^-51 */
+        const double a = inBuf[0];
+        const double b = inBuf[1];
+        const double c = inBuf[2];
+        res = (a * b) - c;
+    } else if (gid == 1 || gid == 2) {
+        /* #2 Veltkamp Splitting & Reassociation: a = pi/2, s = 134217729.0 */
+        const double a  = inBuf[3];
+        const double s  = inBuf[4];
+        const double c  = s * a;
+        const double hi = c - (c - a);
+        const double lo = a - hi;
+        res = (gid == 1) ? hi : lo;
+    } else if (gid == 3 || gid == 4) {
+        /* #3 Dekker FMA-Free TwoProd: x = pi/2, y = sqrt(2) */
+        const double2 r = nb_gpu_two_prod(inBuf[3], inBuf[5]);
+        res = (gid == 3) ? r.x : r.y;
+    } else if (gid == 5 || gid == 6) {
+        /* #4 Knuth TwoSum: x = pi/2, y = fl64(sqrt(2) * 1e-8) */
+        const double2 r = nb_gpu_two_sum(inBuf[3], inBuf[6]);
+        res = (gid == 5) ? r.x : r.y;
+    } else if (gid == 7) {
+        /* #5 cr_pow3 double-rounding boundary */
+        res = nb_gpu_cr_pow3(inBuf[7], status);
+    } else if (gid == 8) {
+        /* #6 cr_pow1p5 double-rounding boundary */
+        res = nb_gpu_cr_pow1p5(inBuf[8], status);
+    } else if (gid == 9) {
+        /* #7a cr_log Stage-1 tight boundary (a), k = 47 */
+        res = nb_gpu_cr_log(inBuf[9], status);
+    } else if (gid == 10) {
+        /* #7a cr_log Stage-1 tight boundary (b), k = 47 */
+        res = nb_gpu_cr_log(inBuf[10], status);
+    } else if (gid == 11) {
+        /* #7b cr_log Stage-2 centered Ziv trigger (1 - 2^-52 -> 0xbcb0000000000001) */
+        res = nb_gpu_cr_log(inBuf[11], status + 2);
+    } else if (gid == 12) {
+        /* #7b cr_log Stage-2 non-zero slot tie (e = 560, k = 47, 2^-30.17 ULP from tie) */
+        res = nb_gpu_cr_log(inBuf[12], status);
+    } else if (gid == 13) {
+        /* #8 Subnormal / FTZ check: 2^-1023 + 2^-1023 = 2^-1022 */
+        res = inBuf[13] + inBuf[14];
+    } else if (gid == 14) {
+        /* #9a IEEE-754 FP64 division lowering */
+        res = inBuf[15] / inBuf[16];
+    } else {
+        /* #9b IEEE-754 FP64 sqrt lowering (2^-55.0 ULP from tie) */
+        res = sqrt(inBuf[17]);
+    }
+
+    ulong bits = as_ulong(res);
+    if (gid == 0 && (faultFlags & 1) != 0) {
+        bits ^= 1UL;
+    }
+    outBits[gid] = bits;
 }

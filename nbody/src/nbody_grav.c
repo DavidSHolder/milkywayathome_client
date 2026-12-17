@@ -3362,6 +3362,8 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
     {
         *outVelDone = 1;
     }
+    /* TODO(Sunday): Stage C 2-step live memcmp verification hook (Spec Sec. 4.3). */
+    (void) nbOclStageCVerifyStepStub(st->step);
     if (incest)
     {
         nbReportTreeIncest(ctx, st);

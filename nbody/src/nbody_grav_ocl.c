@@ -55,6 +55,7 @@ int  nbOclPhase2GravStep(int a, int b, double c, int d, int e, double f, double 
                          int* k, int* l, int* m)
 { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)doLf;(void)dt;(void)ax1;(void)ay1;(void)az1;(void)k;(void)l;(void)m; return -1; }
 int  nbOclCheckPendingRelease(unsigned int step) { (void)step; return 0; }
+int  nbOclStageCVerifyStepStub(unsigned int step) { (void)step; return 0; }
 double nbOclNowMs(void)
 {
 #if defined(_WIN32)
@@ -187,6 +188,7 @@ typedef struct _cl_event*         cl_event;
 #define CL_TRUE  1u
 
 /* Platform Info */
+#define CL_PLATFORM_VERSION 0x0901u
 #define CL_PLATFORM_NAME    0x0902u
 #define CL_PLATFORM_VENDOR  0x0903u
 
@@ -205,10 +207,13 @@ typedef struct _cl_event*         cl_event;
 #define CL_DEVICE_EXTENSIONS          0x1030u
 #define CL_DEVICE_DOUBLE_FP_CONFIG    0x1032u
 #define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035u
+#define CL_DEVICE_OPENCL_C_VERSION    0x103Du
 
 /* Device FP Config Bits */
+#define CL_FP_DENORM           ((cl_device_fp_config)(1ULL << 0))
 #define CL_FP_INF_NAN          ((cl_device_fp_config)(1ULL << 1))
 #define CL_FP_ROUND_TO_NEAREST ((cl_device_fp_config)(1ULL << 2))
+#define CL_FP_SOFT_FLOAT       ((cl_device_fp_config)(1ULL << 6))
 
 /* Context Properties */
 #define CL_CONTEXT_PLATFORM 0x1084
@@ -341,12 +346,17 @@ typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
  * Backend Constants & Internal State
  * ============================================================================ */
 
-#define NB_OCL_KERNEL_NAME        "nbGravity_flat"
-#define NB_OCL_BUILD_OPTIONS_AMD  "-cl-std=CL2.0"
-#define NB_OCL_BUILD_OPTIONS_STD  "-cl-std=CL1.2"
-#define NB_OCL_LOCAL_SIZE         ((size_t)64u)
-#define NB_OCL_MIN_BUF_BYTES   ((size_t)64u)
-#define NB_OCL_AMD_VENDOR_ID   0x1002u
+#define NB_OCL_KERNEL_NAME         "nbGravity_flat"
+#define NB_OCL_STAGE_A_KERNEL_NAME "nbStageACanary"
+#define NB_OCL_BUILD_OPTIONS_STD   "-cl-std=CL1.2"
+#define NB_OCL_R5_ABI_VER          "r5-cl12-v1"
+#define NB_OCL_LOCAL_SIZE          ((size_t)64u)
+#define NB_OCL_MIN_BUF_BYTES       ((size_t)64u)
+#define NB_OCL_AMD_VENDOR_ID       0x1002u
+
+#define NB_OCL_FAULT_NONE          0
+#define NB_OCL_FAULT_MAD           1
+#define NB_OCL_FAULT_STAGE_A_BIT   2
 
 typedef struct OclApi {
     NbDynLibHandle                         dll;
@@ -646,13 +656,19 @@ typedef struct OclGpuCandidate {
     cl_uint        computeUnits;
     cl_ulong       globalMemBytes;
     size_t         maxWorkGroupSize;
-    int            isAmd;
-    int            isDiscrete;
-    int            fp64Ok;
-    char           name[256];
-    char           vendor[128];
-    char           driverVersion[128];
-    char           oclDriverVersion[128];
+    int                 isAmd;
+    int                 isDiscrete;
+    int                 fp64Ok;
+    cl_device_fp_config doubleFpConfig;
+    cl_device_fp_config oclDoubleFpConfig;
+    char                name[256];
+    char                vendor[128];
+    char                driverVersion[128];
+    char                oclDriverVersion[128];
+    char                platformName[128];
+    char                platformVersion[128];
+    char                oclPlatformName[128];
+    char                oclPlatformVersion[128];
 } OclGpuCandidate;
 
 /* ============================================================================
@@ -914,23 +930,109 @@ static int hasExtensionToken(const char* extList, const char* token)
     return 0;
 }
 
-static int checkDeviceFp64(const OclApi* api, cl_device_id dev)
+static void queryPlatformString(
+    const OclApi*    api,
+    cl_platform_id   plat,
+    cl_platform_info param,
+    char*            buf,
+    size_t           bufSize)
 {
-    const cl_device_fp_config reqMask = CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN;
-    cl_device_fp_config fp64Cfg = 0;
-    cl_int err = api->clGetDeviceInfo(
-        dev, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fp64Cfg), &fp64Cfg, NULL);
-    if (err != CL_SUCCESS || (fp64Cfg & reqMask) != reqMask) {
-        return 0;
+    size_t needed = 0;
+    if (bufSize == 0) {
+        return;
+    }
+    buf[0] = '\0';
+    if (api->clGetPlatformInfo(plat, param, 0, NULL, &needed) != CL_SUCCESS || needed == 0) {
+        return;
+    }
+    if (needed <= bufSize) {
+        if (api->clGetPlatformInfo(plat, param, bufSize, buf, NULL) == CL_SUCCESS) {
+            buf[bufSize - 1] = '\0';
+        }
+        return;
+    }
+    char* tmp = (char*)malloc(needed);
+    if (!tmp) {
+        return;
+    }
+    if (api->clGetPlatformInfo(plat, param, needed, tmp, NULL) == CL_SUCCESS) {
+        memcpy(buf, tmp, bufSize - 1);
+        buf[bufSize - 1] = '\0';
+    }
+    free(tmp);
+}
+
+static int parseOpenClVersionCode(const char* verStr)
+{
+    if (!verStr || verStr[0] == '\0') {
+        return -1;
+    }
+    const char* p = verStr;
+    while (*p != '\0' && !isdigit((unsigned char)*p)) {
+        ++p;
+    }
+    if (*p == '\0') {
+        return -1;
+    }
+    char* endMaj = NULL;
+    long maj = strtol(p, &endMaj, 10);
+    if (endMaj == p || *endMaj != '.' || maj < 0 || maj > 99) {
+        return -1;
+    }
+    char* endMin = NULL;
+    long min = strtol(endMaj + 1, &endMin, 10);
+    if (endMin == endMaj + 1 || min < 0 || min > 99) {
+        return -1;
+    }
+    return (int)(maj * 100L + min);
+}
+
+static int checkDeviceFp64(
+    const OclApi*        api,
+    cl_device_id         dev,
+    cl_device_fp_config* outCfg,
+    const char**         outFailReason)
+{
+    const cl_device_fp_config reqMask = CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST;
+    if (outCfg) {
+        *outCfg = 0;
+    }
+    if (outFailReason) {
+        *outFailReason = NULL;
     }
 
     char* exts = queryDeviceStringAlloc(api, dev, CL_DEVICE_EXTENSIONS);
     if (!exts) {
+        if (outFailReason) *outFailReason = "CL_DEVICE_EXTENSIONS unavailable";
         return 0;
     }
-    int hasExt = hasExtensionToken(exts, "cl_khr_fp64");
+    const int hasExt = hasExtensionToken(exts, "cl_khr_fp64");
     free(exts);
-    return hasExt;
+    if (!hasExt) {
+        if (outFailReason) *outFailReason = "missing cl_khr_fp64";
+        return 0;
+    }
+
+    cl_device_fp_config fp64Cfg = 0;
+    cl_int err = api->clGetDeviceInfo(
+        dev, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fp64Cfg), &fp64Cfg, NULL);
+    if (err != CL_SUCCESS || fp64Cfg == 0) {
+        if (outFailReason) *outFailReason = "CL_DEVICE_DOUBLE_FP_CONFIG unavailable/zero";
+        return 0;
+    }
+    if ((fp64Cfg & CL_FP_SOFT_FLOAT) != 0) {
+        if (outFailReason) *outFailReason = "software-emulated FP64 (CL_FP_SOFT_FLOAT)";
+        return 0;
+    }
+    if ((fp64Cfg & reqMask) != reqMask) {
+        if (outFailReason) *outFailReason = "incomplete IEEE-754 FP64 config (requires DENORM|INF_NAN|ROUND_TO_NEAREST)";
+        return 0;
+    }
+
+    if (outCfg) {
+        *outCfg = fp64Cfg;
+    }
+    return 1;
 }
 
 static int parseNonNegInt(const char* s, int* outVal)
@@ -1333,18 +1435,51 @@ static int selectGpuDeviceEx(
             if (api->clGetPlatformIDs(nPlatforms, platforms, NULL) == CL_SUCCESS) {
                 const char* envRusticl = getenv("NBODY_OCL_ALLOW_RUSTICL");
                 const int allowRusticl = (envRusticl && envRusticl[0] != '\0' && strcmp(envRusticl, "0") != 0);
+                const char* envLegacy12 = getenv("NBODY_OCL_ALLOW_LEGACY_12");
+                const int allowLegacy12 = (envLegacy12 && envLegacy12[0] != '\0' && strcmp(envLegacy12, "0") != 0);
+                const int minDevVer = allowLegacy12 ? 102 : 200;
 
                 for (cl_uint p = 0; p < nPlatforms; ++p) {
-                    if (!allowRusticl) {
-                        char platName[128];
-                        memset(platName, 0, sizeof(platName));
-                        if (api->clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(platName) - 1u, platName, NULL) == CL_SUCCESS &&
-                            containsAsciiCaseInsensitive(platName, "rusticl")) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping Mesa rusticl platform (non-IEEE FP64 rounding); "
-                                    "install ROCm or NVIDIA OpenCL ICD, or set NBODY_OCL_ALLOW_RUSTICL=1 to override.\n");
-                            continue;
-                        }
+                    char platName[128];
+                    char platVer[128];
+                    queryPlatformString(api, platforms[p], CL_PLATFORM_NAME, platName, sizeof(platName));
+                    queryPlatformString(api, platforms[p], CL_PLATFORM_VERSION, platVer, sizeof(platVer));
+
+                    if (containsAsciiCaseInsensitive(platName, "clover") ||
+                        containsAsciiCaseInsensitive(platVer, "clover")) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Mesa Clover blocklisted.\n",
+                                platName, platVer);
+                        continue;
+                    }
+                    if (!allowRusticl && containsAsciiCaseInsensitive(platName, "rusticl")) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Mesa rusticl blocklisted (set NBODY_OCL_ALLOW_RUSTICL=1 to override).\n",
+                                platName, platVer);
+                        continue;
+                    }
+                    if (containsAsciiCaseInsensitive(platName, "openclon12") ||
+                        containsAsciiCaseInsensitive(platName, "d3d12") ||
+                        containsAsciiCaseInsensitive(platVer, "openclon12") ||
+                        containsAsciiCaseInsensitive(platVer, "d3d12")) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): OpenCLOn12/D3D12 blocklisted.\n",
+                                platName, platVer);
+                        continue;
+                    }
+                    if (containsAsciiCaseInsensitive(platVer, "beignet") ||
+                        containsAsciiCaseInsensitive(platName, "beignet") ||
+                        containsAsciiCaseInsensitive(platName, "intel gen ocl")) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Intel Beignet blocklisted.\n",
+                                platName, platVer);
+                        continue;
+                    }
+                    if (containsAsciiCaseInsensitive(platName, "apple")) {
+                        fprintf(stderr,
+                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Apple OpenCL blocklisted.\n",
+                                platName, platVer);
+                        continue;
                     }
 
                     cl_uint nDevs = 0;
@@ -1371,6 +1506,8 @@ static int selectGpuDeviceEx(
                         cand.cudaDevOrd = -1;
                         cand.platform = platforms[p];
                         cand.device = devs[d];
+                        snprintf(cand.platformName, sizeof(cand.platformName), "%s", platName);
+                        snprintf(cand.platformVersion, sizeof(cand.platformVersion), "%s", platVer);
 
                         (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_VENDOR_ID,
                                                    sizeof(cand.vendorId), &cand.vendorId, NULL);
@@ -1386,9 +1523,64 @@ static int selectGpuDeviceEx(
                         queryDeviceString(api, devs[d], CL_DRIVER_VERSION,
                                           cand.driverVersion, sizeof(cand.driverVersion));
 
+                        char devVerStr[128];
+                        char devCVerStr[128];
+                        queryDeviceString(api, devs[d], CL_DEVICE_VERSION, devVerStr, sizeof(devVerStr));
+                        queryDeviceString(api, devs[d], CL_DEVICE_OPENCL_C_VERSION, devCVerStr, sizeof(devCVerStr));
+
+                        if (containsAsciiCaseInsensitive(devVerStr, "d3d12") ||
+                            containsAsciiCaseInsensitive(devVerStr, "openclon12")) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): OpenCLOn12/D3D12 device version.\n",
+                                    cand.name, cand.driverVersion);
+                            continue;
+                        }
+
+                        const int devCVer = parseOpenClVersionCode(devCVerStr);
+                        if (devCVer < 102) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): CL_DEVICE_OPENCL_C_VERSION \"%s\" < 1.2.\n",
+                                    cand.name, cand.driverVersion, devCVerStr);
+                            continue;
+                        }
+
+                        const int devVer = parseOpenClVersionCode(devVerStr);
+                        if (devVer < minDevVer) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): CL_DEVICE_VERSION \"%s\" < %s%s.\n",
+                                    cand.name, cand.driverVersion, devVerStr,
+                                    allowLegacy12 ? "1.2" : "2.0",
+                                    allowLegacy12 ? "" : " (set NBODY_OCL_ALLOW_LEGACY_12=1 to opt in)");
+                            continue;
+                        }
+
                         cand.isAmd = (cand.vendorId == NB_OCL_AMD_VENDOR_ID) ||
                                      containsAsciiCaseInsensitive(cand.vendor, "AMD") ||
                                      containsAsciiCaseInsensitive(cand.vendor, "Advanced Micro Devices");
+
+                        const int isAmdPlatform = containsAsciiCaseInsensitive(platName, "AMD") ||
+                                                  (cand.isAmd && !containsAsciiCaseInsensitive(platName, "rusticl"));
+                        if (isAmdPlatform &&
+                            (containsAsciiCaseInsensitive(cand.driverVersion, "hsail") ||
+                             containsAsciiCaseInsensitive(cand.driverVersion, "cal") ||
+                             containsAsciiCaseInsensitive(cand.driverVersion, "vm") ||
+                             !containsAsciiCaseInsensitive(cand.driverVersion, ",lc)"))) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): AMD non-LC backend (HSAIL/CAL/VM or missing ',LC)').\n",
+                                    cand.name, cand.driverVersion);
+                            continue;
+                        }
+
+                        const char* fp64FailReason = NULL;
+                        cand.fp64Ok = checkDeviceFp64(api, devs[d], &cand.doubleFpConfig, &fp64FailReason);
+                        if (!cand.fp64Ok) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): %s.\n",
+                                    cand.name, cand.driverVersion,
+                                    fp64FailReason ? fp64FailReason : "FP64 unsupported");
+                            continue;
+                        }
+
                         cl_bool unifiedMem = CL_FALSE;
                         if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
                                                  sizeof(unifiedMem), &unifiedMem, NULL) == CL_SUCCESS &&
@@ -1397,7 +1589,6 @@ static int selectGpuDeviceEx(
                         } else {
                             cand.isDiscrete = 1;
                         }
-                        cand.fp64Ok = checkDeviceFp64(api, devs[d]);
 
                         /* Deduplicate NVIDIA GPUs already discovered via CUDA using PCI bus/device ID (or name+VRAM). */
                         if (cand.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
@@ -1438,9 +1629,16 @@ static int selectGpuDeviceEx(
                                     gpus[matchedCuda].platform = cand.platform;
                                     gpus[matchedCuda].device = cand.device;
                                     gpus[matchedCuda].hasOclFallback = 1;
+                                    gpus[matchedCuda].oclDoubleFpConfig = cand.doubleFpConfig;
                                     snprintf(gpus[matchedCuda].oclDriverVersion,
                                              sizeof(gpus[matchedCuda].oclDriverVersion),
                                              "%s", cand.driverVersion);
+                                    snprintf(gpus[matchedCuda].oclPlatformName,
+                                             sizeof(gpus[matchedCuda].oclPlatformName),
+                                             "%s", cand.platformName);
+                                    snprintf(gpus[matchedCuda].oclPlatformVersion,
+                                             sizeof(gpus[matchedCuda].oclPlatformVersion),
+                                             "%s", cand.platformVersion);
                                 }
                                 continue;
                             }
@@ -1652,6 +1850,17 @@ static void printBuildLogIfNeeded(
     free(logBuf);
 }
 
+static uint64_t fnv1a64UpdateBytes(uint64_t h, const void* data, size_t len)
+{
+    if (!data || len == 0) return h;
+    const unsigned char* p = (const unsigned char*)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static uint64_t fnv1a64Update(uint64_t h, const char* s)
 {
     if (!s) return h;
@@ -1662,9 +1871,74 @@ static uint64_t fnv1a64Update(uint64_t h, const char* s)
     return h;
 }
 
+static uint64_t fnv1a64UpdateField(uint64_t h, const char* s)
+{
+    const unsigned char sep = 0x1Fu;
+    h = fnv1a64Update(h, s ? s : "");
+    return fnv1a64UpdateBytes(h, &sep, 1u);
+}
+
 static uint64_t fnv1a64(const char* s)
 {
     return fnv1a64Update(14695981039346656037ULL, s);
+}
+
+/*
+ * Query loaded OpenCL ICD shared-library file size & modification timestamp
+ * strictly via KERNEL32 on Win32 and dladdr+stat (libc) on Linux (0 new imports).
+ */
+static void queryLoadedOclIcdStamp(const OclApi* api, uint64_t* outSize, uint64_t* outMtime)
+{
+    *outSize  = 0ULL;
+    *outMtime = 0ULL;
+    if (!api) {
+        return;
+    }
+#if defined(_WIN32)
+    HMODULE hMod = NULL;
+    if (api->clGetPlatformIDs) {
+        uintptr_t fnAddr = 0;
+        memcpy(&fnAddr, &api->clGetPlatformIDs, sizeof(fnAddr));
+        if (!GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (LPCSTR)fnAddr,
+                &hMod)) {
+            hMod = NULL;
+        }
+    }
+    if (!hMod) {
+        hMod = api->dll;
+    }
+    if (!hMod) {
+        return;
+    }
+    char modPath[NB_OCL_PATH_MAX];
+    DWORD len = GetModuleFileNameA(hMod, modPath, (DWORD)sizeof(modPath));
+    if (len == 0 || len >= (DWORD)sizeof(modPath)) {
+        return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA(modPath, GetFileExInfoStandard, &fad)) {
+        *outSize  = (((uint64_t)fad.nFileSizeHigh) << 32) | (uint64_t)fad.nFileSizeLow;
+        *outMtime = (((uint64_t)fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                    (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    }
+#else
+    if (!api->clGetPlatformIDs) {
+        return;
+    }
+    uintptr_t fnAddr = 0;
+    memcpy(&fnAddr, &api->clGetPlatformIDs, sizeof(fnAddr));
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr((const void*)fnAddr, &dli) != 0 && dli.dli_fname && dli.dli_fname[0] != '\0') {
+        struct stat st;
+        if (stat(dli.dli_fname, &st) == 0) {
+            *outSize  = (uint64_t)st.st_size;
+            *outMtime = (((uint64_t)st.st_mtime) << 32) ^ (uint64_t)st.st_mtim.tv_nsec;
+        }
+    }
+#endif
 }
 
 static void sanitizeForFilename(const char* src, char* dst, size_t dstCap)
@@ -1757,8 +2031,10 @@ static int resolveWritableCacheDir(char* cacheDir, size_t cacheDirCap)
 }
 
 static int buildCacheFilePath(
+    const OclApi*          api,
     const OclGpuCandidate* chosen,
     const char*            kernelSource,
+    const char*            buildOpts,
     size_t                 wgSize,
     int                    ilistCap,
     char*                  outPath,
@@ -1773,9 +2049,34 @@ static int buildCacheFilePath(
     char drvSan[96];
     sanitizeForFilename(chosen->name, devSan, sizeof(devSan));
     sanitizeForFilename(chosen->driverVersion, drvSan, sizeof(drvSan));
-    uint64_t hash = fnv1a64(kernelSource);
-    hash = fnv1a64Update(hash, "\n/*P2*/\n");
-    hash = fnv1a64Update(hash, g_nbOclPhase2KernelSrc);
+
+    uint64_t icdSize = 0ULL, icdMtime = 0ULL;
+    queryLoadedOclIcdStamp(api, &icdSize, &icdMtime);
+
+    /*
+     * Hardened FNV-1a cache key (Spec Sec. 4.4):
+     * (kernel_src_hash, build_opts, r5_abi_ver, CL_PLATFORM_NAME, CL_PLATFORM_VERSION,
+     *  CL_DEVICE_NAME, CL_DRIVER_VERSION, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(void*),
+     *  loaded_icd_size_mtime)
+     */
+    uint64_t srcHash = fnv1a64(kernelSource);
+    srcHash = fnv1a64Update(srcHash, "\n/*P2*/\n");
+    srcHash = fnv1a64Update(srcHash, g_nbOclPhase2KernelSrc);
+
+    uint64_t hash = 14695981039346656037ULL;
+    const uint64_t ptrWidth = (uint64_t)sizeof(void*);
+    const uint64_t fp64Cfg  = (uint64_t)chosen->doubleFpConfig;
+    hash = fnv1a64UpdateBytes(hash, &srcHash,  sizeof(srcHash));
+    hash = fnv1a64UpdateField(hash, buildOpts ? buildOpts : "");
+    hash = fnv1a64UpdateField(hash, NB_OCL_R5_ABI_VER);
+    hash = fnv1a64UpdateField(hash, chosen->platformName);
+    hash = fnv1a64UpdateField(hash, chosen->platformVersion);
+    hash = fnv1a64UpdateField(hash, chosen->name);
+    hash = fnv1a64UpdateField(hash, chosen->driverVersion);
+    hash = fnv1a64UpdateBytes(hash, &fp64Cfg,  sizeof(fp64Cfg));
+    hash = fnv1a64UpdateBytes(hash, &ptrWidth, sizeof(ptrWidth));
+    hash = fnv1a64UpdateBytes(hash, &icdSize,  sizeof(icdSize));
+    hash = fnv1a64UpdateBytes(hash, &icdMtime, sizeof(icdMtime));
 
 #if defined(_WIN32)
     int n = snprintf(outPath, outPathCap, "%s\\nbGravity_v197_%s_%s_wg%u_il%d_%016" PRIx64 ".hsaco",
@@ -1862,6 +2163,18 @@ cleanup:
     return rc;
 }
 
+#if defined(_WIN32)
+static int nbPathToWide(const char* src, wchar_t* dst, int dstCap)
+{
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, dst, dstCap);
+    if (n > 0) {
+        return 0;
+    }
+    n = MultiByteToWideChar(CP_ACP, 0, src, -1, dst, dstCap);
+    return (n > 0) ? 0 : -1;
+}
+#endif
+
 static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_t size)
 {
     char tmpPath[NB_OCL_PATH_MAX + 32];
@@ -1890,7 +2203,26 @@ static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_
         return;
     }
 #if defined(_WIN32)
-    if (!MoveFileExA(tmpPath, path, MOVEFILE_REPLACE_EXISTING)) {
+    wchar_t wTmp[NB_OCL_PATH_MAX + 32];
+    wchar_t wDst[NB_OCL_PATH_MAX];
+    int moved = 0;
+    if (nbPathToWide(tmpPath, wTmp, (int)(sizeof(wTmp) / sizeof(wTmp[0]))) == 0 &&
+        nbPathToWide(path, wDst, (int)(sizeof(wDst) / sizeof(wDst[0]))) == 0) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (MoveFileExW(wTmp, wDst, MOVEFILE_REPLACE_EXISTING)) {
+                moved = 1;
+                break;
+            }
+            DWORD e = GetLastError();
+            if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            Sleep(10);
+        }
+        if (!moved) {
+            (void)DeleteFileW(wTmp);
+        }
+    } else {
         (void)DeleteFileA(tmpPath);
     }
 #else
@@ -1898,6 +2230,212 @@ static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_
         (void)unlink(tmpPath);
     }
 #endif
+}
+
+static void removeCacheFileQuiet(const char* path)
+{
+    if (!path || path[0] == '\0') {
+        return;
+    }
+#if defined(_WIN32)
+    wchar_t wPath[NB_OCL_PATH_MAX];
+    if (nbPathToWide(path, wPath, (int)(sizeof(wPath) / sizeof(wPath[0]))) == 0) {
+        (void)DeleteFileW(wPath);
+    } else {
+        (void)DeleteFileA(path);
+    }
+#else
+    (void)unlink(path);
+#endif
+}
+
+static int getOclTestFaultMode(void)
+{
+    const char* env = getenv("NBODY_OCL_TEST_FAULT");
+    if (!env || env[0] == '\0') {
+        return NB_OCL_FAULT_NONE;
+    }
+    if (equalsAsciiCaseInsensitive(env, "mad")) {
+        return NB_OCL_FAULT_MAD;
+    }
+    if (equalsAsciiCaseInsensitive(env, "stage_a_bit")) {
+        return NB_OCL_FAULT_STAGE_A_BIT;
+    }
+    return NB_OCL_FAULT_NONE;
+}
+
+/*
+ * Stage A: 16-WI IEEE-754 & Double-Double Arithmetic Canary (Spec Sec. 4.1).
+ * Runs inside the exact same cl_program on every Cache: MISS (before cache write)
+ * and once on every Cache: HIT startup. Any build/dispatch error or 1-bit mismatch
+ * returns -1 so the caller fails closed cleanly to Pure CPU SIMD.
+ */
+static int runOclStageACanary(
+    const OclApi*    api,
+    cl_context       context,
+    cl_command_queue queue,
+    cl_program       program,
+    int              faultFlags,
+    const char*      cacheLabel)
+{
+    static const uint64_t kInBits[18] = {
+        0x3ff0000000000001ULL, /* [0]  #1 a = 1 + 2^-52 */
+        0x3ff0000000000001ULL, /* [1]  #1 b = 1 + 2^-52 */
+        0x3ff0000000000002ULL, /* [2]  #1 c = 1 + 2^-51 */
+        0x3ff921fb54442d18ULL, /* [3]  #2/#3/#4 pi/2 */
+        0x41a0000002000000ULL, /* [4]  #2 Veltkamp scale 134217729.0 */
+        0x3ff6a09e667f3bcdULL, /* [5]  #3 y = sqrt(2) */
+        0x3e4e5eb8a5cd53edULL, /* [6]  #4 y = fl64(sqrt(2) * 1e-8) */
+        0x3ff3c0ca428c59fcULL, /* [7]  #5 cr_pow3 boundary */
+        0x40026bb1bbb55519ULL, /* [8]  #6 cr_pow1p5 boundary */
+        0x3ff5de9178852c74ULL, /* [9]  #7a cr_log Stage-1 (k=47) */
+        0x3ff5e01234567892ULL, /* [10] #7a cr_log Stage-1 (k=47) */
+        0x3feffffffffffffeULL, /* [11] #7b cr_log Stage-2 centered Ziv (1 - 2^-52) */
+        0x62f5e1234577f99cULL, /* [12] #7b cr_log Stage-2 non-zero slot (e=560, k=47) */
+        0x0008000000000000ULL, /* [13] #8 subnormal a = 2^-1023 */
+        0x0008000000000000ULL, /* [14] #8 subnormal b = 2^-1023 */
+        0x3ff3c0ca428c5a01ULL, /* [15] #9a div a */
+        0x4005bf0a8b145769ULL, /* [16] #9a div b */
+        0x3ff0000000000001ULL  /* [17] #9b sqrt x */
+    };
+
+    static const uint64_t kExpectedBits[16] = {
+        0x0000000000000000ULL, /* lane 0:  #1 non-FMA (+0.0) */
+        0x3ff921fb58000000ULL, /* lane 1:  #2 Veltkamp hi */
+        0xbe4dde9740000000ULL, /* lane 2:  #2 Veltkamp lo */
+        0x4001c5831add62e4ULL, /* lane 3:  #3 Dekker TwoProd p */
+        0x3ca3de903fc94870ULL, /* lane 4:  #3 Dekker TwoProd e */
+        0x3ff921fb5810042dULL, /* lane 5:  #4 Knuth TwoSum s */
+        0xbc91956098000000ULL, /* lane 6:  #4 Knuth TwoSum e */
+        0x3ffe1b58af0ea35aULL, /* lane 7:  #5 cr_pow3 */
+        0x400bf3b8f0823239ULL, /* lane 8:  #6 cr_pow1p5 */
+        0x3fd4000007534610ULL, /* lane 9:  #7a cr_log Stage-1 (a) */
+        0x3fd40465c9419901ULL, /* lane 10: #7a cr_log Stage-1 (b) */
+        0xbcb0000000000001ULL, /* lane 11: #7b cr_log Stage-2 centered */
+        0x4078479b2809174bULL, /* lane 12: #7b cr_log Stage-2 k=47 tie */
+        0x0010000000000000ULL, /* lane 13: #8 subnormal/FTZ */
+        0x3fdd11280bed2e84ULL, /* lane 14: #9a IEEE div */
+        0x3ff0000000000000ULL  /* lane 15: #9b IEEE sqrt */
+    };
+
+    static const char* const kLaneNames[16] = {
+        "non_fma", "veltkamp_hi", "veltkamp_lo", "twoprod_p",
+        "twoprod_e", "twosum_s", "twosum_e", "cr_pow3",
+        "cr_pow1p5", "cr_log_s1_a", "cr_log_s1_b", "cr_log_s2_center",
+        "cr_log_s2_k47", "subnormal_ftz", "ieee_div", "ieee_sqrt"
+    };
+
+    double inVals[18];
+    memcpy(inVals, kInBits, sizeof(inVals));
+    uint64_t outBits[16];
+    memset(outBits, 0, sizeof(outBits));
+    int statusHost[4] = { 0, 0, 0, 0 };
+
+    cl_int err = CL_SUCCESS;
+    cl_kernel kCanary = NULL;
+    cl_mem bufIn = NULL;
+    cl_mem bufOut = NULL;
+    cl_mem bufStatus = NULL;
+    int rc = -1;
+
+    kCanary = api->clCreateKernel(program, NB_OCL_STAGE_A_KERNEL_NAME, &err);
+    if (!kCanary || err != CL_SUCCESS) {
+        fprintf(stderr,
+                "[nbody_ocl] Stage A canary FAILED (%s): clCreateKernel(\"%s\") error (%s, %d); failing closed to CPU.\n",
+                cacheLabel, NB_OCL_STAGE_A_KERNEL_NAME, oclErrStr(err), (int)err);
+        goto cleanup;
+    }
+
+    bufIn = api->clCreateBuffer(context, CL_MEM_READ_ONLY, sizeof(inVals), NULL, &err);
+    if (!bufIn || err != CL_SUCCESS) goto alloc_fail;
+    bufOut = api->clCreateBuffer(context, CL_MEM_WRITE_ONLY, sizeof(outBits), NULL, &err);
+    if (!bufOut || err != CL_SUCCESS) goto alloc_fail;
+    bufStatus = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(statusHost), NULL, &err);
+    if (!bufStatus || err != CL_SUCCESS) goto alloc_fail;
+
+    err = api->clEnqueueWriteBuffer(queue, bufIn, CL_FALSE, 0, sizeof(inVals), inVals, 0, NULL, NULL);
+    if (err != CL_SUCCESS) goto exec_fail;
+    err = api->clEnqueueWriteBuffer(queue, bufStatus, CL_FALSE, 0, sizeof(statusHost), statusHost, 0, NULL, NULL);
+    if (err != CL_SUCCESS) goto exec_fail;
+
+    cl_int faultArg = (cl_int)faultFlags;
+    err  = api->clSetKernelArg(kCanary, 0, sizeof(cl_mem), &bufIn);
+    err |= api->clSetKernelArg(kCanary, 1, sizeof(cl_mem), &bufOut);
+    err |= api->clSetKernelArg(kCanary, 2, sizeof(cl_mem), &bufStatus);
+    err |= api->clSetKernelArg(kCanary, 3, sizeof(cl_int), &faultArg);
+    if (err != CL_SUCCESS) goto exec_fail;
+
+    {
+        const size_t gSz = 16u;
+        const size_t lSz = 16u;
+        err = api->clEnqueueNDRangeKernel(queue, kCanary, 1u, NULL, &gSz, &lSz, 0, NULL, NULL);
+        if (err != CL_SUCCESS) goto exec_fail;
+    }
+
+    err = api->clEnqueueReadBuffer(queue, bufOut, CL_FALSE, 0, sizeof(outBits), outBits, 0, NULL, NULL);
+    if (err != CL_SUCCESS) goto exec_fail;
+    err = api->clEnqueueReadBuffer(queue, bufStatus, CL_TRUE, 0, sizeof(statusHost), statusHost, 0, NULL, NULL);
+    if (err != CL_SUCCESS) goto exec_fail;
+
+    for (int i = 0; i < 16; ++i) {
+        if (outBits[i] != kExpectedBits[i]) {
+            fprintf(stderr,
+                    "[nbody_ocl] Stage A canary FAILED (%s): lane %d (%s) expected=0x%016" PRIx64 " got=0x%016" PRIx64 "; failing closed to CPU.\n",
+                    cacheLabel, i, kLaneNames[i], kExpectedBits[i], outBits[i]);
+            goto cleanup;
+        }
+    }
+    if (statusHost[1] != 0) {
+        fprintf(stderr,
+                "[nbody_ocl] Stage A canary FAILED (%s): unexpected crlibm fallback flag (status[1]=%d); failing closed to CPU.\n",
+                cacheLabel, statusHost[1]);
+        goto cleanup;
+    }
+    if (statusHost[3] == 0) {
+        fprintf(stderr,
+                "[nbody_ocl] Stage A canary FAILED (%s): Stage-2 Ziv guard did not trigger on 0x3feffffffffffffe (status[3]=0); failing closed to CPU.\n",
+                cacheLabel);
+        goto cleanup;
+    }
+
+    rc = 0;
+    goto cleanup;
+
+alloc_fail:
+    fprintf(stderr,
+            "[nbody_ocl] Stage A canary FAILED (%s): clCreateBuffer error (%s, %d); failing closed to CPU.\n",
+            cacheLabel, oclErrStr(err), (int)err);
+    goto cleanup;
+
+exec_fail:
+    fprintf(stderr,
+            "[nbody_ocl] Stage A canary FAILED (%s): dispatch/readback error (%s, %d); failing closed to CPU.\n",
+            cacheLabel, oclErrStr(err), (int)err);
+
+cleanup:
+    if (bufStatus) (void)api->clReleaseMemObject(bufStatus);
+    if (bufOut)    (void)api->clReleaseMemObject(bufOut);
+    if (bufIn)     (void)api->clReleaseMemObject(bufIn);
+    if (kCanary)   (void)api->clReleaseKernel(kCanary);
+    return rc;
+}
+
+/*
+ * TODO(Sunday): Stage B 64-body skewed deep-tree canary (Spec Sec. 4.2).
+ * Runs on Cache: MISS right after Stage A and before atomic cache commit,
+ * exercising BBoxReduce doubling, maxDepth=30 TailFinish, BottomUpRange/FlattenRange,
+ * and both useQuad=1/0 with 0/64 bit-exact diffs vs CPU.
+ */
+static int nbOclStageBSkewedTreeStub(void)
+{
+    return 0;
+}
+
+int nbOclStageCVerifyStepStub(unsigned int step)
+{
+    /* TODO(Sunday): Stage C 2-step live memcmp gate (Spec Sec. 4.3). */
+    (void)step;
+    return 0;
 }
 
 static cl_program tryLoadCachedProgram(
@@ -3305,9 +3843,18 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
                     "[nbody_cuda] CUDA init failed on %s; falling back to OpenCL on the same GPU.\n",
                     chosen.name);
             chosen.backend = NB_GPU_BACKEND_OCL;
+            chosen.doubleFpConfig = chosen.oclDoubleFpConfig;
             if (chosen.oclDriverVersion[0] != '\0') {
                 snprintf(chosen.driverVersion, sizeof(chosen.driverVersion),
                          "%s", chosen.oclDriverVersion);
+            }
+            if (chosen.oclPlatformName[0] != '\0') {
+                snprintf(chosen.platformName, sizeof(chosen.platformName),
+                         "%s", chosen.oclPlatformName);
+            }
+            if (chosen.oclPlatformVersion[0] != '\0') {
+                snprintf(chosen.platformVersion, sizeof(chosen.platformVersion),
+                         "%s", chosen.oclPlatformVersion);
             }
         } else {
             oclReleaseRuntimeOnly();
@@ -3376,23 +3923,15 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         return -1;
     }
 
-    /* Prefer OpenCL 2.0 clCreateCommandQueueWithProperties; fall back to 1.2 if needed. */
-    if (g_ocl.api.clCreateCommandQueueWithProperties) {
-        g_ocl.queue = g_ocl.api.clCreateCommandQueueWithProperties(
-            g_ocl.context, g_ocl.device, NULL, &err);
-    } else {
-        err = CL_INVALID_OPERATION;
-    }
+    /* Single in-order OpenCL 1.2 command queue (supported universally on OpenCL 1.1-3.0). */
+    err = CL_SUCCESS;
+    g_ocl.queue = g_ocl.api.clCreateCommandQueue(
+        g_ocl.context, g_ocl.device, 0, &err);
     if (!g_ocl.queue || err != CL_SUCCESS) {
-        err = CL_SUCCESS;
-        g_ocl.queue = g_ocl.api.clCreateCommandQueue(
-            g_ocl.context, g_ocl.device, 0, &err);
-        if (!g_ocl.queue || err != CL_SUCCESS) {
-            fprintf(stderr, "[nbody_ocl] Command queue creation failed (%s, %d).\n",
-                    oclErrStr(err), (int)err);
-            oclReleaseRuntimeOnly();
-            return -1;
-        }
+        fprintf(stderr, "[nbody_ocl] clCreateCommandQueue failed (%s, %d).\n",
+                oclErrStr(err), (int)err);
+        oclReleaseRuntimeOnly();
+        return -1;
     }
 
     /* Select vendor/architecture-tuned (WG_SIZE, ILIST_CAP) via zero-header device probing. */
@@ -3440,15 +3979,38 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     g_ocl.localSize = chosenWgSize;
     g_ocl.ilistCap  = chosenIlist;
 
-    /* Try on-disk HSACO binary cache first; fall back to strict IEEE-754 source build. */
+    /*
+     * Strict universal OpenCL 1.2 IEEE-754 build flags across AMD, Intel, and NVIDIA fallback.
+     * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math
+     * (except under explicit env-gated fault injector NBODY_OCL_TEST_FAULT=mad).
+     */
+    const int faultMode = getOclTestFaultMode();
+    const int stageAFaultFlags = (faultMode == NB_OCL_FAULT_STAGE_A_BIT) ? 1 : 0;
+    char buildOpts[192];
+    snprintf(buildOpts, sizeof(buildOpts), "%s -DNB_OCL_WG_SIZE=%u -DNB_OCL_ILIST_CAP=%d%s",
+             NB_OCL_BUILD_OPTIONS_STD,
+             (unsigned)chosenWgSize, chosenIlist,
+             (faultMode == NB_OCL_FAULT_MAD) ? " -cl-mad-enable -DNB_OCL_TEST_FAULT_MAD" : "");
+
+    /* Try hardened on-disk binary cache first (NULL build options on HIT); run Stage A on HIT & MISS. */
     char cachePath[NB_OCL_PATH_MAX];
-    const int haveCachePath = (buildCacheFilePath(&chosen, kernelSource, chosenWgSize, chosenIlist, cachePath, sizeof(cachePath)) == 0);
+    const int haveCachePath = (buildCacheFilePath(&g_ocl.api, &chosen, kernelSource, buildOpts,
+                                                  chosenWgSize, chosenIlist,
+                                                  cachePath, sizeof(cachePath)) == 0);
     int cacheHit = 0;
 
-    if (haveCachePath) {
+    if (haveCachePath && faultMode != NB_OCL_FAULT_MAD) {
         g_ocl.program = tryLoadCachedProgram(&g_ocl.api, g_ocl.context, g_ocl.device, cachePath);
         if (g_ocl.program != NULL) {
             cacheHit = 1;
+            if (runOclStageACanary(&g_ocl.api, g_ocl.context, g_ocl.queue, g_ocl.program,
+                                   stageAFaultFlags, "Cache: HIT") != 0) {
+                if (faultMode == NB_OCL_FAULT_NONE) {
+                    removeCacheFileQuiet(cachePath);
+                }
+                oclReleaseRuntimeOnly();
+                return -1;
+            }
         }
     }
 
@@ -3464,14 +4026,6 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
             return -1;
         }
 
-        /*
-         * Strict IEEE-754 build flags: -cl-std=CL2.0 on AMD, -cl-std=CL1.2 on non-AMD (NVIDIA/Intel).
-         * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math.
-         */
-        char buildOpts[128];
-        snprintf(buildOpts, sizeof(buildOpts), "%s -DNB_OCL_WG_SIZE=%u -DNB_OCL_ILIST_CAP=%d",
-                 chosen.isAmd ? NB_OCL_BUILD_OPTIONS_AMD : NB_OCL_BUILD_OPTIONS_STD,
-                 (unsigned)chosenWgSize, chosenIlist);
         err = g_ocl.api.clBuildProgram(
             g_ocl.program, 1u, &g_ocl.device, buildOpts, NULL, NULL);
         printBuildLogIfNeeded(&g_ocl.api, g_ocl.program, g_ocl.device, err);
@@ -3480,7 +4034,19 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
             return -1;
         }
 
-        if (haveCachePath) {
+        if (runOclStageACanary(&g_ocl.api, g_ocl.context, g_ocl.queue, g_ocl.program,
+                               stageAFaultFlags, "Cache: MISS") != 0) {
+            oclReleaseRuntimeOnly();
+            return -1;
+        }
+
+        if (nbOclStageBSkewedTreeStub() != 0) {
+            oclReleaseRuntimeOnly();
+            return -1;
+        }
+
+        /* TODO(Sunday): Stage C will defer saveBinaryAtomic until live Steps 0 & 1 match 0/N. */
+        if (haveCachePath && faultMode == NB_OCL_FAULT_NONE) {
             unsigned char* binBytes = NULL;
             size_t binSize = 0;
             if (extractProgramBinary(&g_ocl.api, g_ocl.program, g_ocl.device, &binBytes, &binSize) == 0) {
@@ -3505,19 +4071,19 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
     if (g_slot.heldDev >= 0) {
         if (g_slot.pinnedCpu >= 0) {
             fprintf(stderr,
-                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
                     chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
                     g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
                     cacheHit ? "HIT" : "MISS");
         } else {
             fprintf(stderr,
-                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Slot: GPU%d#%d | Cache: %s\n",
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Slot: GPU%d#%d | Cache: %s\n",
                     chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
                     g_slot.heldDev, g_slot.heldSlot,
                     cacheHit ? "HIT" : "MISS");
         }
     } else {
-        fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | Cache: %s\n",
+        fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Cache: %s\n",
                 chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
                 cacheHit ? "HIT" : "MISS");
     }

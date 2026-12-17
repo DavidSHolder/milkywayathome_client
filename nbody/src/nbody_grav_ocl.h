@@ -189,6 +189,13 @@ int  nbOclPhase2GravStep(
     int*   outStructErr);
 int  nbOclCheckPendingRelease(unsigned int step);
 
+/*
+ * TODO(Sunday): Stage C 2-step live memcmp cache-commit hook (Spec Sec. 4.3).
+ * Currently a no-op stub returning 0; Stage C will defer atomic cache commit
+ * on Cache: MISS until live Steps 0 & 1 match CPU with 0/N diffs on pos4/vel4/acc4.
+ */
+int  nbOclStageCVerifyStepStub(unsigned int step);
+
 /* Returns static vtable binding for backend-agnostic callers. */
 const NbGpuBackend* nbOclGetBackend(void);
 
