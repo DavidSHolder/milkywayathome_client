@@ -55,7 +55,13 @@ int  nbOclPhase2GravStep(int a, int b, double c, int d, int e, double f, double 
                          int* k, int* l, int* m)
 { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)doLf;(void)dt;(void)ax1;(void)ay1;(void)az1;(void)k;(void)l;(void)m; return -1; }
 int  nbOclCheckPendingRelease(unsigned int step) { (void)step; return 0; }
-int  nbOclStageCVerifyStepStub(unsigned int step) { (void)step; return 0; }
+int  nbOclStageCPending(void) { return 0; }
+int  nbOclStageCStepsPassed(void) { return 0; }
+int  nbOclStageCFaultStep2Enabled(void) { return 0; }
+void nbOclStageCResetSteps(void) {}
+int  nbOclStageCRecordStepPass(unsigned int simStep, int nBodies, int isPhase2)
+{ (void)simStep; (void)nBodies; (void)isPhase2; return 0; }
+void nbOclStageCFailClose(const char* reason) { (void)reason; }
 double nbOclNowMs(void)
 {
 #if defined(_WIN32)
@@ -109,12 +115,18 @@ typedef int   NbSlotLockHandle;
 
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nbody_config.h"
+#if ENABLE_CRLIBM
+#include <crlibm.h>
+#endif
 
 /* ============================================================================
  * Minimal Self-Contained OpenCL 1.2 / 2.0 ABI Declarations (Zero CL/cl.h)
@@ -354,9 +366,11 @@ typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
 #define NB_OCL_MIN_BUF_BYTES       ((size_t)64u)
 #define NB_OCL_AMD_VENDOR_ID       0x1002u
 
-#define NB_OCL_FAULT_NONE          0
-#define NB_OCL_FAULT_MAD           1
-#define NB_OCL_FAULT_STAGE_A_BIT   2
+#define NB_OCL_FAULT_NONE              0
+#define NB_OCL_FAULT_MAD               1
+#define NB_OCL_FAULT_STAGE_A_BIT       2
+#define NB_OCL_FAULT_STAGE_B_BIT       3
+#define NB_OCL_FAULT_STAGE_C_STEP2_BIT 4
 
 typedef struct OclApi {
     NbDynLibHandle                         dll;
@@ -465,6 +479,13 @@ typedef struct OclState {
     cl_mem           bufActCellB;
     cl_mem           bufBodyOct;
     size_t           capActBodies;
+
+    /* Stage C (Cache: MISS 2-step live verification & deferred cache commit) */
+    int              stageCPending;
+    int              stageCStepsPassed;
+    int              pendingCacheValid;
+    int              faultMode;
+    char             pendingCachePath[NB_OCL_PATH_MAX];
 } OclState;
 
 static OclState g_ocl;
@@ -2261,6 +2282,12 @@ static int getOclTestFaultMode(void)
     if (equalsAsciiCaseInsensitive(env, "stage_a_bit")) {
         return NB_OCL_FAULT_STAGE_A_BIT;
     }
+    if (equalsAsciiCaseInsensitive(env, "stage_b_bit")) {
+        return NB_OCL_FAULT_STAGE_B_BIT;
+    }
+    if (equalsAsciiCaseInsensitive(env, "stage_c_step2_bit")) {
+        return NB_OCL_FAULT_STAGE_C_STEP2_BIT;
+    }
     return NB_OCL_FAULT_NONE;
 }
 
@@ -2420,22 +2447,1202 @@ cleanup:
     return rc;
 }
 
-/*
- * TODO(Sunday): Stage B 64-body skewed deep-tree canary (Spec Sec. 4.2).
- * Runs on Cache: MISS right after Stage A and before atomic cache commit,
- * exercising BBoxReduce doubling, maxDepth=30 TailFinish, BottomUpRange/FlattenRange,
- * and both useQuad=1/0 with 0/64 bit-exact diffs vs CPU.
- */
-static int nbOclStageBSkewedTreeStub(void)
+/* ============================================================================
+ * Stage B: Synthetic 64-Body Skewed Deep-Tree Canary (Spec Sec. 4.2)
+ * Runs on Cache: MISS right after Stage A, exercising all 13 Phase 2 kernels:
+ *   - 10 BBoxReduce rsize doublings (1.0 -> 1024.0)
+ *   - Multi-level tree build (d=0..13) + nbTreeTailFinish (d=14..32 > 17)
+ *   - BottomUpRange/FlattenRange AND per-level BottomUp/Flatten
+ *   - nbGravity_flat for BOTH useQuad=1 (TreeCode) and useQuad=0 (SW93)
+ *   - nbExtAndLmcAdd (MN disks, NFW cr_log, LogHalo, Plummer cr_pow3, Hernquist, LMC)
+ *   - nbLeapfrogPosVel and nbLeapfrogVel
+ * Requires 0/64 exact memcmp diffs vs CPU on FlatNode[], FlatQuad[], dfsBodyOrder[],
+ * acc4, vel4, pos4, and rsize. Zero leaked OpenCL buffers on any path.
+ * ============================================================================ */
+
+#define NB_GPU_MAX_LEVELS 64
+
+typedef struct GpuTreeStateHost {
+    double rsize;
+    int    nTotalCells;
+    int    nActiveRoot;
+    int    maxDepth;
+    int    pad0;
+    int    status[4];
+    int    levelStart[NB_GPU_MAX_LEVELS];
+    int    levelCount[NB_GPU_MAX_LEVELS];
+    int    nActive[NB_GPU_MAX_LEVELS];
+} GpuTreeStateHost;
+
+typedef struct StageBFlatNodeHost {
+    double  x;
+    double  y;
+    double  z;
+    double  mass;
+    double  rcrit2;
+    int32_t nextIdx;
+    int32_t quadIdx;
+    int32_t bodyIdx;
+    int32_t eps2Idx;
+    int32_t pad0;
+    int32_t pad1;
+} StageBFlatNodeHost;
+
+typedef struct StageBFlatQuadHost {
+    double xx;
+    double xy;
+    double xz;
+    double yy;
+    double yz;
+    double zz;
+} StageBFlatQuadHost;
+
+typedef char p2_host_pot_chk[(sizeof(NbGpuPotParams) == 192) ? 1 : -1];
+typedef char p2_host_state_chk[(sizeof(GpuTreeStateHost) == 808) ? 1 : -1];
+typedef char p2_host_flatnode_chk[(sizeof(StageBFlatNodeHost) == 64) ? 1 : -1];
+typedef char p2_host_flatquad_chk[(sizeof(StageBFlatQuadHost) == 48) ? 1 : -1];
+
+#define NB_STAGE_B_NBODIES    64
+#define NB_STAGE_B_CAP_CELLS  256
+#define NB_STAGE_B_MAX_NODES  (NB_STAGE_B_CAP_CELLS + NB_STAGE_B_NBODIES)
+
+static double stageBCrLog(double x)
 {
-    return 0;
+#if ENABLE_CRLIBM
+    return log_rn(x);
+#else
+    return log(x);
+#endif
 }
 
-int nbOclStageCVerifyStepStub(unsigned int step)
+static double stageBCrPow(double x, double y)
 {
-    /* TODO(Sunday): Stage C 2-step live memcmp gate (Spec Sec. 4.3). */
-    (void)step;
-    return 0;
+#if ENABLE_CRLIBM
+    return pow_rn(x, y);
+#else
+    return pow(x, y);
+#endif
+}
+
+static double stageBCrCos(double x)
+{
+#if ENABLE_CRLIBM
+    return cos_rn(x);
+#else
+    return cos(x);
+#endif
+}
+
+static double stageBCrSin(double x)
+{
+#if ENABLE_CRLIBM
+    return sin_rn(x);
+#else
+    return sin(x);
+#endif
+}
+
+static uint64_t stageBDoubleBits(double v)
+{
+    uint64_t bits = 0ULL;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static void stageBInitConstellation(
+    double* bodyPos4,
+    double* bodyVel4,
+    int*    bodyEps2Idx)
+{
+    /* Cluster 1: 24 geometric-cascade bodies at (2^-i, 2^-(i+1), 2^-(i+2)) -> maxDepth=32 (>17, <63) */
+    double s = 1.0;
+    for (int i = 0; i < 24; ++i) {
+        bodyPos4[4 * i + 0] = s;
+        bodyPos4[4 * i + 1] = 0.5 * s;
+        bodyPos4[4 * i + 2] = 0.25 * s;
+        bodyPos4[4 * i + 3] = 0.25 + 0.05 * (double)i;
+        bodyVel4[4 * i + 0] = 0.1 * (double)(i - 12);
+        bodyVel4[4 * i + 1] = -0.05 * (double)(i + 1);
+        bodyVel4[4 * i + 2] = 0.025 * (double)((i & 7) - 3);
+        bodyVel4[4 * i + 3] = 0.0;
+        bodyEps2Idx[i] = i % 3;
+        s *= 0.5;
+    }
+
+    /* Cluster 2: 32 dense-spiral bodies around (-12.5, 8.25, -4.75) populating all 6 quad components */
+    for (int j = 0; j < 32; ++j) {
+        const int i = 24 + j;
+        const double rad = 0.15 + 0.08 * (double)j;
+        const double ang = 0.7 * (double)j;
+        const double c = stageBCrCos(ang);
+        const double sn = stageBCrSin(ang);
+        bodyPos4[4 * i + 0] = -12.5 + rad * c;
+        bodyPos4[4 * i + 1] =  8.25 + rad * sn;
+        bodyPos4[4 * i + 2] = -4.75 + 0.12 * (double)((j % 7) - 3);
+        bodyPos4[4 * i + 3] = 0.5;
+        bodyVel4[4 * i + 0] = -0.2 * sn;
+        bodyVel4[4 * i + 1] =  0.2 * c;
+        bodyVel4[4 * i + 2] =  0.04 * (double)((j % 5) - 2);
+        bodyVel4[4 * i + 3] =  0.0;
+        bodyEps2Idx[i] = (j + 1) % 3;
+    }
+
+    /* Cluster 3: 8 distant halo outliers (xyzmax=410.0 -> 10 BBoxReduce doublings: 1.0 -> 1024.0) */
+    static const double kOutliers[8][3] = {
+        {  350.0, -290.0,  410.0 },
+        { -380.0,  210.0, -150.0 },
+        {  240.0,  310.0, -275.0 },
+        { -295.0, -330.0,  260.0 },
+        {  185.0, -175.0, -320.0 },
+        { -210.0,  280.0,  305.0 },
+        {  315.0,  190.0,  220.0 },
+        { -340.0, -265.0, -355.0 }
+    };
+    for (int m = 0; m < 8; ++m) {
+        const int i = 56 + m;
+        bodyPos4[4 * i + 0] = kOutliers[m][0];
+        bodyPos4[4 * i + 1] = kOutliers[m][1];
+        bodyPos4[4 * i + 2] = kOutliers[m][2];
+        bodyPos4[4 * i + 3] = 1.25 + 0.125 * (double)m;
+        bodyVel4[4 * i + 0] = -0.01 * kOutliers[m][0];
+        bodyVel4[4 * i + 1] =  0.01 * kOutliers[m][1];
+        bodyVel4[4 * i + 2] = -0.005 * kOutliers[m][2];
+        bodyVel4[4 * i + 3] =  0.0;
+        bodyEps2Idx[i] = m % 3;
+    }
+}
+
+typedef struct StageBCpuTreeCtx {
+    const double*       bodyPos4;
+    const int*          bodyEps2Idx;
+    StageBFlatNodeHost* nodes;
+    StageBFlatQuadHost* quads;
+    int*                dfsOrder;
+    double              rootRsize;
+    double              theta;
+    int                 criterion;
+    int                 useQuad;
+    int                 nNodes;
+    int                 nQuads;
+    int                 nDfs;
+    int                 maxDepth;
+    int                 error;
+} StageBCpuTreeCtx;
+
+static double stageBCpuBmax2Inc(double cmPos, double pPos, double psize)
+{
+    const double dmin = cmPos - (pPos - (0.5 * psize));
+    const double m = fmax(dmin, psize - dmin);
+    return m * m;
+}
+
+static void stageBBuildCellCpu(
+    StageBCpuTreeCtx*   ctx,
+    const int*          idxList,
+    int                 nIdx,
+    double              cx,
+    double              cy,
+    double              cz,
+    double              qsize,
+    int                 depth,
+    double*             outCmx,
+    double*             outCmy,
+    double*             outCmz,
+    double*             outMass,
+    StageBFlatQuadHost* outQuad)
+{
+    if (ctx->error || depth >= NB_GPU_MAX_LEVELS - 1 ||
+        ctx->nNodes >= NB_STAGE_B_MAX_NODES ||
+        (ctx->useQuad && ctx->nQuads >= NB_STAGE_B_CAP_CELLS)) {
+        ctx->error = 1;
+        return;
+    }
+    if (depth > ctx->maxDepth) {
+        ctx->maxDepth = depth;
+    }
+
+    const int myNode = ctx->nNodes++;
+    const int myQuad = ctx->useQuad ? (ctx->nQuads++) : -1;
+
+    int octLists[8][NB_STAGE_B_NBODIES];
+    int octCnt[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (int i = 0; i < nIdx; ++i) {
+        const int b = idxList[i];
+        const double px = ctx->bodyPos4[4 * b + 0];
+        const double py = ctx->bodyPos4[4 * b + 1];
+        const double pz = ctx->bodyPos4[4 * b + 2];
+        const int oct = (((cx <= px) ? 4 : 0) |
+                         ((cy <= py) ? 2 : 0) |
+                         ((cz <= pz) ? 1 : 0));
+        octLists[oct][octCnt[oct]++] = b;
+    }
+
+    int    chKind[8]; /* 0=empty, 1=cell, 2=body */
+    double chCmx[8], chCmy[8], chCmz[8], chMass[8];
+    StageBFlatQuadHost chQuad[8];
+
+    double totalMass = 0.0;
+    double cmx = 0.0, cmy = 0.0, cmz = 0.0;
+
+    for (int oct = 0; oct < 8; ++oct) {
+        const int cnt = octCnt[oct];
+        if (cnt == 0) {
+            chKind[oct] = 0;
+        } else if (cnt == 1) {
+            const int b = octLists[oct][0];
+            if (ctx->nNodes >= NB_STAGE_B_MAX_NODES || ctx->nDfs >= NB_STAGE_B_NBODIES) {
+                ctx->error = 1;
+                return;
+            }
+            const double bx = ctx->bodyPos4[4 * b + 0];
+            const double by = ctx->bodyPos4[4 * b + 1];
+            const double bz = ctx->bodyPos4[4 * b + 2];
+            const double bm = ctx->bodyPos4[4 * b + 3];
+            const int bNode = ctx->nNodes++;
+            StageBFlatNodeHost bfn;
+            bfn.x       = bx;
+            bfn.y       = by;
+            bfn.z       = bz;
+            bfn.mass    = bm;
+            bfn.rcrit2  = -1.0;
+            bfn.nextIdx = bNode + 1;
+            bfn.quadIdx = -1;
+            bfn.bodyIdx = b;
+            bfn.eps2Idx = ctx->bodyEps2Idx[b];
+            bfn.pad0    = 0;
+            bfn.pad1    = 0;
+            ctx->nodes[bNode] = bfn;
+            ctx->dfsOrder[ctx->nDfs++] = b;
+
+            chKind[oct] = 2;
+            chCmx[oct]  = bx;
+            chCmy[oct]  = by;
+            chCmz[oct]  = bz;
+            chMass[oct] = bm;
+            memset(&chQuad[oct], 0, sizeof(chQuad[oct]));
+
+            totalMass = totalMass + bm;
+            cmx = cmx + (bx * bm);
+            cmy = cmy + (by * bm);
+            cmz = cmz + (bz * bm);
+        } else {
+            const double subCx = cx + (0.25 * ((oct & 4) ? qsize : -qsize));
+            const double subCy = cy + (0.25 * ((oct & 2) ? qsize : -qsize));
+            const double subCz = cz + (0.25 * ((oct & 1) ? qsize : -qsize));
+            const double subSz = 0.5 * qsize;
+            chKind[oct] = 1;
+            memset(&chQuad[oct], 0, sizeof(chQuad[oct]));
+            stageBBuildCellCpu(ctx, octLists[oct], cnt, subCx, subCy, subCz, subSz, depth + 1,
+                               &chCmx[oct], &chCmy[oct], &chCmz[oct], &chMass[oct], &chQuad[oct]);
+            if (ctx->error) return;
+
+            totalMass = totalMass + chMass[oct];
+            cmx = cmx + (chCmx[oct] * chMass[oct]);
+            cmy = cmy + (chCmy[oct] * chMass[oct]);
+            cmz = cmz + (chCmz[oct] * chMass[oct]);
+        }
+    }
+
+    if (totalMass > 0.0) {
+        cmx = cmx / totalMass;
+        cmy = cmy / totalMass;
+        cmz = cmz / totalMass;
+    } else {
+        cmx = cx;
+        cmy = cy;
+        cmz = cz;
+    }
+
+    double rcrit2;
+    if (ctx->theta <= 0.0) {
+        const double rc = 2.0 * ctx->rootRsize;
+        rcrit2 = rc * rc;
+    } else if (ctx->criterion == 0) {
+        const double dx = cmx - cx;
+        const double dy = cmy - cy;
+        const double dz = cmz - cz;
+        const double rc = (qsize / ctx->theta) + sqrt(((dx * dx) + (dy * dy)) + (dz * dz));
+        rcrit2 = rc * rc;
+    } else if (ctx->criterion == 1) {
+        double bmax2 = stageBCpuBmax2Inc(cmx, cx, qsize);
+        bmax2 = bmax2 + stageBCpuBmax2Inc(cmy, cy, qsize);
+        bmax2 = bmax2 + stageBCpuBmax2Inc(cmz, cz, qsize);
+        rcrit2 = bmax2 / (ctx->theta * ctx->theta);
+    } else {
+        const double rc = qsize / ctx->theta;
+        rcrit2 = rc * rc;
+    }
+
+    StageBFlatNodeHost fn;
+    fn.x       = cmx;
+    fn.y       = cmy;
+    fn.z       = cmz;
+    fn.mass    = totalMass;
+    fn.rcrit2  = rcrit2;
+    fn.nextIdx = ctx->nNodes;
+    fn.quadIdx = myQuad;
+    fn.bodyIdx = -1;
+    fn.eps2Idx = -1;
+    fn.pad0    = 0;
+    fn.pad1    = 0;
+    ctx->nodes[myNode] = fn;
+
+    StageBFlatQuadHost q;
+    memset(&q, 0, sizeof(q));
+    if (ctx->useQuad) {
+        double qxx = 0.0, qxy = 0.0, qxz = 0.0;
+        double qyy = 0.0, qyz = 0.0, qzz = 0.0;
+        for (int oct = 0; oct < 8; ++oct) {
+            if (chKind[oct] == 0) continue;
+            const double drx  = chCmx[oct] - cmx;
+            const double dry  = chCmy[oct] - cmy;
+            const double drz  = chCmz[oct] - cmz;
+            const double drsq = ((drx * drx) + (dry * dry)) + (drz * drz);
+            const double m    = chMass[oct];
+            if (chKind[oct] == 1) {
+                qxx = qxx + ((m * ((3.0 * (drx * drx)) - drsq)) + chQuad[oct].xx);
+                qxy = qxy + ((m * (3.0 * (drx * dry)))          + chQuad[oct].xy);
+                qxz = qxz + ((m * (3.0 * (drx * drz)))          + chQuad[oct].xz);
+                qyy = qyy + ((m * ((3.0 * (dry * dry)) - drsq)) + chQuad[oct].yy);
+                qyz = qyz + ((m * (3.0 * (dry * drz)))          + chQuad[oct].yz);
+                qzz = qzz + ((m * ((3.0 * (drz * drz)) - drsq)) + chQuad[oct].zz);
+            } else {
+                qxx = qxx + (m * ((3.0 * (drx * drx)) - drsq));
+                qxy = qxy + (m * (3.0 * (drx * dry)));
+                qxz = qxz + (m * (3.0 * (drx * drz)));
+                qyy = qyy + (m * ((3.0 * (dry * dry)) - drsq));
+                qyz = qyz + (m * (3.0 * (dry * drz)));
+                qzz = qzz + (m * ((3.0 * (drz * drz)) - drsq));
+            }
+        }
+        q.xx = qxx; q.xy = qxy; q.xz = qxz;
+        q.yy = qyy; q.yz = qyz; q.zz = qzz;
+        ctx->quads[myQuad] = q;
+    }
+
+    *outCmx  = cmx;
+    *outCmy  = cmy;
+    *outCmz  = cmz;
+    *outMass = totalMass;
+    *outQuad = q;
+}
+
+static void stageBRunCpuRefPass(
+    const double*       initPos4,
+    const double*       initVel4,
+    const int*          bodyEps2Idx,
+    const double*       eps2Matrix,
+    int                 eps2Size,
+    double              eps2Min,
+    const NbGpuPotParams* pot,
+    int                 useQuad,
+    int                 criterion,
+    double              theta,
+    double              lmcX, double lmcY, double lmcZ,
+    int                 doFusedVel,
+    int                 doPostLeapfrogPosVel,
+    int                 doPostLeapfrogVel,
+    double              dt,
+    double              acc_i_x, double acc_i_y, double acc_i_z,
+    double              acc_i1_x, double acc_i1_y, double acc_i1_z,
+    StageBFlatNodeHost* outNodes,
+    int*                outNNodes,
+    StageBFlatQuadHost* outQuads,
+    int*                outNQuads,
+    int*                outDfsOrder,
+    double*             outRsize,
+    int*                outMaxDepth,
+    double*             outPos4,
+    double*             outVel4,
+    double*             outAcc4)
+{
+    memcpy(outPos4, initPos4, NB_STAGE_B_NBODIES * 4u * sizeof(double));
+    memcpy(outVel4, initVel4, NB_STAGE_B_NBODIES * 4u * sizeof(double));
+
+    double localMax = 0.0;
+    for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+        const double ax = fabs(outPos4[4 * i + 0] - 0.0);
+        const double ay = fabs(outPos4[4 * i + 1] - 0.0);
+        const double az = fabs(outPos4[4 * i + 2] - 0.0);
+        if (ax > localMax) localMax = ax;
+        if (ay > localMax) localMax = ay;
+        if (az > localMax) localMax = az;
+    }
+    double rsize = 1.0;
+    const double limit = 2.0 * localMax;
+    while (rsize < limit) {
+        rsize = rsize * 2.0;
+    }
+
+    int allIdx[NB_STAGE_B_NBODIES];
+    for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+        allIdx[i] = i;
+    }
+
+    StageBCpuTreeCtx tctx;
+    memset(&tctx, 0, sizeof(tctx));
+    tctx.bodyPos4    = outPos4;
+    tctx.bodyEps2Idx = bodyEps2Idx;
+    tctx.nodes       = outNodes;
+    tctx.quads       = outQuads;
+    tctx.dfsOrder    = outDfsOrder;
+    tctx.rootRsize   = rsize;
+    tctx.theta       = theta;
+    tctx.criterion   = criterion;
+    tctx.useQuad     = useQuad;
+
+    double rCmx = 0.0, rCmy = 0.0, rCmz = 0.0, rMass = 0.0;
+    StageBFlatQuadHost rQuad;
+    stageBBuildCellCpu(&tctx, allIdx, NB_STAGE_B_NBODIES, 0.0, 0.0, 0.0, rsize, 0,
+                       &rCmx, &rCmy, &rCmz, &rMass, &rQuad);
+    *outNNodes   = tctx.nNodes;
+    *outNQuads   = tctx.nQuads;
+    *outRsize    = rsize;
+    *outMaxDepth = tctx.maxDepth;
+
+    /* 1. Exact scalar Barnes-Hut gravity matching nbGravity_flat */
+    for (int gid = 0; gid < NB_STAGE_B_NBODIES; ++gid) {
+        const int selfIdx = outDfsOrder[gid];
+        const double px = outPos4[4 * selfIdx + 0];
+        const double py = outPos4[4 * selfIdx + 1];
+        const double pz = outPos4[4 * selfIdx + 2];
+        const int pEps2Idx = bodyEps2Idx[selfIdx];
+        double ax = 0.0, ay = 0.0, az = 0.0;
+        int skipSelf = 0;
+        int idx = 0;
+        while (idx < tctx.nNodes) {
+            const StageBFlatNodeHost* q = &outNodes[idx];
+            const double dx = q->x - px;
+            const double dy = q->y - py;
+            const double dz = q->z - pz;
+            double drSq = ((dx * dx) + (dy * dy)) + (dz * dz);
+            if (drSq >= q->rcrit2) {
+                if (q->bodyIdx != selfIdx) {
+                    const int qEps2 = q->eps2Idx;
+                    if (qEps2 < 0) {
+                        drSq = drSq + eps2Min;
+                    } else {
+                        drSq = drSq + eps2Matrix[qEps2 * eps2Size + pEps2Idx];
+                    }
+                    const double drab = sqrt(drSq);
+                    const double phii = q->mass / drab;
+                    const double mor3 = phii / drSq;
+                    ax = ax + (mor3 * dx);
+                    ay = ay + (mor3 * dy);
+                    az = az + (mor3 * dz);
+                    if (useQuad && q->quadIdx >= 0 && q->quadIdx < tctx.nQuads) {
+                        const StageBFlatQuadHost* fq = &outQuads[q->quadIdx];
+                        const double qdrx  = ((fq->xx * dx) + (fq->xy * dy)) + (fq->xz * dz);
+                        const double qdry  = ((fq->xy * dx) + (fq->yy * dy)) + (fq->yz * dz);
+                        const double qdrz  = ((fq->xz * dx) + (fq->yz * dy)) + (fq->zz * dz);
+                        const double drQdr = ((qdrx * dx) + (qdry * dy)) + (qdrz * dz);
+                        const double dr5inv = 1.0 / ((drSq * drSq) * drab);
+                        const double phiQ   = (2.5 * (dr5inv * drQdr)) / drSq;
+                        ax = ax + (phiQ * dx);
+                        ay = ay + (phiQ * dy);
+                        az = az + (phiQ * dz);
+                        ax = ax - (dr5inv * qdrx);
+                        ay = ay - (dr5inv * qdry);
+                        az = az - (dr5inv * qdrz);
+                    }
+                } else {
+                    skipSelf = 1;
+                }
+                idx = q->nextIdx;
+            } else {
+                idx = idx + 1;
+            }
+        }
+        outAcc4[4 * selfIdx + 0] = ax;
+        outAcc4[4 * selfIdx + 1] = ay;
+        outAcc4[4 * selfIdx + 2] = az;
+        outAcc4[4 * selfIdx + 3] = skipSelf ? 1.0 : 0.0;
+    }
+
+    /* 2. External potential + LMC + optional fused LeapfrogVel using crlibm */
+    for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+        double ax = outAcc4[4 * i + 0];
+        double ay = outAcc4[4 * i + 1];
+        double az = outAcc4[4 * i + 2];
+        const double aw = outAcc4[4 * i + 3];
+        if (pot->hasExt) {
+            const double px = outPos4[4 * i + 0];
+            const double py = outPos4[4 * i + 1];
+            const double pz = outPos4[4 * i + 2];
+            const double px2 = px * px, py2 = py * py, pz2 = pz * pz;
+            const double posAbs = sqrt((px2 + py2) + pz2);
+            const double r = (posAbs <= 0.00390625) ? 0.00390625 : posAbs;
+            double ex = 0.0, ey = 0.0, ez = 0.0;
+
+            if (pot->disk1Type == 1) {
+                const double zp  = sqrt(pz2 + pot->disk1_b2);
+                const double azp = pot->disk1_a + zp;
+                const double rp  = (px2 + py2) + (azp * azp);
+                const double rth = stageBCrPow(rp, 1.5);
+                ex = (pot->disk1_negM * px) / rth;
+                ey = (pot->disk1_negM * py) / rth;
+                ez = ((pot->disk1_negM * pz) * azp) / (zp * rth);
+            }
+            if (pot->disk2Type == 1) {
+                const double zp  = sqrt(pz2 + pot->disk2_b2);
+                const double azp = pot->disk2_a + zp;
+                const double rp  = (px2 + py2) + (azp * azp);
+                const double rth = stageBCrPow(rp, 1.5);
+                ex = ex + ((pot->disk2_negM * px) / rth);
+                ey = ey + ((pot->disk2_negM * py) / rth);
+                ez = ez + (((pot->disk2_negM * pz) * azp) / (zp * rth));
+            }
+            if (pot->haloType == 1) {
+                const double zq    = pz / pot->halo_p1;
+                const double denom = ((pot->halo_p0 + px2) + py2) + (zq * zq);
+                const double k     = pot->halo_p3 / denom;
+                ex = ex + (k * px);
+                ey = ey + (k * py);
+                ez = ez + ((k * pz) / pot->halo_p2);
+            } else if (pot->haloType == 2) {
+                const double ha   = pot->halo_p0;
+                const double ar   = ha + r;
+                const double lval = stageBCrLog(ar / ha);
+                const double c    = (pot->halo_p1 / (r * r)) * ((lval / r) - (1.0 / ar));
+                ex = ex + (c * px);
+                ey = ey + (c * py);
+                ez = ez + (c * pz);
+            }
+            if (pot->sphType == 1) {
+                const double tmp = pot->sph_scale + r;
+                const double s   = pot->sph_negM / (r * (tmp * tmp));
+                ex = ex + (s * px);
+                ey = ey + (s * py);
+                ez = ez + (s * pz);
+            } else if (pot->sphType == 2) {
+                const double tmp = sqrt(pot->sph_scale2 + (r * r));
+                const double s   = pot->sph_negM / stageBCrPow(tmp, 3.0);
+                ex = ex + (s * px);
+                ey = ey + (s * py);
+                ez = ez + (s * pz);
+            }
+            if (pot->lmcType == 1 || pot->lmcType == 2) {
+                const double vx   = lmcX - px;
+                const double vy   = lmcY - py;
+                const double vz   = lmcZ - pz;
+                const double dist = sqrt(((vx * vx) + (vy * vy)) + (vz * vz));
+                double ls;
+                if (pot->lmcType == 1) {
+                    const double tmp = sqrt(pot->lmc_scale2Sq + (dist * dist));
+                    ls = pot->lmc_mass / stageBCrPow(tmp, 3.0);
+                } else {
+                    const double sd  = pot->lmc_scale + dist;
+                    const double tmp = sd * sd;
+                    ls = pot->lmc_mass / (tmp * dist);
+                }
+                ex = ex + (vx * ls);
+                ey = ey + (vy * ls);
+                ez = ez + (vz * ls);
+            }
+            ax = ax + ex;
+            ay = ay + ey;
+            az = az + ez;
+            outAcc4[4 * i + 0] = ax;
+            outAcc4[4 * i + 1] = ay;
+            outAcc4[4 * i + 2] = az;
+            outAcc4[4 * i + 3] = aw;
+        }
+        if (doFusedVel) {
+            const double dtHalf = 0.5 * dt;
+            outVel4[4 * i + 0] = outVel4[4 * i + 0] + ((ax + acc_i1_x) * dtHalf);
+            outVel4[4 * i + 1] = outVel4[4 * i + 1] + ((ay + acc_i1_y) * dtHalf);
+            outVel4[4 * i + 2] = outVel4[4 * i + 2] + ((az + acc_i1_z) * dtHalf);
+            outVel4[4 * i + 3] = 0.0;
+        }
+    }
+
+    if (doPostLeapfrogPosVel) {
+        const double dtHalf = 0.5 * dt;
+        for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+            const double vx = outVel4[4 * i + 0] + ((outAcc4[4 * i + 0] + acc_i_x) * dtHalf);
+            const double vy = outVel4[4 * i + 1] + ((outAcc4[4 * i + 1] + acc_i_y) * dtHalf);
+            const double vz = outVel4[4 * i + 2] + ((outAcc4[4 * i + 2] + acc_i_z) * dtHalf);
+            outVel4[4 * i + 0] = vx;
+            outVel4[4 * i + 1] = vy;
+            outVel4[4 * i + 2] = vz;
+            outVel4[4 * i + 3] = 0.0;
+            outPos4[4 * i + 0] = outPos4[4 * i + 0] + (vx * dt);
+            outPos4[4 * i + 1] = outPos4[4 * i + 1] + (vy * dt);
+            outPos4[4 * i + 2] = outPos4[4 * i + 2] + (vz * dt);
+        }
+    }
+    if (doPostLeapfrogVel) {
+        const double dtHalf = 0.5 * dt;
+        for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+            outVel4[4 * i + 0] = outVel4[4 * i + 0] + ((outAcc4[4 * i + 0] + acc_i1_x) * dtHalf);
+            outVel4[4 * i + 1] = outVel4[4 * i + 1] + ((outAcc4[4 * i + 1] + acc_i1_y) * dtHalf);
+            outVel4[4 * i + 2] = outVel4[4 * i + 2] + ((outAcc4[4 * i + 2] + acc_i1_z) * dtHalf);
+            outVel4[4 * i + 3] = 0.0;
+        }
+    }
+}
+
+static int runOclStageBSkewedTree(
+    const OclApi*    api,
+    cl_context       context,
+    cl_command_queue queue,
+    cl_program       program,
+    size_t           gravLocalSize,
+    int              injectBitFault,
+    int*             outMaxDepth)
+{
+    static const double kEps2Matrix[9] = {
+        0.010, 0.015, 0.025,
+        0.015, 0.040, 0.035,
+        0.025, 0.035, 0.090
+    };
+    const int    eps2Size = 3;
+    const double eps2Min  = 0.010;
+    const double dt       = 0.0025;
+    const double accIx = 0.012,  accIy = -0.008, accIz = 0.005;
+    const double accI1x = -0.007, accI1y = 0.011, accI1z = -0.004;
+    const double realEps  = DBL_EPSILON;
+    const size_t wg64     = 64u;
+    const size_t wg256    = 256u;
+    const size_t gravWg   = gravLocalSize ? gravLocalSize : NB_OCL_LOCAL_SIZE;
+    const size_t gravGlob = (((size_t)NB_STAGE_B_NBODIES + gravWg - 1u) / gravWg) * gravWg;
+
+    double initPos4[NB_STAGE_B_NBODIES * 4];
+    double initVel4[NB_STAGE_B_NBODIES * 4];
+    int    bodyEps2Idx[NB_STAGE_B_NBODIES];
+    stageBInitConstellation(initPos4, initVel4, bodyEps2Idx);
+
+    StageBFlatNodeHost cpuNodes[NB_STAGE_B_MAX_NODES];
+    StageBFlatQuadHost cpuQuads[NB_STAGE_B_CAP_CELLS];
+    StageBFlatNodeHost gpuNodes[NB_STAGE_B_MAX_NODES];
+    StageBFlatQuadHost gpuQuads[NB_STAGE_B_CAP_CELLS];
+    int    cpuDfs[NB_STAGE_B_NBODIES];
+    int    gpuDfs[NB_STAGE_B_NBODIES];
+    double cpuPos4[NB_STAGE_B_NBODIES * 4], gpuPos4[NB_STAGE_B_NBODIES * 4];
+    double cpuVel4[NB_STAGE_B_NBODIES * 4], gpuVel4[NB_STAGE_B_NBODIES * 4];
+    double cpuAcc4[NB_STAGE_B_NBODIES * 4], gpuAcc4[NB_STAGE_B_NBODIES * 4];
+
+    cl_kernel kGrav = NULL, kLfPosVel = NULL, kLfVel = NULL, kExt = NULL;
+    cl_kernel kBBox = NULL, kCnt = NULL, kCreate = NULL, kCmp = NULL, kTail = NULL;
+    cl_kernel kBu = NULL, kBuR = NULL, kFl = NULL, kFlR = NULL;
+
+    cl_mem bPos = NULL, bVel = NULL, bAcc = NULL, bType = NULL, bEps2 = NULL, bPot = NULL;
+    cl_mem bNodes = NULL, bQuads = NULL, bDfs = NULL, bCells = NULL, bState = NULL;
+    cl_mem bOctCnt = NULL, bOctLeaf = NULL, bOctChild = NULL;
+    cl_mem bActBA = NULL, bActBB = NULL, bActCA = NULL, bActCB = NULL, bBodyOct = NULL;
+
+    cl_int err = CL_SUCCESS;
+    int rc = -1;
+
+    kGrav     = api->clCreateKernel(program, NB_OCL_KERNEL_NAME, &err);            if (!kGrav || err != CL_SUCCESS) goto k_fail;
+    kLfPosVel = api->clCreateKernel(program, "nbLeapfrogPosVel", &err);            if (!kLfPosVel || err != CL_SUCCESS) goto k_fail;
+    kLfVel    = api->clCreateKernel(program, "nbLeapfrogVel", &err);               if (!kLfVel || err != CL_SUCCESS) goto k_fail;
+    kExt      = api->clCreateKernel(program, "nbExtAndLmcAdd", &err);              if (!kExt || err != CL_SUCCESS) goto k_fail;
+    kBBox     = api->clCreateKernel(program, "nbTreeBBoxInit", &err);              if (!kBBox || err != CL_SUCCESS) goto k_fail;
+    kCnt      = api->clCreateKernel(program, "nbTreeLevelCount", &err);            if (!kCnt || err != CL_SUCCESS) goto k_fail;
+    kCreate   = api->clCreateKernel(program, "nbTreeLevelCreateCells", &err);      if (!kCreate || err != CL_SUCCESS) goto k_fail;
+    kCmp      = api->clCreateKernel(program, "nbTreeLevelCompact", &err);          if (!kCmp || err != CL_SUCCESS) goto k_fail;
+    kTail     = api->clCreateKernel(program, "nbTreeTailFinish", &err);            if (!kTail || err != CL_SUCCESS) goto k_fail;
+    kBu       = api->clCreateKernel(program, "nbTreeBottomUpCofMQuad", &err);      if (!kBu || err != CL_SUCCESS) goto k_fail;
+    kBuR      = api->clCreateKernel(program, "nbTreeBottomUpCofMQuadRange", &err); if (!kBuR || err != CL_SUCCESS) goto k_fail;
+    kFl       = api->clCreateKernel(program, "nbTreeTopDownFlatten", &err);        if (!kFl || err != CL_SUCCESS) goto k_fail;
+    kFlR      = api->clCreateKernel(program, "nbTreeTopDownFlattenRange", &err);   if (!kFlR || err != CL_SUCCESS) goto k_fail;
+
+    bPos      = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(initPos4), NULL, &err);                         if (!bPos || err != CL_SUCCESS) goto b_fail;
+    bVel      = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(initVel4), NULL, &err);                         if (!bVel || err != CL_SUCCESS) goto b_fail;
+    bAcc      = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(gpuAcc4), NULL, &err);                          if (!bAcc || err != CL_SUCCESS) goto b_fail;
+    bType     = api->clCreateBuffer(context, CL_MEM_READ_ONLY,  sizeof(bodyEps2Idx), NULL, &err);                      if (!bType || err != CL_SUCCESS) goto b_fail;
+    bEps2     = api->clCreateBuffer(context, CL_MEM_READ_ONLY,  sizeof(kEps2Matrix), NULL, &err);                      if (!bEps2 || err != CL_SUCCESS) goto b_fail;
+    bPot      = api->clCreateBuffer(context, CL_MEM_READ_ONLY,  sizeof(NbGpuPotParams), NULL, &err);                   if (!bPot || err != CL_SUCCESS) goto b_fail;
+    bNodes    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(gpuNodes), NULL, &err);                         if (!bNodes || err != CL_SUCCESS) goto b_fail;
+    bQuads    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(gpuQuads), NULL, &err);                         if (!bQuads || err != CL_SUCCESS) goto b_fail;
+    bDfs      = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(gpuDfs), NULL, &err);                           if (!bDfs || err != CL_SUCCESS) goto b_fail;
+    bCells    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_CAP_CELLS * 176u, NULL, &err);      if (!bCells || err != CL_SUCCESS) goto b_fail;
+    bState    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(GpuTreeStateHost), NULL, &err);                 if (!bState || err != CL_SUCCESS) goto b_fail;
+    bOctCnt   = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_CAP_CELLS * 8u * sizeof(int), NULL, &err); if (!bOctCnt || err != CL_SUCCESS) goto b_fail;
+    bOctLeaf  = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_CAP_CELLS * 8u * sizeof(int), NULL, &err); if (!bOctLeaf || err != CL_SUCCESS) goto b_fail;
+    bOctChild = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_CAP_CELLS * 8u * sizeof(int), NULL, &err); if (!bOctChild || err != CL_SUCCESS) goto b_fail;
+    bActBA    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_NBODIES * sizeof(int), NULL, &err); if (!bActBA || err != CL_SUCCESS) goto b_fail;
+    bActBB    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_NBODIES * sizeof(int), NULL, &err); if (!bActBB || err != CL_SUCCESS) goto b_fail;
+    bActCA    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_NBODIES * sizeof(int), NULL, &err); if (!bActCA || err != CL_SUCCESS) goto b_fail;
+    bActCB    = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_NBODIES * sizeof(int), NULL, &err); if (!bActCB || err != CL_SUCCESS) goto b_fail;
+    bBodyOct  = api->clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)NB_STAGE_B_NBODIES * sizeof(unsigned char), NULL, &err); if (!bBodyOct || err != CL_SUCCESS) goto b_fail;
+
+    err = api->clEnqueueWriteBuffer(queue, bType, CL_FALSE, 0, sizeof(bodyEps2Idx), bodyEps2Idx, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+    err = api->clEnqueueWriteBuffer(queue, bEps2, CL_FALSE, 0, sizeof(kEps2Matrix), kEps2Matrix, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const int    useQuad   = (pass == 0) ? 1 : 0;
+        const int    criterion = (pass == 0) ? 0 : 1; /* 0=TreeCode, 1=SW93 */
+        const double theta     = (pass == 0) ? 1.0 : 0.8;
+        const double lmcX      = (pass == 0) ?  15.5  : -18.0;
+        const double lmcY      = (pass == 0) ? -22.25 :  14.5;
+        const double lmcZ      = (pass == 0) ?   9.75 : -11.25;
+        const int    doFusedV  = (pass == 0) ? 1 : 0;
+        const int    doPostPV  = (pass == 0) ? 1 : 0;
+        const int    doPostV   = (pass == 0) ? 0 : 1;
+
+        NbGpuPotParams pot;
+        memset(&pot, 0, sizeof(pot));
+        pot.hasExt = 1;
+        if (pass == 0) {
+            /* Pass 1: Disk1 MN + Disk2 MN + NFW Halo (cr_log) + Plummer Sph (cr_pow3) + Plummer LMC (cr_pow3) */
+            pot.disk1Type = 1; pot.disk1_a = 6.5; pot.disk1_b2 = 0.0676; pot.disk1_negM = -445865.888;
+            pot.disk2Type = 1; pot.disk2_a = 3.2; pot.disk2_b2 = 0.0900; pot.disk2_negM = -112500.0;
+            pot.haloType  = 2; pot.halo_p0 = 15.0; pot.halo_p1 = -850000.0;
+            pot.sphType   = 2; pot.sph_scale = 0.7; pot.sph_scale2 = 0.49; pot.sph_negM = -152954.402;
+            pot.lmcType   = 1; pot.lmc_mass = 65000.0; pot.lmc_scale = 8.5; pot.lmc_scale2Sq = 72.25;
+        } else {
+            /* Pass 2: Disk1 MN + Logarithmic Halo + Hernquist Sph + Hernquist LMC */
+            pot.disk1Type = 1; pot.disk1_a = 6.5; pot.disk1_b2 = 0.0676; pot.disk1_negM = -445865.888;
+            pot.haloType  = 1; pot.halo_p0 = 144.0; pot.halo_p1 = 0.9; pot.halo_p2 = 0.81; pot.halo_p3 = -10800.0;
+            pot.sphType   = 1; pot.sph_scale = 0.7; pot.sph_negM = -152954.402;
+            pot.lmcType   = 2; pot.lmc_mass = 50000.0; pot.lmc_scale = 10.0; pot.lmc_scale2Sq = 100.0;
+        }
+
+        int    cpuNNodes = 0, cpuNQuads = 0, cpuMaxDepth = 0;
+        double cpuRsize = 0.0;
+        stageBRunCpuRefPass(initPos4, initVel4, bodyEps2Idx, kEps2Matrix, eps2Size, eps2Min,
+                            &pot, useQuad, criterion, theta, lmcX, lmcY, lmcZ,
+                            doFusedV, doPostPV, doPostV, dt,
+                            accIx, accIy, accIz, accI1x, accI1y, accI1z,
+                            cpuNodes, &cpuNNodes, cpuQuads, &cpuNQuads, cpuDfs,
+                            &cpuRsize, &cpuMaxDepth, cpuPos4, cpuVel4, cpuAcc4);
+
+        GpuTreeStateHost stInit;
+        memset(&stInit, 0, sizeof(stInit));
+        stInit.rsize = 1.0;
+
+        err = api->clEnqueueWriteBuffer(queue, bPos,   CL_FALSE, 0, sizeof(initPos4), initPos4, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueWriteBuffer(queue, bVel,   CL_FALSE, 0, sizeof(initVel4), initVel4, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueWriteBuffer(queue, bPot,   CL_FALSE, 0, sizeof(pot),      &pot,     0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueWriteBuffer(queue, bState, CL_FALSE, 0, sizeof(stInit),   &stInit,  0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+
+        /* 1. BBoxReduce + root init */
+        cl_int nArg = NB_STAGE_B_NBODIES;
+        err  = api->clSetKernelArg(kBBox, 0, sizeof(cl_mem), &bPos);
+        err |= api->clSetKernelArg(kBBox, 1, sizeof(cl_mem), &bCells);
+        err |= api->clSetKernelArg(kBBox, 2, sizeof(cl_mem), &bOctCnt);
+        err |= api->clSetKernelArg(kBBox, 3, sizeof(cl_mem), &bActBA);
+        err |= api->clSetKernelArg(kBBox, 4, sizeof(cl_mem), &bActCA);
+        err |= api->clSetKernelArg(kBBox, 5, sizeof(cl_mem), &bState);
+        err |= api->clSetKernelArg(kBBox, 6, sizeof(cl_int), &nArg);
+        if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueNDRangeKernel(queue, kBBox, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+        if (err != CL_SUCCESS) goto exec_fail;
+
+        /* 2. Multi-kernel top-down d=0..13 + single-WG nbTreeTailFinish d=14..maxDepth (>17) */
+        const int dSplit = 14;
+        const cl_int capCellsArg = NB_STAGE_B_CAP_CELLS;
+        for (int d = 0; d < dSplit; ++d) {
+            cl_mem actBIn  = (d & 1) ? bActBB : bActBA;
+            cl_mem actCIn  = (d & 1) ? bActCB : bActCA;
+            cl_mem actBOut = (d & 1) ? bActBA : bActBB;
+            cl_mem actCOut = (d & 1) ? bActCA : bActCB;
+            cl_int lvlArg  = (cl_int)d;
+
+            err  = api->clSetKernelArg(kCnt, 0, sizeof(cl_mem), &bPos);
+            err |= api->clSetKernelArg(kCnt, 1, sizeof(cl_mem), &bCells);
+            err |= api->clSetKernelArg(kCnt, 2, sizeof(cl_mem), &actBIn);
+            err |= api->clSetKernelArg(kCnt, 3, sizeof(cl_mem), &actCIn);
+            err |= api->clSetKernelArg(kCnt, 4, sizeof(cl_mem), &bBodyOct);
+            err |= api->clSetKernelArg(kCnt, 5, sizeof(cl_mem), &bOctCnt);
+            err |= api->clSetKernelArg(kCnt, 6, sizeof(cl_mem), &bOctLeaf);
+            err |= api->clSetKernelArg(kCnt, 7, sizeof(cl_mem), &bState);
+            err |= api->clSetKernelArg(kCnt, 8, sizeof(cl_int), &lvlArg);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kCnt, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+
+            err  = api->clSetKernelArg(kCreate, 0, sizeof(cl_mem), &bCells);
+            err |= api->clSetKernelArg(kCreate, 1, sizeof(cl_mem), &bOctCnt);
+            err |= api->clSetKernelArg(kCreate, 2, sizeof(cl_mem), &bOctLeaf);
+            err |= api->clSetKernelArg(kCreate, 3, sizeof(cl_mem), &bOctChild);
+            err |= api->clSetKernelArg(kCreate, 4, sizeof(cl_mem), &bState);
+            err |= api->clSetKernelArg(kCreate, 5, sizeof(cl_int), &lvlArg);
+            err |= api->clSetKernelArg(kCreate, 6, sizeof(cl_int), &capCellsArg);
+            err |= api->clSetKernelArg(kCreate, 7, sizeof(double), &realEps);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kCreate, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+
+            err  = api->clSetKernelArg(kCmp, 0, sizeof(cl_mem), &actBIn);
+            err |= api->clSetKernelArg(kCmp, 1, sizeof(cl_mem), &actCIn);
+            err |= api->clSetKernelArg(kCmp, 2, sizeof(cl_mem), &bBodyOct);
+            err |= api->clSetKernelArg(kCmp, 3, sizeof(cl_mem), &bOctChild);
+            err |= api->clSetKernelArg(kCmp, 4, sizeof(cl_mem), &actBOut);
+            err |= api->clSetKernelArg(kCmp, 5, sizeof(cl_mem), &actCOut);
+            err |= api->clSetKernelArg(kCmp, 6, sizeof(cl_mem), &bState);
+            err |= api->clSetKernelArg(kCmp, 7, sizeof(cl_int), &lvlArg);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kCmp, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+
+        {
+            cl_int startArg = (cl_int)dSplit;
+            err  = api->clSetKernelArg(kTail,  0, sizeof(cl_mem), &bPos);
+            err |= api->clSetKernelArg(kTail,  1, sizeof(cl_mem), &bCells);
+            err |= api->clSetKernelArg(kTail,  2, sizeof(cl_mem), &bActBA);
+            err |= api->clSetKernelArg(kTail,  3, sizeof(cl_mem), &bActCA);
+            err |= api->clSetKernelArg(kTail,  4, sizeof(cl_mem), &bActBB);
+            err |= api->clSetKernelArg(kTail,  5, sizeof(cl_mem), &bActCB);
+            err |= api->clSetKernelArg(kTail,  6, sizeof(cl_mem), &bBodyOct);
+            err |= api->clSetKernelArg(kTail,  7, sizeof(cl_mem), &bOctCnt);
+            err |= api->clSetKernelArg(kTail,  8, sizeof(cl_mem), &bOctLeaf);
+            err |= api->clSetKernelArg(kTail,  9, sizeof(cl_mem), &bOctChild);
+            err |= api->clSetKernelArg(kTail, 10, sizeof(cl_mem), &bState);
+            err |= api->clSetKernelArg(kTail, 11, sizeof(cl_int), &startArg);
+            err |= api->clSetKernelArg(kTail, 12, sizeof(cl_int), &capCellsArg);
+            err |= api->clSetKernelArg(kTail, 13, sizeof(double), &realEps);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kTail, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+
+        GpuTreeStateHost st;
+        memset(&st, 0, sizeof(st));
+        err = api->clEnqueueReadBuffer(queue, bState, CL_TRUE, 0, sizeof(st), &st, 0, NULL, NULL);
+        if (err != CL_SUCCESS) goto exec_fail;
+
+        if (st.status[2] != 0 || st.status[3] != 0 ||
+            stageBDoubleBits(st.rsize) != stageBDoubleBits(cpuRsize) ||
+            st.maxDepth != cpuMaxDepth || st.maxDepth <= 17 ||
+            st.maxDepth >= NB_GPU_MAX_LEVELS - 1) {
+            fprintf(stderr,
+                    "[nbody_ocl] Stage B canary FAILED (useQuad=%d): tree state mismatch (rsize=%.1f/%.1f depth=%d/%d status=[%d,%d,%d,%d]); failing closed to CPU.\n",
+                    useQuad, st.rsize, cpuRsize, st.maxDepth, cpuMaxDepth,
+                    st.status[0], st.status[1], st.status[2], st.status[3]);
+            goto cleanup;
+        }
+
+        const int nNodes = st.nTotalCells + st.nActiveRoot;
+        const int nQuads = useQuad ? st.nTotalCells : 0;
+        if (nNodes != cpuNNodes || nQuads != cpuNQuads ||
+            nNodes > NB_STAGE_B_MAX_NODES || nQuads > NB_STAGE_B_CAP_CELLS) {
+            fprintf(stderr,
+                    "[nbody_ocl] Stage B canary FAILED (useQuad=%d): node/quad count mismatch (nodes=%d/%d quads=%d/%d); failing closed to CPU.\n",
+                    useQuad, nNodes, cpuNNodes, nQuads, cpuNQuads);
+            goto cleanup;
+        }
+        if (pass == 0 && outMaxDepth) {
+            *outMaxDepth = st.maxDepth;
+        }
+
+        /* 3. Bottom-up CofM + Quad: Pass 0 uses Range kernels; Pass 1 also exercises per-level kernel */
+        cl_int critArg = (cl_int)criterion;
+        cl_int quadArg = (cl_int)useQuad;
+        if (pass == 0) {
+            const int ranges[2][2] = { { st.maxDepth, 3 }, { 2, 0 } };
+            for (int r = 0; r < 2; ++r) {
+                cl_int dHi = (cl_int)ranges[r][0], dLo = (cl_int)ranges[r][1];
+                err  = api->clSetKernelArg(kBuR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kBuR, 1, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kBuR, 2, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kBuR, 3, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kBuR, 4, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kBuR, 5, sizeof(cl_int), &critArg);
+                err |= api->clSetKernelArg(kBuR, 6, sizeof(double), &theta);
+                err |= api->clSetKernelArg(kBuR, 7, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kBuR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+        } else {
+            {
+                cl_int dHi = (cl_int)st.maxDepth, dLo = 11;
+                err  = api->clSetKernelArg(kBuR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kBuR, 1, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kBuR, 2, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kBuR, 3, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kBuR, 4, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kBuR, 5, sizeof(cl_int), &critArg);
+                err |= api->clSetKernelArg(kBuR, 6, sizeof(double), &theta);
+                err |= api->clSetKernelArg(kBuR, 7, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kBuR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+            for (int d = 10; d >= 3; --d) {
+                if (st.levelCount[d] <= 0) continue;
+                cl_int lvlArg = (cl_int)d;
+                err  = api->clSetKernelArg(kBu, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kBu, 1, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kBu, 2, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kBu, 3, sizeof(cl_int), &lvlArg);
+                err |= api->clSetKernelArg(kBu, 4, sizeof(cl_int), &critArg);
+                err |= api->clSetKernelArg(kBu, 5, sizeof(double), &theta);
+                err |= api->clSetKernelArg(kBu, 6, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kBu, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+            {
+                cl_int dHi = 2, dLo = 0;
+                err  = api->clSetKernelArg(kBuR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kBuR, 1, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kBuR, 2, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kBuR, 3, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kBuR, 4, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kBuR, 5, sizeof(cl_int), &critArg);
+                err |= api->clSetKernelArg(kBuR, 6, sizeof(double), &theta);
+                err |= api->clSetKernelArg(kBuR, 7, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kBuR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+        }
+
+        /* 4. Top-down DFS Flatten: Pass 0 uses Range kernels; Pass 1 also exercises per-level kernel */
+        if (pass == 0) {
+            const int ranges[2][2] = { { 0, 2 }, { 3, st.maxDepth } };
+            for (int r = 0; r < 2; ++r) {
+                cl_int dLo = (cl_int)ranges[r][0], dHi = (cl_int)ranges[r][1];
+                err  = api->clSetKernelArg(kFlR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kFlR, 1, sizeof(cl_mem), &bType);
+                err |= api->clSetKernelArg(kFlR, 2, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kFlR, 3, sizeof(cl_mem), &bNodes);
+                err |= api->clSetKernelArg(kFlR, 4, sizeof(cl_mem), &bQuads);
+                err |= api->clSetKernelArg(kFlR, 5, sizeof(cl_mem), &bDfs);
+                err |= api->clSetKernelArg(kFlR, 6, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kFlR, 7, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kFlR, 8, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kFlR, 9, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kFlR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+        } else {
+            {
+                cl_int dLo = 0, dHi = 2;
+                err  = api->clSetKernelArg(kFlR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kFlR, 1, sizeof(cl_mem), &bType);
+                err |= api->clSetKernelArg(kFlR, 2, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kFlR, 3, sizeof(cl_mem), &bNodes);
+                err |= api->clSetKernelArg(kFlR, 4, sizeof(cl_mem), &bQuads);
+                err |= api->clSetKernelArg(kFlR, 5, sizeof(cl_mem), &bDfs);
+                err |= api->clSetKernelArg(kFlR, 6, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kFlR, 7, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kFlR, 8, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kFlR, 9, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kFlR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+            for (int d = 3; d <= 10; ++d) {
+                if (st.levelCount[d] <= 0) continue;
+                cl_int lvlArg = (cl_int)d;
+                err  = api->clSetKernelArg(kFl, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kFl, 1, sizeof(cl_mem), &bType);
+                err |= api->clSetKernelArg(kFl, 2, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kFl, 3, sizeof(cl_mem), &bNodes);
+                err |= api->clSetKernelArg(kFl, 4, sizeof(cl_mem), &bQuads);
+                err |= api->clSetKernelArg(kFl, 5, sizeof(cl_mem), &bDfs);
+                err |= api->clSetKernelArg(kFl, 6, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kFl, 7, sizeof(cl_int), &lvlArg);
+                err |= api->clSetKernelArg(kFl, 8, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kFl, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+            {
+                cl_int dLo = 11, dHi = (cl_int)st.maxDepth;
+                err  = api->clSetKernelArg(kFlR, 0, sizeof(cl_mem), &bPos);
+                err |= api->clSetKernelArg(kFlR, 1, sizeof(cl_mem), &bType);
+                err |= api->clSetKernelArg(kFlR, 2, sizeof(cl_mem), &bCells);
+                err |= api->clSetKernelArg(kFlR, 3, sizeof(cl_mem), &bNodes);
+                err |= api->clSetKernelArg(kFlR, 4, sizeof(cl_mem), &bQuads);
+                err |= api->clSetKernelArg(kFlR, 5, sizeof(cl_mem), &bDfs);
+                err |= api->clSetKernelArg(kFlR, 6, sizeof(cl_mem), &bState);
+                err |= api->clSetKernelArg(kFlR, 7, sizeof(cl_int), &dLo);
+                err |= api->clSetKernelArg(kFlR, 8, sizeof(cl_int), &dHi);
+                err |= api->clSetKernelArg(kFlR, 9, sizeof(cl_int), &quadArg);
+                if (err != CL_SUCCESS) goto exec_fail;
+                err = api->clEnqueueNDRangeKernel(queue, kFlR, 1u, NULL, &wg256, &wg256, 0, NULL, NULL);
+                if (err != CL_SUCCESS) goto exec_fail;
+            }
+        }
+
+        /* 5. nbGravity_flat */
+        {
+            cl_int nNodesArg = (cl_int)nNodes, nQuadsArg = (cl_int)nQuads;
+            cl_int eps2SzArg = (cl_int)eps2Size;
+            err  = api->clSetKernelArg(kGrav,  0, sizeof(cl_mem), &bNodes);
+            err |= api->clSetKernelArg(kGrav,  1, sizeof(cl_int), &nNodesArg);
+            err |= api->clSetKernelArg(kGrav,  2, sizeof(cl_mem), &bQuads);
+            err |= api->clSetKernelArg(kGrav,  3, sizeof(cl_int), &nQuadsArg);
+            err |= api->clSetKernelArg(kGrav,  4, sizeof(cl_mem), &bDfs);
+            err |= api->clSetKernelArg(kGrav,  5, sizeof(cl_mem), &bPos);
+            err |= api->clSetKernelArg(kGrav,  6, sizeof(cl_mem), &bType);
+            err |= api->clSetKernelArg(kGrav,  7, sizeof(cl_int), &nArg);
+            err |= api->clSetKernelArg(kGrav,  8, sizeof(cl_mem), &bEps2);
+            err |= api->clSetKernelArg(kGrav,  9, sizeof(cl_int), &eps2SzArg);
+            err |= api->clSetKernelArg(kGrav, 10, sizeof(double), &eps2Min);
+            err |= api->clSetKernelArg(kGrav, 11, sizeof(cl_int), &quadArg);
+            err |= api->clSetKernelArg(kGrav, 12, sizeof(cl_mem), &bAcc);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kGrav, 1u, NULL, &gravGlob, &gravWg, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+
+        /* 6. nbExtAndLmcAdd */
+        {
+            cl_int doLfArg = (cl_int)doFusedV;
+            err  = api->clSetKernelArg(kExt,  0, sizeof(cl_mem), &bPos);
+            err |= api->clSetKernelArg(kExt,  1, sizeof(cl_mem), &bVel);
+            err |= api->clSetKernelArg(kExt,  2, sizeof(cl_mem), &bAcc);
+            err |= api->clSetKernelArg(kExt,  3, sizeof(cl_mem), &bPot);
+            err |= api->clSetKernelArg(kExt,  4, sizeof(cl_mem), &bState);
+            err |= api->clSetKernelArg(kExt,  5, sizeof(cl_int), &nArg);
+            err |= api->clSetKernelArg(kExt,  6, sizeof(double), &lmcX);
+            err |= api->clSetKernelArg(kExt,  7, sizeof(double), &lmcY);
+            err |= api->clSetKernelArg(kExt,  8, sizeof(double), &lmcZ);
+            err |= api->clSetKernelArg(kExt,  9, sizeof(cl_int), &doLfArg);
+            err |= api->clSetKernelArg(kExt, 10, sizeof(double), &dt);
+            err |= api->clSetKernelArg(kExt, 11, sizeof(double), &accI1x);
+            err |= api->clSetKernelArg(kExt, 12, sizeof(double), &accI1y);
+            err |= api->clSetKernelArg(kExt, 13, sizeof(double), &accI1z);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kExt, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+
+        /* 7. nbLeapfrogPosVel (Pass 0) / nbLeapfrogVel (Pass 1) */
+        if (doPostPV) {
+            err  = api->clSetKernelArg(kLfPosVel, 0, sizeof(cl_mem), &bPos);
+            err |= api->clSetKernelArg(kLfPosVel, 1, sizeof(cl_mem), &bVel);
+            err |= api->clSetKernelArg(kLfPosVel, 2, sizeof(cl_mem), &bAcc);
+            err |= api->clSetKernelArg(kLfPosVel, 3, sizeof(cl_int), &nArg);
+            err |= api->clSetKernelArg(kLfPosVel, 4, sizeof(double), &dt);
+            err |= api->clSetKernelArg(kLfPosVel, 5, sizeof(double), &accIx);
+            err |= api->clSetKernelArg(kLfPosVel, 6, sizeof(double), &accIy);
+            err |= api->clSetKernelArg(kLfPosVel, 7, sizeof(double), &accIz);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kLfPosVel, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+        if (doPostV) {
+            err  = api->clSetKernelArg(kLfVel, 0, sizeof(cl_mem), &bVel);
+            err |= api->clSetKernelArg(kLfVel, 1, sizeof(cl_mem), &bAcc);
+            err |= api->clSetKernelArg(kLfVel, 2, sizeof(cl_int), &nArg);
+            err |= api->clSetKernelArg(kLfVel, 3, sizeof(double), &dt);
+            err |= api->clSetKernelArg(kLfVel, 4, sizeof(double), &accI1x);
+            err |= api->clSetKernelArg(kLfVel, 5, sizeof(double), &accI1y);
+            err |= api->clSetKernelArg(kLfVel, 6, sizeof(double), &accI1z);
+            if (err != CL_SUCCESS) goto exec_fail;
+            err = api->clEnqueueNDRangeKernel(queue, kLfVel, 1u, NULL, &wg64, &wg64, 0, NULL, NULL);
+            if (err != CL_SUCCESS) goto exec_fail;
+        }
+
+        /* Read back all outputs and verify 0/64 exact bit-for-bit memcmp */
+        err = api->clEnqueueReadBuffer(queue, bNodes, CL_FALSE, 0, (size_t)nNodes * sizeof(StageBFlatNodeHost), gpuNodes, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        if (useQuad && nQuads > 0) {
+            err = api->clEnqueueReadBuffer(queue, bQuads, CL_FALSE, 0, (size_t)nQuads * sizeof(StageBFlatQuadHost), gpuQuads, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        }
+        err = api->clEnqueueReadBuffer(queue, bDfs,   CL_FALSE, 0, sizeof(gpuDfs),  gpuDfs,  0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueReadBuffer(queue, bAcc,   CL_FALSE, 0, sizeof(gpuAcc4), gpuAcc4, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueReadBuffer(queue, bVel,   CL_FALSE, 0, sizeof(gpuVel4), gpuVel4, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueReadBuffer(queue, bPos,   CL_FALSE, 0, sizeof(gpuPos4), gpuPos4, 0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+        err = api->clEnqueueReadBuffer(queue, bState, CL_TRUE,  0, sizeof(st),      &st,     0, NULL, NULL); if (err != CL_SUCCESS) goto exec_fail;
+
+        if (pass == 0 && injectBitFault) {
+            uint64_t bits = stageBDoubleBits(gpuAcc4[0]);
+            bits ^= 1ULL;
+            memcpy(&gpuAcc4[0], &bits, sizeof(bits));
+        }
+
+        if (st.status[0] != 0 || st.status[1] != 0 || st.status[2] != 0 || st.status[3] != 0) {
+            fprintf(stderr,
+                    "[nbody_ocl] Stage B canary FAILED (useQuad=%d): unexpected status=[%d,%d,%d,%d]; failing closed to CPU.\n",
+                    useQuad, st.status[0], st.status[1], st.status[2], st.status[3]);
+            goto cleanup;
+        }
+        if (memcmp(gpuNodes, cpuNodes, (size_t)nNodes * sizeof(StageBFlatNodeHost)) != 0) {
+            fprintf(stderr, "[nbody_ocl] Stage B canary FAILED (useQuad=%d): FlatNode[] mismatch; failing closed to CPU.\n", useQuad);
+            goto cleanup;
+        }
+        if (useQuad && nQuads > 0 &&
+            memcmp(gpuQuads, cpuQuads, (size_t)nQuads * sizeof(StageBFlatQuadHost)) != 0) {
+            fprintf(stderr, "[nbody_ocl] Stage B canary FAILED (useQuad=%d): FlatQuad[] mismatch; failing closed to CPU.\n", useQuad);
+            goto cleanup;
+        }
+        if (memcmp(gpuDfs, cpuDfs, sizeof(gpuDfs)) != 0) {
+            fprintf(stderr, "[nbody_ocl] Stage B canary FAILED (useQuad=%d): dfsBodyOrder[] mismatch; failing closed to CPU.\n", useQuad);
+            goto cleanup;
+        }
+        for (int i = 0; i < NB_STAGE_B_NBODIES; ++i) {
+            if (memcmp(&gpuAcc4[4 * i], &cpuAcc4[4 * i], 4u * sizeof(double)) != 0) {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage B canary FAILED (useQuad=%d): acc4 mismatch at body %d (cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); failing closed to CPU.\n",
+                        useQuad, i, stageBDoubleBits(cpuAcc4[4 * i]), stageBDoubleBits(gpuAcc4[4 * i]));
+                goto cleanup;
+            }
+            if (memcmp(&gpuVel4[4 * i], &cpuVel4[4 * i], 4u * sizeof(double)) != 0) {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage B canary FAILED (useQuad=%d): vel4 mismatch at body %d (cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); failing closed to CPU.\n",
+                        useQuad, i, stageBDoubleBits(cpuVel4[4 * i]), stageBDoubleBits(gpuVel4[4 * i]));
+                goto cleanup;
+            }
+            if (memcmp(&gpuPos4[4 * i], &cpuPos4[4 * i], 4u * sizeof(double)) != 0) {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage B canary FAILED (useQuad=%d): pos4 mismatch at body %d (cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); failing closed to CPU.\n",
+                        useQuad, i, stageBDoubleBits(cpuPos4[4 * i]), stageBDoubleBits(gpuPos4[4 * i]));
+                goto cleanup;
+            }
+        }
+    }
+
+    rc = 0;
+    goto cleanup;
+
+k_fail:
+    fprintf(stderr, "[nbody_ocl] Stage B canary FAILED: clCreateKernel error (%s, %d); failing closed to CPU.\n",
+            oclErrStr(err), (int)err);
+    goto cleanup;
+
+b_fail:
+    fprintf(stderr, "[nbody_ocl] Stage B canary FAILED: clCreateBuffer error (%s, %d); failing closed to CPU.\n",
+            oclErrStr(err), (int)err);
+    goto cleanup;
+
+exec_fail:
+    fprintf(stderr, "[nbody_ocl] Stage B canary FAILED: dispatch/readback error (%s, %d); failing closed to CPU.\n",
+            oclErrStr(err), (int)err);
+
+cleanup:
+    if (bBodyOct)  (void)api->clReleaseMemObject(bBodyOct);
+    if (bActCB)    (void)api->clReleaseMemObject(bActCB);
+    if (bActCA)    (void)api->clReleaseMemObject(bActCA);
+    if (bActBB)    (void)api->clReleaseMemObject(bActBB);
+    if (bActBA)    (void)api->clReleaseMemObject(bActBA);
+    if (bOctChild) (void)api->clReleaseMemObject(bOctChild);
+    if (bOctLeaf)  (void)api->clReleaseMemObject(bOctLeaf);
+    if (bOctCnt)   (void)api->clReleaseMemObject(bOctCnt);
+    if (bState)    (void)api->clReleaseMemObject(bState);
+    if (bCells)    (void)api->clReleaseMemObject(bCells);
+    if (bDfs)      (void)api->clReleaseMemObject(bDfs);
+    if (bQuads)    (void)api->clReleaseMemObject(bQuads);
+    if (bNodes)    (void)api->clReleaseMemObject(bNodes);
+    if (bPot)      (void)api->clReleaseMemObject(bPot);
+    if (bEps2)     (void)api->clReleaseMemObject(bEps2);
+    if (bType)     (void)api->clReleaseMemObject(bType);
+    if (bAcc)      (void)api->clReleaseMemObject(bAcc);
+    if (bVel)      (void)api->clReleaseMemObject(bVel);
+    if (bPos)      (void)api->clReleaseMemObject(bPos);
+    if (kFlR)      (void)api->clReleaseKernel(kFlR);
+    if (kFl)       (void)api->clReleaseKernel(kFl);
+    if (kBuR)      (void)api->clReleaseKernel(kBuR);
+    if (kBu)       (void)api->clReleaseKernel(kBu);
+    if (kTail)     (void)api->clReleaseKernel(kTail);
+    if (kCmp)      (void)api->clReleaseKernel(kCmp);
+    if (kCreate)   (void)api->clReleaseKernel(kCreate);
+    if (kCnt)      (void)api->clReleaseKernel(kCnt);
+    if (kBBox)     (void)api->clReleaseKernel(kBBox);
+    if (kExt)      (void)api->clReleaseKernel(kExt);
+    if (kLfVel)    (void)api->clReleaseKernel(kLfVel);
+    if (kLfPosVel) (void)api->clReleaseKernel(kLfPosVel);
+    if (kGrav)     (void)api->clReleaseKernel(kGrav);
+    return rc;
 }
 
 static cl_program tryLoadCachedProgram(
@@ -3998,8 +5205,12 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
                                                   chosenWgSize, chosenIlist,
                                                   cachePath, sizeof(cachePath)) == 0);
     int cacheHit = 0;
+    int stageBMaxDepth = 0;
+    const int skipCacheLoad = (faultMode == NB_OCL_FAULT_MAD ||
+                               faultMode == NB_OCL_FAULT_STAGE_B_BIT ||
+                               faultMode == NB_OCL_FAULT_STAGE_C_STEP2_BIT);
 
-    if (haveCachePath && faultMode != NB_OCL_FAULT_MAD) {
+    if (haveCachePath && !skipCacheLoad) {
         g_ocl.program = tryLoadCachedProgram(&g_ocl.api, g_ocl.context, g_ocl.device, cachePath);
         if (g_ocl.program != NULL) {
             cacheHit = 1;
@@ -4011,6 +5222,11 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
                 oclReleaseRuntimeOnly();
                 return -1;
             }
+            g_ocl.stageCPending = 0;
+            g_ocl.stageCStepsPassed = 0;
+            g_ocl.pendingCacheValid = 0;
+            g_ocl.faultMode = faultMode;
+            g_ocl.pendingCachePath[0] = '\0';
         }
     }
 
@@ -4040,19 +5256,23 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
             return -1;
         }
 
-        if (nbOclStageBSkewedTreeStub() != 0) {
+        if (runOclStageBSkewedTree(&g_ocl.api, g_ocl.context, g_ocl.queue, g_ocl.program,
+                                   g_ocl.localSize,
+                                   (faultMode == NB_OCL_FAULT_STAGE_B_BIT) ? 1 : 0,
+                                   &stageBMaxDepth) != 0) {
             oclReleaseRuntimeOnly();
             return -1;
         }
 
-        /* TODO(Sunday): Stage C will defer saveBinaryAtomic until live Steps 0 & 1 match 0/N. */
-        if (haveCachePath && faultMode == NB_OCL_FAULT_NONE) {
-            unsigned char* binBytes = NULL;
-            size_t binSize = 0;
-            if (extractProgramBinary(&g_ocl.api, g_ocl.program, g_ocl.device, &binBytes, &binSize) == 0) {
-                saveBinaryAtomic(cachePath, binBytes, binSize);
-                free(binBytes);
-            }
+        /* Defer atomic cache commit until Stage C passes 2 live steps with 0/N diffs. */
+        g_ocl.stageCPending = 1;
+        g_ocl.stageCStepsPassed = 0;
+        g_ocl.faultMode = faultMode;
+        g_ocl.pendingCacheValid = (haveCachePath && faultMode == NB_OCL_FAULT_NONE) ? 1 : 0;
+        if (g_ocl.pendingCacheValid) {
+            snprintf(g_ocl.pendingCachePath, sizeof(g_ocl.pendingCachePath), "%s", cachePath);
+        } else {
+            g_ocl.pendingCachePath[0] = '\0';
         }
     }
 
@@ -4068,24 +5288,31 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 
     g_ocl.ready = 1;
 
+    char gateSummary[64];
+    if (cacheHit) {
+        snprintf(gateSummary, sizeof(gateSummary), "StageA: PASS");
+    } else {
+        snprintf(gateSummary, sizeof(gateSummary), "StageA+B: PASS(d=%d) | StageC: PENDING", stageBMaxDepth);
+    }
+
     if (g_slot.heldDev >= 0) {
         if (g_slot.pinnedCpu >= 0) {
             fprintf(stderr,
-                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | %s | Slot: GPU%d#%d (P-core CPU %d) | Cache: %s\n",
                     chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
-                    g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
+                    gateSummary, g_slot.heldDev, g_slot.heldSlot, g_slot.pinnedCpu,
                     cacheHit ? "HIT" : "MISS");
         } else {
             fprintf(stderr,
-                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Slot: GPU%d#%d | Cache: %s\n",
+                    "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | %s | Slot: GPU%d#%d | Cache: %s\n",
                     chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
-                    g_slot.heldDev, g_slot.heldSlot,
+                    gateSummary, g_slot.heldDev, g_slot.heldSlot,
                     cacheHit ? "HIT" : "MISS");
         }
     } else {
-        fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | StageA: PASS | Cache: %s\n",
+        fprintf(stderr, "[nbody_ocl] Initialized GPU: %s | CUs: %u | Driver: %s | CL1.2 | %s | Cache: %s\n",
                 chosen.name, (unsigned)chosen.computeUnits, chosen.driverVersion,
-                cacheHit ? "HIT" : "MISS");
+                gateSummary, cacheHit ? "HIT" : "MISS");
     }
 
     return 0;
@@ -4770,23 +5997,6 @@ int nbOclRunGravity(
 /* ============================================================================
  * r5 Full GPU-Resident Phase 2 OpenCL Implementation (0.0 drift, 0 FP64 FMA)
  * ============================================================================ */
-
-#define NB_GPU_MAX_LEVELS 64
-
-typedef struct GpuTreeStateHost {
-    double rsize;
-    int    nTotalCells;
-    int    nActiveRoot;
-    int    maxDepth;
-    int    pad0;
-    int    status[4];
-    int    levelStart[NB_GPU_MAX_LEVELS];
-    int    levelCount[NB_GPU_MAX_LEVELS];
-    int    nActive[NB_GPU_MAX_LEVELS];
-} GpuTreeStateHost;
-
-typedef char p2_host_pot_chk[(sizeof(NbGpuPotParams) == 192) ? 1 : -1];
-typedef char p2_host_state_chk[(sizeof(GpuTreeStateHost) == 808) ? 1 : -1];
 
 static size_t roundUpWg(size_t n, size_t wg)
 {
@@ -5919,6 +7129,90 @@ int nbOclCheckPendingRelease(unsigned int step)
     loadSlotConfig(&tmpCfg);
     int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? tmpCfg.gpuSlots[g_slot.heldDev] : 0;
     return (g_slot.heldSlot >= limit) ? 1 : 0;
+}
+
+int nbOclStageCPending(void)
+{
+    if (g_cuda.ready || !g_ocl.ready) {
+        return 0;
+    }
+    return g_ocl.stageCPending ? 1 : 0;
+}
+
+int nbOclStageCStepsPassed(void)
+{
+    return g_ocl.stageCStepsPassed;
+}
+
+int nbOclStageCFaultStep2Enabled(void)
+{
+    return (g_ocl.faultMode == NB_OCL_FAULT_STAGE_C_STEP2_BIT) ? 1 : 0;
+}
+
+void nbOclStageCResetSteps(void)
+{
+    if (g_ocl.stageCPending) {
+        g_ocl.stageCStepsPassed = 0;
+    }
+}
+
+int nbOclStageCRecordStepPass(unsigned int simStep, int nBodies, int isPhase2)
+{
+    if (g_cuda.ready || !g_ocl.ready || !g_ocl.stageCPending) {
+        return 0;
+    }
+    g_ocl.stageCStepsPassed++;
+    if (g_ocl.stageCStepsPassed < 2) {
+        return 0;
+    }
+
+    g_ocl.stageCPending = 0;
+    int committed = 0;
+    if (g_ocl.pendingCacheValid && g_ocl.pendingCachePath[0] != '\0' &&
+        g_ocl.program && g_ocl.device) {
+        unsigned char* binBytes = NULL;
+        size_t binSize = 0;
+        if (extractProgramBinary(&g_ocl.api, g_ocl.program, g_ocl.device, &binBytes, &binSize) == 0) {
+            saveBinaryAtomic(g_ocl.pendingCachePath, binBytes, binSize);
+            free(binBytes);
+            committed = 1;
+        }
+    }
+    g_ocl.pendingCacheValid = 0;
+    fprintf(stderr,
+            "[nbody_ocl] Stage C PASS (2/2 live %s steps, 0/%d diffs at step %u); cache commit=%s.\n",
+            isPhase2 ? "Phase2" : "r4", nBodies, simStep, committed ? "OK" : "SKIPPED");
+    return 1;
+}
+
+void nbOclStageCFailClose(const char* reason)
+{
+    if (reason && reason[0] != '\0') {
+        fprintf(stderr,
+                "[nbody_ocl] Stage C FAILED (%s); suppressing cache commit and falling back to Pure CPU SIMD.\n",
+                reason);
+    }
+    g_ocl.pendingCacheValid = 0;
+    g_ocl.stageCPending = 0;
+    g_ocl.stageCStepsPassed = 0;
+    g_ocl.pendingCachePath[0] = '\0';
+
+    const int heldDev = g_slot.heldDev;
+    const int manualMode = g_slot.manualMode;
+    oclReleaseRuntimeOnly();
+
+    if (!manualMode) {
+        releaseHeldSlotMutex();
+        if (heldDev >= 0 && heldDev < NB_OCL_MAX_MANAGED_GPUS) {
+            g_slot.devUnavailable[heldDev] = 1;
+        }
+        if (heldDev == 0 || !hasAnyAvailableConfiguredGpu(&g_slot.cachedCfg)) {
+            g_slot.noGpuOnHost = 1;
+            restoreScheduling();
+        } else {
+            applyECoreQuarantine(&g_slot.cachedCfg);
+        }
+    }
 }
 
 void nbOclShutdown(void)

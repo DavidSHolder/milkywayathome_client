@@ -357,6 +357,67 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     real barTime = st->step * dt - st->previousForwardTime;
 
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+    /* Stage C (Cache: MISS): run full GPU Phase 2 step vs exact CPU reference step with clean rollback. */
+    if (nbGpuPhase2IsActive() && nbGpuPhase2StageCPending())
+    {
+        const real savedRsize = st->tree.rsize;
+        const mwbool savedIncest = st->treeIncest;
+        const mwbool savedStructErr = st->tree.structureError;
+
+        int gpuOk = (nbGpuPhase2LeapfrogPosVel(ctx, st, acc_i) == 0);
+        if (ctx->LMC)
+        {
+            acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime),
+                              dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel,
+                                                    ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
+            advancePosVel_LMC(st, dt, acc_LMC, acc_i);
+        }
+
+        double gpuRsize = 0.0;
+        int gpuIncest = 0, gpuCrFallback = 0, gpuStructErr = 0;
+        if (gpuOk)
+        {
+            gpuOk = (nbGpuPhase2RunStepForStageC(ctx, st, acc_i1,
+                                                 &gpuRsize, &gpuIncest,
+                                                 &gpuCrFallback, &gpuStructErr) == 0);
+        }
+
+        /* Run exact CPU reference step from untouched pre-step bodytab/acctab. */
+        st->tree.rsize = savedRsize;
+        st->treeIncest = savedIncest;
+        st->tree.structureError = savedStructErr;
+        advancePosVel(st, st->nbody, dt, acc_i);
+        rc = nbGravMapCpuRef(ctx, st);
+        advanceVelocities(st, st->nbody, dt, acc_i1);
+        if (ctx->LMC)
+        {
+            acc_LMC = mw_addv(nbExtAcceleration(&ctx->pot, st->LMCpos, barTime),
+                              dynamicalFriction_LMC(&ctx->pot, st->LMCpos, st->LMCvel,
+                                                    ctx->LMCmass, ctx->LMCDynaFric, barTime, ctx->coulomb_log));
+            advanceVelocities_LMC(st, dt, acc_LMC, acc_i1);
+        }
+
+        if (!gpuOk || gpuStructErr || nbStatusIsFatal(rc))
+        {
+            nbGpuPhase2AbortStageC(!gpuOk ? "Phase 2 Stage C GPU step/download error" :
+                                   gpuStructErr ? "Phase 2 Stage C GPU structure error" :
+                                   "fatal CPU reference step status");
+        }
+        else
+        {
+            (void) nbGpuPhase2FinishStageCStep(ctx, st, gpuRsize, gpuIncest, gpuCrFallback, savedIncest);
+        }
+
+        st->step++;
+        #ifdef NBODY_BLENDER_OUTPUT
+            blenderPrintBodies(st, ctx);
+            printf("Frame: %d\n", (int)(st->step));
+        #endif
+        return rc;
+    }
+#endif
+
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     const int doProf = nbOclProfileEnabled();
     double tLf = 0.0;
     if (mw_unlikely(doProf))

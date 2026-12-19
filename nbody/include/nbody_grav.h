@@ -47,6 +47,15 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
                                 int doLeapfrogVel, mwvector acc_i1, int* outVelDone);
 int nbGpuPhase2LeapfrogPosVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i);
 int nbGpuPhase2LeapfrogVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1);
+int nbGpuPhase2StageCPending(void);
+NBodyStatus nbGravMapCpuRef(const NBodyCtx* ctx, NBodyState* st);
+int nbGpuPhase2RunStepForStageC(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1,
+                                double* outGpuRsize, int* outGpuIncest,
+                                int* outGpuCrFallback, int* outGpuStructErr);
+int nbGpuPhase2FinishStageCStep(const NBodyCtx* ctx, NBodyState* st,
+                                double gpuRsize, int gpuIncest, int gpuCrFallback,
+                                mwbool savedIncest);
+void nbGpuPhase2AbortStageC(const char* reason);
 #endif
 
 #ifdef __cplusplus
