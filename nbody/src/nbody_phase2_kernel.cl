@@ -980,6 +980,12 @@ void nbTreeTailFinish(
                         cellOctChild[base + oct] = 0;
                         continue;
                     }
+                    if ((level + 1) >= (NB_GPU_MAX_LEVELS - 1)) {
+                        atomic_or(&state->status[1], 1);
+                        cells[cIdx].subp[oct] = 0;
+                        cellOctChild[base + oct] = 0;
+                        continue;
+                    }
                     const int newCell = atomic_inc(&state->nTotalCells);
                     if (newCell >= capCells) {
                         atomic_or(&state->status[3], 1);

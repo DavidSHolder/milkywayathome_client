@@ -86,6 +86,7 @@ const NbGpuBackend* nbOclGetBackend(void) { return &g_nbCpuOnlyBackend; }
 #endif
 
 #if defined(_WIN32)
+#include <io.h>
 #include <windows.h>
 #define CL_API_CALL __stdcall
 #define CL_CALLBACK __stdcall
@@ -1458,6 +1459,8 @@ static int selectGpuDeviceEx(
                 const int allowRusticl = (envRusticl && envRusticl[0] != '\0' && strcmp(envRusticl, "0") != 0);
                 const char* envLegacy12 = getenv("NBODY_OCL_ALLOW_LEGACY_12");
                 const int allowLegacy12 = (envLegacy12 && envLegacy12[0] != '\0' && strcmp(envLegacy12, "0") != 0);
+                const char* envNonLc = getenv("NBODY_OCL_ALLOW_NON_LC");
+                const int allowNonLc = allowLegacy12 || (envNonLc && envNonLc[0] != '\0' && strcmp(envNonLc, "0") != 0);
                 const int minDevVer = allowLegacy12 ? 102 : 200;
 
                 for (cl_uint p = 0; p < nPlatforms; ++p) {
@@ -1579,17 +1582,21 @@ static int selectGpuDeviceEx(
                                      containsAsciiCaseInsensitive(cand.vendor, "AMD") ||
                                      containsAsciiCaseInsensitive(cand.vendor, "Advanced Micro Devices");
 
-                        const int isAmdPlatform = containsAsciiCaseInsensitive(platName, "AMD") ||
-                                                  (cand.isAmd && !containsAsciiCaseInsensitive(platName, "rusticl"));
-                        if (isAmdPlatform &&
-                            (containsAsciiCaseInsensitive(cand.driverVersion, "hsail") ||
-                             containsAsciiCaseInsensitive(cand.driverVersion, "cal") ||
-                             containsAsciiCaseInsensitive(cand.driverVersion, "vm") ||
-                             !containsAsciiCaseInsensitive(cand.driverVersion, ",lc)"))) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): AMD non-LC backend (HSAIL/CAL/VM or missing ',LC)').\n",
-                                    cand.name, cand.driverVersion);
-                            continue;
+                        const int isAmdPlatform = containsAsciiCaseInsensitive(platName, "AMD");
+                        if (isAmdPlatform && !allowNonLc) {
+                            const int hasLc = containsAsciiCaseInsensitive(cand.driverVersion, ",lc)") ||
+                                              containsAsciiCaseInsensitive(cand.driverVersion, ", lc)");
+                            const int isLegacyAmd = containsAsciiCaseInsensitive(cand.driverVersion, "hsail") ||
+                                                    containsAsciiCaseInsensitive(cand.driverVersion, "(cal)") ||
+                                                    containsAsciiCaseInsensitive(cand.driverVersion, ",cal)") ||
+                                                    containsAsciiCaseInsensitive(cand.driverVersion, "(vm)") ||
+                                                    containsAsciiCaseInsensitive(cand.driverVersion, ",vm)");
+                            if (isLegacyAmd || !hasLc) {
+                                fprintf(stderr,
+                                        "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): AMD non-LC backend (HSAIL/CAL/VM or missing ',LC)'; set NBODY_OCL_ALLOW_NON_LC=1 or NBODY_OCL_ALLOW_LEGACY_12=1 to opt in).\n",
+                                        cand.name, cand.driverVersion);
+                                continue;
+                            }
                         }
 
                         const char* fp64FailReason = NULL;
@@ -2066,8 +2073,8 @@ static int buildCacheFilePath(
         return -1;
     }
 
-    char devSan[96];
-    char drvSan[96];
+    char devSan[49];
+    char drvSan[33];
     sanitizeForFilename(chosen->name, devSan, sizeof(devSan));
     sanitizeForFilename(chosen->driverVersion, drvSan, sizeof(drvSan));
 
@@ -2106,7 +2113,7 @@ static int buildCacheFilePath(
     int n = snprintf(outPath, outPathCap, "%s/nbGravity_v197_%s_%s_wg%u_il%d_%016" PRIx64 ".hsaco",
                      cacheDir, devSan, drvSan, (unsigned)wgSize, ilistCap, hash);
 #endif
-    return (n > 0 && (size_t)n < outPathCap) ? 0 : -1;
+    return (n > 0 && (size_t)n + 16u < outPathCap) ? 0 : -1;
 }
 
 static int extractProgramBinary(
@@ -2196,7 +2203,7 @@ static int nbPathToWide(const char* src, wchar_t* dst, int dstCap)
 }
 #endif
 
-static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_t size)
+static int saveBinaryAtomic(const char* path, const unsigned char* bytes, size_t size)
 {
     char tmpPath[NB_OCL_PATH_MAX + 32];
 #if defined(_WIN32)
@@ -2206,22 +2213,37 @@ static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_
 #endif
     int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%lu", path, pid);
     if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
-        return;
+        return -1;
     }
 
     FILE* fp = fopen(tmpPath, "wb");
     if (!fp) {
-        return;
+        return -1;
     }
     size_t written = fwrite(bytes, 1u, size, fp);
+    int flushRc = fflush(fp);
+    int syncRc = 0;
+    if (written == size && flushRc == 0) {
+#if defined(_WIN32)
+        int fd = _fileno(fp);
+        if (fd < 0 || _commit(fd) != 0) {
+            syncRc = -1;
+        }
+#else
+        int fd = fileno(fp);
+        if (fd < 0 || fsync(fd) != 0) {
+            syncRc = -1;
+        }
+#endif
+    }
     int closeRc = fclose(fp);
-    if (written != size || closeRc != 0) {
+    if (written != size || flushRc != 0 || syncRc != 0 || closeRc != 0) {
 #if defined(_WIN32)
         (void)DeleteFileA(tmpPath);
 #else
         (void)unlink(tmpPath);
 #endif
-        return;
+        return -1;
     }
 #if defined(_WIN32)
     wchar_t wTmp[NB_OCL_PATH_MAX + 32];
@@ -2246,10 +2268,13 @@ static void saveBinaryAtomic(const char* path, const unsigned char* bytes, size_
     } else {
         (void)DeleteFileA(tmpPath);
     }
+    return moved ? 0 : -1;
 #else
     if (rename(tmpPath, path) != 0) {
         (void)unlink(tmpPath);
+        return -1;
     }
+    return 0;
 #endif
 }
 
@@ -2438,6 +2463,9 @@ exec_fail:
     fprintf(stderr,
             "[nbody_ocl] Stage A canary FAILED (%s): dispatch/readback error (%s, %d); failing closed to CPU.\n",
             cacheLabel, oclErrStr(err), (int)err);
+    if (queue && api->clFinish) {
+        (void)api->clFinish(queue);
+    }
 
 cleanup:
     if (bufStatus) (void)api->clReleaseMemObject(bufStatus);
@@ -3608,6 +3636,9 @@ b_fail:
 exec_fail:
     fprintf(stderr, "[nbody_ocl] Stage B canary FAILED: dispatch/readback error (%s, %d); failing closed to CPU.\n",
             oclErrStr(err), (int)err);
+    if (queue && api->clFinish) {
+        (void)api->clFinish(queue);
+    }
 
 cleanup:
     if (bBodyOct)  (void)api->clReleaseMemObject(bBodyOct);
@@ -6389,6 +6420,9 @@ static int cudaPhase2GravStep(
     if (stPtr->status[2] != 0 || stPtr->status[3] != 0) {
         return 3;
     }
+    if (stPtr->status[1] != 0) {
+        return -1; /* crlibm fallback or tree depth cap: sync cleanly to CPU nbGravMap */
+    }
 
     const int maxDepth    = stPtr->maxDepth;
     const int nTotalCells = stPtr->nTotalCells;
@@ -6606,27 +6640,35 @@ int nbOclPhase2UploadState(
     st.rsize = initialRsize;
 
     cl_int err;
+    int queuedAsync = 0;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyPos4, CL_FALSE, 0, pos4Bytes, bodyPos4, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
+    queuedAsync = 1;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyVel4, CL_FALSE, 0, pos4Bytes, bodyVel4, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
     if (outAcc4) {
         err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufOutAcc4, CL_FALSE, 0, pos4Bytes, outAcc4, 0, NULL, NULL);
-        if (err != CL_SUCCESS) return -1;
+        if (err != CL_SUCCESS) goto upload_fail;
     }
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufBodyType, CL_FALSE, 0, typeBytes, bodyEps2Idx, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufEps2,     CL_FALSE, 0, eps2Bytes, eps2Matrix, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufPotParams, CL_FALSE, 0, sizeof(NbGpuPotParams), potParams, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
     err = g_ocl.api.clEnqueueWriteBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE,  0, sizeof(GpuTreeStateHost), &st, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto upload_fail;
 
     g_ocl.bodyTypeUploadedBytes = typeBytes;
     g_ocl.eps2UploadedBytes     = eps2Bytes;
     g_ocl.p2PrevMaxDepth        = 0;
     return 0;
+
+upload_fail:
+    if (queuedAsync && g_ocl.queue && g_ocl.api.clFinish) {
+        (void)g_ocl.api.clFinish(g_ocl.queue);
+    }
+    return -1;
 }
 
 int nbOclPhase2DownloadState(
@@ -6650,25 +6692,35 @@ int nbOclPhase2DownloadState(
     memset(&st, 0, sizeof(st));
 
     cl_int err;
+    int queuedAsync = 0;
     if (bodyPos4) {
         err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufBodyPos4, CL_FALSE, 0, pos4Bytes, bodyPos4, 0, NULL, NULL);
-        if (err != CL_SUCCESS) return -1;
+        if (err != CL_SUCCESS) goto download_fail;
+        queuedAsync = 1;
     }
     if (bodyVel4) {
         err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufBodyVel4, CL_FALSE, 0, pos4Bytes, bodyVel4, 0, NULL, NULL);
-        if (err != CL_SUCCESS) return -1;
+        if (err != CL_SUCCESS) goto download_fail;
+        queuedAsync = 1;
     }
     if (outAcc4) {
         err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufOutAcc4, CL_FALSE, 0, pos4Bytes, outAcc4, 0, NULL, NULL);
-        if (err != CL_SUCCESS) return -1;
+        if (err != CL_SUCCESS) goto download_fail;
+        queuedAsync = 1;
     }
     err = g_ocl.api.clEnqueueReadBuffer(g_ocl.queue, g_ocl.bufTreeState, CL_TRUE, 0, sizeof(GpuTreeStateHost), &st, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return -1;
+    if (err != CL_SUCCESS) goto download_fail;
 
     if (outRsize)          *outRsize          = st.rsize;
     if (outIncest)         *outIncest         = st.status[0];
     if (outCrlibmFallback) *outCrlibmFallback = st.status[1];
     return 0;
+
+download_fail:
+    if (queuedAsync && g_ocl.queue && g_ocl.api.clFinish) {
+        (void)g_ocl.api.clFinish(g_ocl.queue);
+    }
+    return -1;
 }
 
 int nbOclPhase2LeapfrogPosVel(
@@ -6888,6 +6940,9 @@ int nbOclPhase2GravStep(
 
     if (st.status[2] != 0 || st.status[3] != 0) {
         return 3; /* structure error or overflow */
+    }
+    if (st.status[1] != 0) {
+        return -1; /* crlibm fallback or tree depth cap: sync cleanly to CPU nbGravMap */
     }
 
     g_ocl.p2PrevMaxDepth = st.maxDepth;
@@ -7167,21 +7222,25 @@ int nbOclStageCRecordStepPass(unsigned int simStep, int nBodies, int isPhase2)
     }
 
     g_ocl.stageCPending = 0;
-    int committed = 0;
-    if (g_ocl.pendingCacheValid && g_ocl.pendingCachePath[0] != '\0' &&
-        g_ocl.program && g_ocl.device) {
+    const char* commitStatus = "SKIPPED";
+    if (!isPhase2) {
+        commitStatus = "SKIPPED (r4-only)";
+    } else if (g_ocl.pendingCacheValid && g_ocl.pendingCachePath[0] != '\0' &&
+               g_ocl.program && g_ocl.device) {
         unsigned char* binBytes = NULL;
         size_t binSize = 0;
         if (extractProgramBinary(&g_ocl.api, g_ocl.program, g_ocl.device, &binBytes, &binSize) == 0) {
-            saveBinaryAtomic(g_ocl.pendingCachePath, binBytes, binSize);
+            int saveRc = saveBinaryAtomic(g_ocl.pendingCachePath, binBytes, binSize);
             free(binBytes);
-            committed = 1;
+            commitStatus = (saveRc == 0) ? "OK" : "FAILED";
+        } else {
+            commitStatus = "FAILED";
         }
     }
     g_ocl.pendingCacheValid = 0;
     fprintf(stderr,
             "[nbody_ocl] Stage C PASS (2/2 live %s steps, 0/%d diffs at step %u); cache commit=%s.\n",
-            isPhase2 ? "Phase2" : "r4", nBodies, simStep, committed ? "OK" : "SKIPPED");
+            isPhase2 ? "Phase2" : "r4", nBodies, simStep, commitStatus);
     return 1;
 }
 

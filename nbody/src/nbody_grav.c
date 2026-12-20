@@ -2486,6 +2486,7 @@ static int nbTryMapForceBodyOcl(
     const int doVerify = (!g_oclVerifiedOnce && nbOclVerifyEnabled());
     const int doStageCR4 = nbOclStageCPending();
     const mwbool savedIncestR4 = st->treeIncest;
+    int gpuIncestR4 = 0;
     const int hasExtPot = (ctx->potentialType != EXTERNAL_POTENTIAL_NONE);
     int mismatches = 0;
     int firstMismatchIdx = -1;
@@ -2503,7 +2504,7 @@ static int nbTryMapForceBodyOcl(
     {
         if (mw_unlikely(acc4[4 * i + 3] < 0.5))
         {
-            nbReportTreeIncest(ctx, st);
+            gpuIncestR4 = 1;
         }
 
         mwvector gpuAcc = ZERO_VECTOR;
@@ -2575,17 +2576,33 @@ static int nbTryMapForceBodyOcl(
 
     if (doStageCR4)
     {
-        if (mismatches > 0)
+        const int cpuIncestR4 = (st->treeIncest != 0) ? 1 : 0;
+        const int incestMismatch = (!savedIncestR4 && (gpuIncestR4 != cpuIncestR4));
+        if (mismatches > 0 || incestMismatch)
         {
             st->treeIncest = savedIncestR4;
-            fprintf(stderr,
-                    "[nbody_ocl] Stage C FAILED on r4 live step %d/2 (sim step %u): %d / %d mismatches (first body=%d cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
-                    nbOclStageCStepsPassed() + 1, st->step, mismatches, nbody, firstMismatchIdx,
-                    nbDoubleBits(firstCpu.x), nbDoubleBits(firstGpu.x));
+            if (mismatches > 0)
+            {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage C FAILED on r4 live step %d/2 (sim step %u): %d / %d mismatches (first body=%d cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
+                        nbOclStageCStepsPassed() + 1, st->step, mismatches, nbody, firstMismatchIdx,
+                        nbDoubleBits(firstCpu.x), nbDoubleBits(firstGpu.x));
+            }
+            else
+            {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage C FAILED on r4 live step %d/2 (sim step %u): treeIncest mismatch (cpu=%d gpu=%d); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
+                        nbOclStageCStepsPassed() + 1, st->step, cpuIncestR4, gpuIncestR4);
+            }
             nbOclStageCFailClose(NULL);
             return 0;
         }
         (void) nbOclStageCRecordStepPass(st->step, nbody, 0);
+    }
+
+    if (gpuIncestR4)
+    {
+        nbReportTreeIncest(ctx, st);
     }
 
     return 1;
@@ -3663,6 +3680,10 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
     }
     if (rc != 0)
     {
+        if (crFallback)
+        {
+            fprintf(stderr, "[nbody_ocl] Phase 2 depth cap or crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
+        }
         (void) nbGpuPhase2SyncToHost(ctx, st, 1);
         return nbGravMap(ctx, st);
     }
