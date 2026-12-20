@@ -1611,6 +1611,15 @@ static void nbGravity2(const NBodyCtx* ctx,
     const int pi0 = p0->eps2Index;
     const int pi1 = p1->eps2Index;
     const int sameEpsIdx = (pi0 == pi1);
+    const int isEps2Two = (eps2_size == 2);
+    NB_ALIGN16 double epsRows[2][2];
+    if (mw_likely(isEps2Two))
+    {
+        epsRows[0][0] = eps2_array[pi0];
+        epsRows[0][1] = eps2_array[pi1];
+        epsRows[1][0] = eps2_array[2 + pi0];
+        epsRows[1][1] = eps2_array[2 + pi1];
+    }
 
     const __m128d vone = _mm_set1_pd(1.0);
     const __m128d v2p5 = _mm_set1_pd(2.5);
@@ -1655,10 +1664,18 @@ static void nbGravity2(const NBodyCtx* ctx,
             if (mw_likely(evalMask != 0))
             {
                 const __m128d vmask = _mm_load_pd((const double*) g_sse2MaskTable[evalMask]);
-                const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
-                const __m128d veps = sameEpsIdx
-                    ? _mm_set1_pd(qrow[pi0])
-                    : _mm_set_pd(qrow[pi1], qrow[pi0]);
+                __m128d veps;
+                if (mw_likely(isEps2Two))
+                {
+                    veps = _mm_load_pd(epsRows[q->eps2Idx]);
+                }
+                else
+                {
+                    const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
+                    veps = sameEpsIdx
+                        ? _mm_set1_pd(qrow[pi0])
+                        : _mm_set_pd(qrow[pi1], qrow[pi0]);
+                }
                 const __m128d vdrSqSoft = nb_sse2_select(vone, _mm_add_pd(vdrSq, veps), vmask);
                 const __m128d vdrab = _mm_sqrt_pd(vdrSqSoft);
                 const __m128d vphii = _mm_div_pd(_mm_set1_pd(q->mass), vdrab);
@@ -1883,6 +1900,19 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
     const int pi2 = p2->eps2Index;
     const int pi3 = p3->eps2Index;
     const int sameEpsIdx = (pi0 == pi1 && pi0 == pi2 && pi0 == pi3);
+    const int isEps2Two = (eps2_size == 2);
+    NB_ALIGN16 double epsRows[2][4];
+    if (mw_likely(isEps2Two))
+    {
+        epsRows[0][0] = eps2_array[pi0];
+        epsRows[0][1] = eps2_array[pi1];
+        epsRows[0][2] = eps2_array[pi2];
+        epsRows[0][3] = eps2_array[pi3];
+        epsRows[1][0] = eps2_array[2 + pi0];
+        epsRows[1][1] = eps2_array[2 + pi1];
+        epsRows[1][2] = eps2_array[2 + pi2];
+        epsRows[1][3] = eps2_array[2 + pi3];
+    }
 
     const __m256d vone = _mm256_set1_pd(1.0);
     const __m256d v2p5 = _mm256_set1_pd(2.5);
@@ -1929,10 +1959,18 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
             if (mw_likely(evalMask != 0))
             {
                 const __m256d vmask = _mm256_load_pd((const double*) g_avx2MaskTable[evalMask]);
-                const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
-                const __m256d veps = sameEpsIdx
-                    ? _mm256_broadcast_sd(&qrow[pi0])
-                    : _mm256_set_pd(qrow[pi3], qrow[pi2], qrow[pi1], qrow[pi0]);
+                __m256d veps;
+                if (mw_likely(isEps2Two))
+                {
+                    veps = _mm256_loadu_pd(epsRows[q->eps2Idx]);
+                }
+                else
+                {
+                    const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
+                    veps = sameEpsIdx
+                        ? _mm256_broadcast_sd(&qrow[pi0])
+                        : _mm256_set_pd(qrow[pi3], qrow[pi2], qrow[pi1], qrow[pi0]);
+                }
                 const __m256d vdrSqSoft = _mm256_blendv_pd(vone, _mm256_add_pd(vdrSq, veps), vmask);
                 const __m256d vdrab = _mm256_sqrt_pd(vdrSqSoft);
                 const __m256d vphii = _mm256_div_pd(_mm256_broadcast_sd(&q->mass), vdrab);
@@ -2144,6 +2182,27 @@ NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
     const int pi7 = p[7]->eps2Index;
     const int sameEpsIdx = (pi0 == pi1 && pi0 == pi2 && pi0 == pi3 &&
                             pi0 == pi4 && pi0 == pi5 && pi0 == pi6 && pi0 == pi7);
+    const int isEps2Two = (eps2_size == 2);
+    NB_ALIGN16 double epsRows[2][8];
+    if (mw_likely(isEps2Two))
+    {
+        epsRows[0][0] = eps2_array[pi0];
+        epsRows[0][1] = eps2_array[pi1];
+        epsRows[0][2] = eps2_array[pi2];
+        epsRows[0][3] = eps2_array[pi3];
+        epsRows[0][4] = eps2_array[pi4];
+        epsRows[0][5] = eps2_array[pi5];
+        epsRows[0][6] = eps2_array[pi6];
+        epsRows[0][7] = eps2_array[pi7];
+        epsRows[1][0] = eps2_array[2 + pi0];
+        epsRows[1][1] = eps2_array[2 + pi1];
+        epsRows[1][2] = eps2_array[2 + pi2];
+        epsRows[1][3] = eps2_array[2 + pi3];
+        epsRows[1][4] = eps2_array[2 + pi4];
+        epsRows[1][5] = eps2_array[2 + pi5];
+        epsRows[1][6] = eps2_array[2 + pi6];
+        epsRows[1][7] = eps2_array[2 + pi7];
+    }
 
     const __m512d vone = _mm512_set1_pd(1.0);
     const __m512d v2p5 = _mm512_set1_pd(2.5);
@@ -2194,11 +2253,19 @@ NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
             if (mw_likely(evalMask != 0u))
             {
                 const __mmask8 kmask = (__mmask8) evalMask;
-                const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
-                const __m512d veps = sameEpsIdx
-                    ? _mm512_set1_pd(qrow[pi0])
-                    : _mm512_set_pd(qrow[pi7], qrow[pi6], qrow[pi5], qrow[pi4],
-                                    qrow[pi3], qrow[pi2], qrow[pi1], qrow[pi0]);
+                __m512d veps;
+                if (mw_likely(isEps2Two))
+                {
+                    veps = _mm512_loadu_pd(epsRows[q->eps2Idx]);
+                }
+                else
+                {
+                    const real* qrow = &eps2_array[q->eps2Idx * eps2_size];
+                    veps = sameEpsIdx
+                        ? _mm512_set1_pd(qrow[pi0])
+                        : _mm512_set_pd(qrow[pi7], qrow[pi6], qrow[pi5], qrow[pi4],
+                                        qrow[pi3], qrow[pi2], qrow[pi1], qrow[pi0]);
+                }
                 const __m512d vdrSqSoft = _mm512_mask_blend_pd(kmask, vone, _mm512_add_pd(vdrSq, veps));
                 const __m512d vdrab = _mm512_sqrt_pd(vdrSqSoft);
                 const __m512d vphii = _mm512_div_pd(_mm512_set1_pd(q->mass), vdrab);
