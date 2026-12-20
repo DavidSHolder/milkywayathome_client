@@ -1681,7 +1681,60 @@ static void nbGravity2(const NBodyCtx* ctx,
             const int acceptMask = activeMask & geMask;
             const int descendMask = activeMask & ~geMask;
 
-            if (acceptMask != 0)
+            /* All physical lanes accept this quad. Preserve the original FP order. */
+            if (acceptMask == 0x3 && useQuad && q->quadIdx >= 0)
+            {
+                const __m128d vdrSqSoft = _mm_add_pd(vdrSq, vepsCell);
+                const __m128d vdrab = _mm_sqrt_pd(vdrSqSoft);
+                const __m128d vphii = _mm_div_pd(_mm_set1_pd(q->mass), vdrab);
+                const __m128d vmor3 = _mm_div_pd(vphii, vdrSqSoft);
+
+                __m128d nax = _mm_add_pd(vax, _mm_mul_pd(vmor3, vdx));
+                __m128d nay = _mm_add_pd(vay, _mm_mul_pd(vmor3, vdy));
+                __m128d naz = _mm_add_pd(vaz, _mm_mul_pd(vmor3, vdz));
+
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m128d vqxx = _mm_set1_pd(fq->xx);
+                    const __m128d vqxy = _mm_set1_pd(fq->xy);
+                    const __m128d vqxz = _mm_set1_pd(fq->xz);
+                    const __m128d vqyy = _mm_set1_pd(fq->yy);
+                    const __m128d vqyz = _mm_set1_pd(fq->yz);
+                    const __m128d vqzz = _mm_set1_pd(fq->zz);
+
+                    const __m128d vqdrx = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxx, vdx), _mm_mul_pd(vqxy, vdy)),
+                        _mm_mul_pd(vqxz, vdz));
+                    const __m128d vqdry = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxy, vdx), _mm_mul_pd(vqyy, vdy)),
+                        _mm_mul_pd(vqyz, vdz));
+                    const __m128d vqdrz = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqxz, vdx), _mm_mul_pd(vqyz, vdy)),
+                        _mm_mul_pd(vqzz, vdz));
+
+                    const __m128d vdrQdr = _mm_add_pd(
+                        _mm_add_pd(_mm_mul_pd(vqdrx, vdx), _mm_mul_pd(vqdry, vdy)),
+                        _mm_mul_pd(vqdrz, vdz));
+
+                    const __m128d vdr5 = _mm_mul_pd(_mm_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m128d vdr5inv = _mm_div_pd(vone, vdr5);
+                    const __m128d vphiQ = _mm_div_pd(
+                        _mm_mul_pd(v2p5, _mm_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm_add_pd(nax, _mm_mul_pd(vphiQ, vdx));
+                    nay = _mm_add_pd(nay, _mm_mul_pd(vphiQ, vdy));
+                    naz = _mm_add_pd(naz, _mm_mul_pd(vphiQ, vdz));
+
+                    nax = _mm_sub_pd(nax, _mm_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm_sub_pd(nay, _mm_mul_pd(vdr5inv, vqdry));
+                    naz = _mm_sub_pd(naz, _mm_mul_pd(vdr5inv, vqdrz));
+                }
+                vax = nax;
+                vay = nay;
+                vaz = naz;
+            }
+            else if (acceptMask != 0)
             {
                 const __m128d vmask = _mm_load_pd((const double*) g_sse2MaskTable[acceptMask]);
                 const __m128d vdrSqSoft = nb_sse2_select(vone, _mm_add_pd(vdrSq, vepsCell), vmask);
@@ -1909,7 +1962,60 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
             const int acceptMask = activeMask & geMask;
             const int descendMask = activeMask & ~geMask;
 
-            if (acceptMask != 0)
+            /* All physical lanes accept this quad. Preserve the original FP order. */
+            if (acceptMask == 0xF && useQuad && q->quadIdx >= 0)
+            {
+                const __m256d vdrSqSoft = _mm256_add_pd(vdrSq, vepsCell);
+                const __m256d vdrab = _mm256_sqrt_pd(vdrSqSoft);
+                const __m256d vphii = _mm256_div_pd(_mm256_broadcast_sd(&q->mass), vdrab);
+                const __m256d vmor3 = _mm256_div_pd(vphii, vdrSqSoft);
+
+                __m256d nax = _mm256_add_pd(vax, _mm256_mul_pd(vmor3, vdx));
+                __m256d nay = _mm256_add_pd(vay, _mm256_mul_pd(vmor3, vdy));
+                __m256d naz = _mm256_add_pd(vaz, _mm256_mul_pd(vmor3, vdz));
+
+                {
+                    const FlatQuad* fq = &quads[q->quadIdx];
+                    const __m256d vqxx = _mm256_broadcast_sd(&fq->xx);
+                    const __m256d vqxy = _mm256_broadcast_sd(&fq->xy);
+                    const __m256d vqxz = _mm256_broadcast_sd(&fq->xz);
+                    const __m256d vqyy = _mm256_broadcast_sd(&fq->yy);
+                    const __m256d vqyz = _mm256_broadcast_sd(&fq->yz);
+                    const __m256d vqzz = _mm256_broadcast_sd(&fq->zz);
+
+                    const __m256d vqdrx = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxx, vdx), _mm256_mul_pd(vqxy, vdy)),
+                        _mm256_mul_pd(vqxz, vdz));
+                    const __m256d vqdry = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxy, vdx), _mm256_mul_pd(vqyy, vdy)),
+                        _mm256_mul_pd(vqyz, vdz));
+                    const __m256d vqdrz = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqxz, vdx), _mm256_mul_pd(vqyz, vdy)),
+                        _mm256_mul_pd(vqzz, vdz));
+
+                    const __m256d vdrQdr = _mm256_add_pd(
+                        _mm256_add_pd(_mm256_mul_pd(vqdrx, vdx), _mm256_mul_pd(vqdry, vdy)),
+                        _mm256_mul_pd(vqdrz, vdz));
+
+                    const __m256d vdr5 = _mm256_mul_pd(_mm256_mul_pd(vdrSqSoft, vdrSqSoft), vdrab);
+                    const __m256d vdr5inv = _mm256_div_pd(vone, vdr5);
+                    const __m256d vphiQ = _mm256_div_pd(
+                        _mm256_mul_pd(v2p5, _mm256_mul_pd(vdr5inv, vdrQdr)),
+                        vdrSqSoft);
+
+                    nax = _mm256_add_pd(nax, _mm256_mul_pd(vphiQ, vdx));
+                    nay = _mm256_add_pd(nay, _mm256_mul_pd(vphiQ, vdy));
+                    naz = _mm256_add_pd(naz, _mm256_mul_pd(vphiQ, vdz));
+
+                    nax = _mm256_sub_pd(nax, _mm256_mul_pd(vdr5inv, vqdrx));
+                    nay = _mm256_sub_pd(nay, _mm256_mul_pd(vdr5inv, vqdry));
+                    naz = _mm256_sub_pd(naz, _mm256_mul_pd(vdr5inv, vqdrz));
+                }
+                vax = nax;
+                vay = nay;
+                vaz = naz;
+            }
+            else if (acceptMask != 0)
             {
                 const __m256d vmask = _mm256_load_pd((const double*) g_avx2MaskTable[acceptMask]);
                 const __m256d vdrSqSoft = _mm256_blendv_pd(vone, _mm256_add_pd(vdrSq, vepsCell), vmask);
