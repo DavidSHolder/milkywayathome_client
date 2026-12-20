@@ -151,6 +151,7 @@ static int mwBoincInitNormal(MWInitType type)
 
     options.multi_thread = (type & MW_MULTITHREAD);
     options.normal_thread_priority = ((type & MW_CAL) || (type & MW_OPENCL));
+    options.direct_process_action = 0;
 
     rc |= boinc_init_options(&options);
 

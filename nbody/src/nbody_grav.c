@@ -3197,6 +3197,11 @@ void nbGpuPreinitAsyncStart(void)
     nbOclPreinitAsyncStart(g_nbOclKernelSrc);
 }
 
+int nbGpuProbe(void)
+{
+    return nbOclProbe(g_nbOclKernelSrc);
+}
+
 int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
 {
     if (g_nbGpuPhase2Active)
@@ -3233,7 +3238,7 @@ int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
 
     double* pos4  = g_oclHostStage.bodyPos4;
     double* vel4  = (double*) g_oclHostStage.extAccBuf;
-    double* acc4  = (st->step > 0) ? g_oclHostStage.outAcc4 : NULL;
+    double* acc4  = (st->acctab != NULL) ? g_oclHostStage.outAcc4 : NULL;
     int*    btype = g_oclHostStage.bodyType;
     const Body* bodies = st->bodytab;
     const mwvector* accels = st->acctab;

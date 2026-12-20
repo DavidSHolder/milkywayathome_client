@@ -39,6 +39,7 @@ double nbOclProfileNowMs(void);
 void nbOclProfileAddLeapfrogMs(double ms);
 void nbOclProfileReport(void);
 void nbGpuPreinitAsyncStart(void);
+int nbGpuProbe(void);
 int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st);
 int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st);
 int nbGpuPhase2IsActive(void);

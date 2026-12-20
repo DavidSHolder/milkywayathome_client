@@ -106,6 +106,8 @@ int  nbOclRunGravity(
     int           useQuad,
     double*       outAcc4);
 void nbOclShutdown(void);
+void nbOclSuspendRelease(void);
+int  nbOclProbe(const char* kernelSource);
 void nbOclUnpinHostPtr(const void* ptr);
 double nbOclNowMs(void);
 
