@@ -1,5 +1,11 @@
+#if !defined(__OPENCL_C_VERSION__) || (__OPENCL_C_VERSION__ < 120)
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#endif
+#ifndef NB_OCL_TEST_FAULT_MAD
 #pragma OPENCL FP_CONTRACT OFF
+#else
+#pragma OPENCL FP_CONTRACT ON
+#endif
 
 /*
  * Exact 64-byte mirror of host FlatNode (MinGW x86_64 GCC 16 ABI).

@@ -1112,7 +1112,7 @@ NB_EXT_AVX2_INLINE __m256d nb_cr_log_avx2(__m256d x)
     uint64_t bits[4];
     _mm256_storeu_si256((__m256i*) bits, _mm256_castpd_si256(x));
 
-    double ev[4], mv[4];
+    double ev[4], mv[4], rkv[4];
     int kv[4];
     for (int j = 0; j < 4; ++j)
     {
@@ -1122,14 +1122,22 @@ NB_EXT_AVX2_INLINE __m256d nb_cr_log_avx2(__m256d x)
         uint64_t m_bits = mb | 0x3FF0000000000000ULL;
         union { uint64_t u; double d; } conv;
         conv.u = m_bits;
+        int k = (int) ((mb + (1ULL << 44)) >> 45);
+        rkv[j] = kCrLogR[k];
+        /* Fold k == 128 (rk = 0.5) into e + 1, k = 0 so x near 1-eps avoids ln(2) hi/lo cancellation. */
+        if (k == 128)
+        {
+            e += 1;
+            k = 0;
+        }
         ev[j] = (double) e;
         mv[j] = conv.d;
-        kv[j] = (int) ((mb + (1ULL << 44)) >> 45);
+        kv[j] = k;
     }
 
     __m256d ve  = _mm256_loadu_pd(ev);
     __m256d vm  = _mm256_loadu_pd(mv);
-    __m256d vrk = _mm256_set_pd(kCrLogR[kv[3]],  kCrLogR[kv[2]],  kCrLogR[kv[1]],  kCrLogR[kv[0]]);
+    __m256d vrk = _mm256_loadu_pd(rkv);
     __m256d vlh = _mm256_set_pd(kCrLogHi[kv[3]], kCrLogHi[kv[2]], kCrLogHi[kv[1]], kCrLogHi[kv[0]]);
     __m256d vll = _mm256_set_pd(kCrLogLo[kv[3]], kCrLogLo[kv[2]], kCrLogLo[kv[1]], kCrLogLo[kv[0]]);
 

@@ -2364,6 +2364,8 @@ static int nbOclVerifyEnabled(void)
 #endif
 }
 
+static int g_nbForceCpuRef = 0;
+
 /*
  * Returns 1 if GPU completed force mapping into st->acctab, 0 to fall back to CPU.
  * Contract: outAcc4[4 * selfIdx + 3] == 1.0 if self encountered, 0.0 if tree incest.
@@ -2386,6 +2388,9 @@ static int nbTryMapForceBodyOcl(
     real            lmcscale,
     real            lmcscale2)
 {
+    if (g_nbForceCpuRef)
+        return 0;
+
     const int nbody = st->nbody;
     const int doProf = nbOclProfileEnabled();
     double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
@@ -2500,17 +2505,27 @@ static int nbTryMapForceBodyOcl(
 
     static int g_oclVerifiedOnce = 0;
     const int doVerify = (!g_oclVerifiedOnce && nbOclVerifyEnabled());
+    const int doStageCR4 = nbOclStageCPending();
+    const mwbool savedIncestR4 = st->treeIncest;
+    int gpuIncestR4 = 0;
     const int hasExtPot = (ctx->potentialType != EXTERNAL_POTENTIAL_NONE);
     int mismatches = 0;
     int firstMismatchIdx = -1;
     mwvector firstCpu = ZERO_VECTOR;
     mwvector firstGpu = ZERO_VECTOR;
 
+    if (doStageCR4 && nbOclStageCFaultStep2Enabled() && nbOclStageCStepsPassed() == 1 && nbody > 0)
+    {
+        uint64_t bits = nbDoubleBits(acc4[0]);
+        bits ^= 1ULL;
+        memcpy(&acc4[0], &bits, sizeof(bits));
+    }
+
     for (int i = 0; i < nbody; ++i)
     {
         if (mw_unlikely(acc4[4 * i + 3] < 0.5))
         {
-            nbReportTreeIncest(ctx, st);
+            gpuIncestR4 = 1;
         }
 
         mwvector gpuAcc = ZERO_VECTOR;
@@ -2526,7 +2541,7 @@ static int nbTryMapForceBodyOcl(
 
         accels[i] = gpuAcc;
 
-        if (doVerify)
+        if (doVerify || doStageCR4)
         {
             mwvector cpuAcc = nbGravity(ctx, st, &bodies[i]);
             if (hasExtPot)
@@ -2567,6 +2582,37 @@ static int nbTryMapForceBodyOcl(
                     nbDoubleBits(firstCpu.x), nbDoubleBits(firstCpu.y), nbDoubleBits(firstCpu.z),
                     nbDoubleBits(firstGpu.x), nbDoubleBits(firstGpu.y), nbDoubleBits(firstGpu.z));
         }
+    }
+
+    if (doStageCR4)
+    {
+        const int cpuIncestR4 = (st->treeIncest != 0) ? 1 : 0;
+        const int incestMismatch = (!savedIncestR4 && (gpuIncestR4 != cpuIncestR4));
+        if (mismatches > 0 || incestMismatch)
+        {
+            st->treeIncest = savedIncestR4;
+            if (mismatches > 0)
+            {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage C FAILED on r4 live step %d/2 (sim step %u): %d / %d mismatches (first body=%d cpu.x=0x%016" PRIx64 " gpu.x=0x%016" PRIx64 "); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
+                        nbOclStageCStepsPassed() + 1, st->step, mismatches, nbody, firstMismatchIdx,
+                        nbDoubleBits(firstCpu.x), nbDoubleBits(firstGpu.x));
+            }
+            else
+            {
+                fprintf(stderr,
+                        "[nbody_ocl] Stage C FAILED on r4 live step %d/2 (sim step %u): treeIncest mismatch (cpu=%d gpu=%d); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
+                        nbOclStageCStepsPassed() + 1, st->step, cpuIncestR4, gpuIncestR4);
+            }
+            nbOclStageCFailClose(NULL);
+            return 0;
+        }
+        (void) nbOclStageCRecordStepPass(st->step, nbody, 0);
+    }
+
+    if (gpuIncestR4)
+    {
+        nbReportTreeIncest(ctx, st);
     }
 
     return 1;
@@ -3220,6 +3266,12 @@ int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st)
         return 0;
     }
 
+    if (nbOclStageCPending())
+    {
+        /* Require 2 full Phase 2 live steps once Phase 2 starts (incl. 16-step overflow promotion). */
+        nbOclStageCResetSteps();
+    }
+
     g_nbGpuPhase2Active = 1;
     return 1;
 }
@@ -3304,12 +3356,287 @@ int nbGpuPhase2LeapfrogVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1)
                                   (double) X(acc_i1), (double) Y(acc_i1), (double) Z(acc_i1));
 }
 
+int nbGpuPhase2StageCPending(void)
+{
+    return (g_nbGpuPhase2Active && nbOclStageCPending()) ? 1 : 0;
+}
+
+NBodyStatus nbGravMapCpuRef(const NBodyCtx* ctx, NBodyState* st)
+{
+    const int prev = g_nbForceCpuRef;
+    g_nbForceCpuRef = 1;
+    NBodyStatus rc = nbGravMap(ctx, st);
+    g_nbForceCpuRef = prev;
+    return rc;
+}
+
+void nbGpuPhase2AbortStageC(const char* reason)
+{
+    g_nbGpuPhase2Active = 0;
+    if (nbOclStageCPending() || nbOclIsReady())
+    {
+        nbOclStageCFailClose(reason);
+    }
+}
+
+int nbGpuPhase2RunStepForStageC(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i1,
+                                double* outGpuRsize, int* outGpuIncest,
+                                int* outGpuCrFallback, int* outGpuStructErr)
+{
+    if (outGpuRsize)      *outGpuRsize = 0.0;
+    if (outGpuIncest)     *outGpuIncest = 0;
+    if (outGpuCrFallback) *outGpuCrFallback = 0;
+    if (outGpuStructErr)  *outGpuStructErr = 0;
+
+    if (!g_nbGpuPhase2Active)
+        return -1;
+    if (nbOclCheckPendingRelease(st->step))
+        return -1;
+    if (!nbOclEnsureStepReady(g_nbOclKernelSrc, st->step))
+    {
+        g_nbGpuPhase2Active = 0;
+        return -1;
+    }
+
+    int critCode = 0;
+    if (ctx->criterion == SW93)      critCode = 1;
+    else if (ctx->criterion == BH86) critCode = 2;
+
+    double lmcX = 0.0, lmcY = 0.0, lmcZ = 0.0;
+    if (ctx->LMC)
+    {
+        lmcX = (double) X(st->LMCpos);
+        lmcY = (double) Y(st->LMCpos);
+        lmcZ = (double) Z(st->LMCpos);
+    }
+
+    int incest = 0, crFallback = 0, structErr = 0;
+    int rc = nbOclPhase2GravStep(
+        st->nbody,
+        (double) ctx->eps2[0],
+        (double) ctx->eps2[1],
+        (double) ctx->eps2[2],
+        ctx->useQuad ? 1 : 0,
+        critCode,
+        (double) ctx->theta,
+        (double) REAL_EPSILON,
+        lmcX, lmcY, lmcZ,
+        1,
+        (double) ctx->timestep,
+        (double) X(acc_i1), (double) Y(acc_i1), (double) Z(acc_i1),
+        &incest, &crFallback, &structErr);
+
+    if (rc == 3 || structErr)
+    {
+        if (outGpuStructErr) *outGpuStructErr = 1;
+        return -1;
+    }
+    if (rc != 0)
+        return -1;
+
+    if (nbEnsureOclHostStage(st->nbody) != 0)
+        return -1;
+
+    double rsizeOut = 0.0;
+    int dlIncest = 0, dlCrFallback = 0;
+    if (nbOclPhase2DownloadState(st->nbody,
+                                 g_oclHostStage.bodyPos4,
+                                 (double*) g_oclHostStage.extAccBuf,
+                                 g_oclHostStage.outAcc4,
+                                 &rsizeOut, &dlIncest, &dlCrFallback) != 0)
+    {
+        return -1;
+    }
+
+    if (outGpuRsize)      *outGpuRsize      = rsizeOut;
+    if (outGpuIncest)     *outGpuIncest     = (incest || dlIncest) ? 1 : 0;
+    if (outGpuCrFallback) *outGpuCrFallback = (crFallback || dlCrFallback) ? 1 : 0;
+    return 0;
+}
+
+int nbGpuPhase2FinishStageCStep(const NBodyCtx* ctx, NBodyState* st,
+                                double gpuRsize, int gpuIncest, int gpuCrFallback,
+                                mwbool savedIncest)
+{
+    (void) ctx;
+    const int nbody = st->nbody;
+    const int liveStepNum = nbOclStageCStepsPassed() + 1;
+    double* gpuPos4 = g_oclHostStage.bodyPos4;
+    double* gpuVel4 = (double*) g_oclHostStage.extAccBuf;
+    double* gpuAcc4 = g_oclHostStage.outAcc4;
+
+    if (nbOclStageCFaultStep2Enabled() && nbOclStageCStepsPassed() == 1 && nbody > 0)
+    {
+        uint64_t bits = nbDoubleBits(gpuAcc4[0]);
+        bits ^= 1ULL;
+        memcpy(&gpuAcc4[0], &bits, sizeof(bits));
+    }
+
+    int mismatches = 0;
+    int firstIdx = -1;
+    const char* firstField = "none";
+    uint64_t firstCpuBits = 0ULL;
+    uint64_t firstGpuBits = 0ULL;
+
+    if (gpuCrFallback != 0)
+    {
+        firstField = "crlibmFallback";
+        firstGpuBits = (uint64_t) gpuCrFallback;
+        mismatches = 1;
+    }
+    else if (nbDoubleBits(gpuRsize) != nbDoubleBits((double) st->tree.rsize))
+    {
+        firstField = "rsize";
+        firstCpuBits = nbDoubleBits((double) st->tree.rsize);
+        firstGpuBits = nbDoubleBits(gpuRsize);
+        mismatches = 1;
+    }
+    else if (!savedIncest && ((gpuIncest != 0) != (st->treeIncest != 0)))
+    {
+        firstField = "incest";
+        firstCpuBits = (uint64_t) (st->treeIncest != 0);
+        firstGpuBits = (uint64_t) (gpuIncest != 0);
+        mismatches = 1;
+    }
+    else
+    {
+        const Body* bodies = st->bodytab;
+        const mwvector* accels = st->acctab;
+        for (int i = 0; i < nbody; ++i)
+        {
+            const mwvector p = Pos(&bodies[i]);
+            const mwvector v = Vel(&bodies[i]);
+            const double cpuPos4[4] = { (double) X(p), (double) Y(p), (double) Z(p), (double) Mass(&bodies[i]) };
+            const double cpuVel3[3] = { (double) X(v), (double) Y(v), (double) Z(v) };
+            const double cpuAcc3[3] = { (double) X(accels[i]), (double) Y(accels[i]), (double) Z(accels[i]) };
+            int bodyDiff = 0;
+
+            if (memcmp(cpuPos4, &gpuPos4[4 * i], 4u * sizeof(double)) != 0)
+            {
+                if (firstIdx < 0)
+                {
+                    firstIdx = i;
+                    firstField = "pos4";
+                    firstCpuBits = nbDoubleBits(cpuPos4[0]);
+                    firstGpuBits = nbDoubleBits(gpuPos4[4 * i]);
+                }
+                bodyDiff = 1;
+            }
+            if (memcmp(cpuVel3, &gpuVel4[4 * i], 3u * sizeof(double)) != 0)
+            {
+                if (firstIdx < 0)
+                {
+                    firstIdx = i;
+                    firstField = "vel4";
+                    firstCpuBits = nbDoubleBits(cpuVel3[0]);
+                    firstGpuBits = nbDoubleBits(gpuVel4[4 * i]);
+                }
+                bodyDiff = 1;
+            }
+            if (memcmp(cpuAcc3, &gpuAcc4[4 * i], 3u * sizeof(double)) != 0)
+            {
+                if (firstIdx < 0)
+                {
+                    firstIdx = i;
+                    firstField = "acc4";
+                    firstCpuBits = nbDoubleBits(cpuAcc3[0]);
+                    firstGpuBits = nbDoubleBits(gpuAcc4[4 * i]);
+                }
+                bodyDiff = 1;
+            }
+            if (bodyDiff)
+            {
+                ++mismatches;
+            }
+        }
+    }
+
+    if (mismatches > 0)
+    {
+        fprintf(stderr,
+                "[nbody_ocl] Stage C FAILED at live step %d/2 (sim step %u): %d / %d mismatches (first body=%d field=%s cpu=0x%016" PRIx64 " gpu=0x%016" PRIx64 "); rolling back to Pure CPU SIMD and suppressing cache commit.\n",
+                liveStepNum, st->step, mismatches, nbody, firstIdx, firstField, firstCpuBits, firstGpuBits);
+        nbGpuPhase2AbortStageC(NULL);
+        return -1;
+    }
+
+    (void) nbOclStageCRecordStepPass(st->step, nbody, 1);
+    return 0;
+}
+
 NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
                                 int doLeapfrogVel, mwvector acc_i1, int* outVelDone)
 {
     if (outVelDone) *outVelDone = 0;
     if (!g_nbGpuPhase2Active)
         return nbGravMap(ctx, st);
+
+    /* Stage C on initial Phase 2 grav step (doLeapfrogVel == 0; fresh start or checkpoint resume). */
+    if (!doLeapfrogVel && nbOclStageCPending())
+    {
+        const real savedRsize = st->tree.rsize;
+        const mwbool savedIncest = st->treeIncest;
+        const mwbool savedStructErr = st->tree.structureError;
+
+        if (nbOclCheckPendingRelease(st->step) || !nbOclEnsureStepReady(g_nbOclKernelSrc, st->step))
+        {
+            nbGpuPhase2AbortStageC("GPU released before Stage C initial step");
+            return nbGravMapCpuRef(ctx, st);
+        }
+
+        int critCode = 0;
+        if (ctx->criterion == SW93)      critCode = 1;
+        else if (ctx->criterion == BH86) critCode = 2;
+
+        double lmcX = 0.0, lmcY = 0.0, lmcZ = 0.0;
+        if (ctx->LMC)
+        {
+            lmcX = (double) X(st->LMCpos);
+            lmcY = (double) Y(st->LMCpos);
+            lmcZ = (double) Z(st->LMCpos);
+        }
+
+        int incest = 0, crFallback = 0, structErr = 0;
+        int rc = nbOclPhase2GravStep(
+            st->nbody,
+            (double) ctx->eps2[0],
+            (double) ctx->eps2[1],
+            (double) ctx->eps2[2],
+            ctx->useQuad ? 1 : 0,
+            critCode,
+            (double) ctx->theta,
+            (double) REAL_EPSILON,
+            lmcX, lmcY, lmcZ,
+            0,
+            (double) ctx->timestep,
+            0.0, 0.0, 0.0,
+            &incest, &crFallback, &structErr);
+
+        double gpuRsize = 0.0;
+        int dlIncest = 0, dlCrFallback = 0;
+        int gpuOk = (rc == 0 && !structErr && nbEnsureOclHostStage(st->nbody) == 0 &&
+                     nbOclPhase2DownloadState(st->nbody,
+                                              g_oclHostStage.bodyPos4,
+                                              (double*) g_oclHostStage.extAccBuf,
+                                              g_oclHostStage.outAcc4,
+                                              &gpuRsize, &dlIncest, &dlCrFallback) == 0);
+
+        st->tree.rsize = savedRsize;
+        st->treeIncest = savedIncest;
+        st->tree.structureError = savedStructErr;
+        NBodyStatus cpuRc = nbGravMapCpuRef(ctx, st);
+
+        if (!gpuOk || nbStatusIsFatal(cpuRc))
+        {
+            nbGpuPhase2AbortStageC(!gpuOk ? "Phase 2 initial grav step GPU error" : "fatal CPU step status");
+            return cpuRc;
+        }
+        (void) nbGpuPhase2FinishStageCStep(ctx, st, gpuRsize,
+                                           (incest || dlIncest) ? 1 : 0,
+                                           (crFallback || dlCrFallback) ? 1 : 0,
+                                           savedIncest);
+        return cpuRc;
+    }
 
     if (nbOclCheckPendingRelease(st->step))
     {
@@ -3375,6 +3702,10 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
     }
     if (rc != 0)
     {
+        if (crFallback)
+        {
+            fprintf(stderr, "[nbody_ocl] Phase 2 depth cap or crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
+        }
         (void) nbGpuPhase2SyncToHost(ctx, st, 1);
         return nbGravMap(ctx, st);
     }

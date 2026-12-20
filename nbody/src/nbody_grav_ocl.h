@@ -188,6 +188,17 @@ int  nbOclPhase2GravStep(
     int*   outStructErr);
 int  nbOclCheckPendingRelease(unsigned int step);
 
+/*
+ * Stage C 2-step live memcmp verification & deferred atomic cache commit
+ * (Spec Sec. 4.3, active on Cache: MISS only; Cache: HIT skips Stage B & C).
+ */
+int  nbOclStageCPending(void);
+int  nbOclStageCStepsPassed(void);
+int  nbOclStageCFaultStep2Enabled(void);
+void nbOclStageCResetSteps(void);
+int  nbOclStageCRecordStepPass(unsigned int simStep, int nBodies, int isPhase2);
+void nbOclStageCFailClose(const char* reason);
+
 /* Returns static vtable binding for backend-agnostic callers. */
 const NbGpuBackend* nbOclGetBackend(void);
 
