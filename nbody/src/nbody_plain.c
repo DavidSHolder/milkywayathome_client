@@ -27,12 +27,19 @@
 #include "nbody_checkpoint.h"
 #include "nbody_mass.h"
 #include "nbody_grav.h"
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+  #include "nbody_grav_ocl.h"
+#endif
 #include "nbody_histogram.h"
 #include "nbody_likelihood.h"
 #include "nbody_devoptions.h"
 #include "nbody_orbit_integrator.h"
 #include "nbody_potential.h"
 #include "nbody_friction.h"
+
+#if BOINC_APPLICATION && !defined(_WIN32)
+  #include <time.h>
+#endif
 
 #ifdef NBODY_BLENDER_OUTPUT
   #include "blender_visualizer.h"
@@ -61,8 +68,20 @@ static NBodyStatus nbCheckpoint(const NBodyCtx* ctx, NBodyState* st)
 {
     if (nbTimeToCheckpoint(ctx, st))
     {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        if (nbGpuPhase2IsActive())
+        {
+            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 0);
+            if (nbStatusIsFatal(syncRc))
+            {
+                mw_end_critical_section();
+                return syncRc;
+            }
+        }
+#endif
         if (nbWriteCheckpoint(ctx, st))
         {
+            mw_end_critical_section();
             return NBODY_CHECKPOINT_ERROR;
         }
 
@@ -71,6 +90,89 @@ static NBodyStatus nbCheckpoint(const NBodyCtx* ctx, NBodyState* st)
 
     return NBODY_SUCCESS;
 }
+
+#if BOINC_APPLICATION
+static void nbSleep250Ms(void)
+{
+#if defined(_WIN32)
+    Sleep(250);
+#else
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 250000000L;
+    (void) nanosleep(&ts, NULL);
+#endif
+}
+
+static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowReacquire)
+{
+    BOINC_STATUS bs;
+    if (mw_is_standalone())
+        return;
+
+    boinc_get_status(&bs);
+
+    if (bs.quit_request || bs.abort_request || bs.no_heartbeat)
+    {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        nbOclShutdown();
+#endif
+        fflush(stderr);
+        fflush(stdout);
+        exit(0);
+    }
+
+    if (bs.suspended)
+    {
+        int hadGpu = 0;
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        if (nbGpuPhase2IsActive())
+        {
+            hadGpu = 1;
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        }
+        else if (nbOclIsReady())
+        {
+            hadGpu = 1;
+        }
+        nbOclSuspendRelease();
+#endif
+        fprintf(stderr, "[nbody_boinc] Suspended at step %u%s; waiting for resume.\n",
+                st ? st->step : 0u,
+                hadGpu ? " (GPU slot released)" : "");
+        fflush(stderr);
+
+        do
+        {
+            nbSleep250Ms();
+            boinc_get_status(&bs);
+            if (bs.quit_request || bs.abort_request || bs.no_heartbeat)
+            {
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+                nbOclShutdown();
+#endif
+                fflush(stderr);
+                fflush(stdout);
+                exit(0);
+            }
+        } while (bs.suspended);
+
+        fprintf(stderr, "[nbody_boinc] Resumed at step %u.\n", st ? st->step : 0u);
+        fflush(stderr);
+
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+        if (allowReacquire && hadGpu && ctx && st)
+        {
+            (void) nbGpuPhase2TryBegin(ctx, st);
+        }
+#else
+        (void) allowReacquire;
+        (void) ctx;
+        (void) hadGpu;
+#endif
+    }
+}
+#endif /* BOINC_APPLICATION */
 
 static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBodyFlags* nbf)
 {
@@ -356,6 +458,10 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     
     real barTime = st->step * dt - st->previousForwardTime;
 
+#if BOINC_APPLICATION
+    nbCheckBoincStatus(ctx, st, 1);
+#endif
+
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     /* Stage C (Cache: MISS): run full GPU Phase 2 step vs exact CPU reference step with clean rollback. */
     if (nbGpuPhase2IsActive() && nbGpuPhase2StageCPending())
@@ -529,6 +635,9 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
     }
 
     NBodyStatus rc = NBODY_SUCCESS;
+#if BOINC_APPLICATION
+    nbCheckBoincStatus(ctx, st, 0);
+#endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (nbGpuPhase2TryBegin(ctx, st))
     {
@@ -614,14 +723,6 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
             return rc;
         }
 
-#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
-        if (nbGpuPhase2IsActive() && nbTimeToCheckpoint(ctx, st))
-        {
-            rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
-            if (nbStatusIsFatal(rc))
-                return rc;
-        }
-#endif
         rc |= nbCheckpoint(ctx, st);
         if (nbStatusIsFatal(rc))
             return rc;

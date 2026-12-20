@@ -17,6 +17,7 @@
 #include "nbody_grav_ocl.h"
 
 #ifdef NBODY_CPU_ONLY
+#include <stdio.h>
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -37,6 +38,14 @@ int nbOclRunGravity(const void* a, size_t b, size_t c, const void* d, size_t e, 
                     const double* k, int l, double m, int n, double* o)
 { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;(void)o; return -1; }
 void nbOclShutdown(void) {}
+void nbOclSuspendRelease(void) {}
+int  nbOclProbe(const char* kernelSource)
+{
+    (void)kernelSource;
+    printf("[nbody_probe] Pure CPU SIMD build (GPU offload disabled).\n");
+    printf("[nbody_probe] Summary: PASS=0 GPU(s)\n");
+    return 0;
+}
 void nbOclUnpinHostPtr(const void* ptr) { (void)ptr; }
 int  nbOclPhase2Init(const char* s) { (void)s; return -1; }
 int  nbOclPhase2IsReady(void) { return 0; }
@@ -621,6 +630,7 @@ typedef struct CudaState {
 
     /* r5 Full GPU-Resident Phase 2 CUDA state */
     int          p2Ready;
+    int          p2Active;
     int          p2PrevMaxDepth;
     CUfunction   kLeapfrogPosVel;
     CUfunction   kLeapfrogVel;
@@ -1355,18 +1365,214 @@ static int loadCudaDll(CudaState* cs, int verboseErrors)
  * If explicitDevIdx < 0: checks NBODY_OCL_DEVICE (raw index, bypassing iGPU policy),
  *   else picks the highest-ranked policy-eligible FP64 GPU.
  */
-static int selectGpuDeviceEx(
+typedef struct OclProbeSkipEntry {
+    int     backend;
+    cl_uint computeUnits;
+    int     ccMajor;
+    int     ccMinor;
+    char    name[256];
+    char    driverVersion[128];
+    char    reason[256];
+} OclProbeSkipEntry;
+
+static int appendProbeSkipEntry(
+    OclProbeSkipEntry** list,
+    size_t*             count,
+    size_t*             cap,
+    int                 backend,
+    const char*         name,
+    const char*         driverVersion,
+    cl_uint             computeUnits,
+    int                 ccMajor,
+    int                 ccMinor,
+    const char*         reason)
+{
+    if (!list || !count || !cap) {
+        return 0;
+    }
+    if (*count == *cap) {
+        size_t newCap = (*cap == 0) ? 4u : (*cap * 2u);
+        OclProbeSkipEntry* grown = (OclProbeSkipEntry*)realloc(*list, newCap * sizeof(*grown));
+        if (!grown) {
+            return -1;
+        }
+        *list = grown;
+        *cap = newCap;
+    }
+    OclProbeSkipEntry* e = &(*list)[(*count)++];
+    memset(e, 0, sizeof(*e));
+    e->backend = backend;
+    e->computeUnits = computeUnits;
+    e->ccMajor = ccMajor;
+    e->ccMinor = ccMinor;
+    snprintf(e->name, sizeof(e->name), "%s", (name && name[0] != '\0') ? name : "<unknown>");
+    snprintf(e->driverVersion, sizeof(e->driverVersion), "%s",
+             (driverVersion && driverVersion[0] != '\0') ? driverVersion : "unknown");
+    snprintf(e->reason, sizeof(e->reason), "%s",
+             (reason && reason[0] != '\0') ? reason : "ineligible");
+    return 0;
+}
+
+static int checkOclPlatformBlocklist(
+    const char* platName,
+    const char* platVer,
+    int         allowRusticl,
+    char*       outReason,
+    size_t      outReasonCap)
+{
+    if (containsAsciiCaseInsensitive(platName, "clover") ||
+        containsAsciiCaseInsensitive(platVer, "clover")) {
+        snprintf(outReason, outReasonCap, "Mesa Clover blocklisted");
+        return 1;
+    }
+    if (!allowRusticl && containsAsciiCaseInsensitive(platName, "rusticl")) {
+        snprintf(outReason, outReasonCap,
+                 "Mesa rusticl blocklisted (set NBODY_OCL_ALLOW_RUSTICL=1 to override)");
+        return 1;
+    }
+    if (containsAsciiCaseInsensitive(platName, "openclon12") ||
+        containsAsciiCaseInsensitive(platName, "d3d12") ||
+        containsAsciiCaseInsensitive(platVer, "openclon12") ||
+        containsAsciiCaseInsensitive(platVer, "d3d12")) {
+        snprintf(outReason, outReasonCap, "OpenCLOn12/D3D12 blocklisted");
+        return 1;
+    }
+    if (containsAsciiCaseInsensitive(platVer, "beignet") ||
+        containsAsciiCaseInsensitive(platName, "beignet") ||
+        containsAsciiCaseInsensitive(platName, "intel gen ocl")) {
+        snprintf(outReason, outReasonCap, "Intel Beignet blocklisted");
+        return 1;
+    }
+    if (containsAsciiCaseInsensitive(platName, "apple")) {
+        snprintf(outReason, outReasonCap, "Apple OpenCL blocklisted");
+        return 1;
+    }
+    return 0;
+}
+
+static int checkOclDeviceEligibility(
     const OclApi*    api,
-    int              explicitDevIdx,
-    int              allowIgpuPolicy,
-    int              backendPref,
-    int              cudaAvail,
-    int              oclAvail,
-    OclGpuCandidate* outChosen)
+    cl_device_id     dev,
+    const char*      platName,
+    OclGpuCandidate* cand,
+    int              minDevVer,
+    int              allowLegacy12,
+    int              allowNonLc,
+    char*            outReason,
+    size_t           outReasonCap)
+{
+    char devVerStr[128];
+    char devCVerStr[128];
+    queryDeviceString(api, dev, CL_DEVICE_VERSION, devVerStr, sizeof(devVerStr));
+    queryDeviceString(api, dev, CL_DEVICE_OPENCL_C_VERSION, devCVerStr, sizeof(devCVerStr));
+
+    if (containsAsciiCaseInsensitive(devVerStr, "d3d12") ||
+        containsAsciiCaseInsensitive(devVerStr, "openclon12")) {
+        snprintf(outReason, outReasonCap, "OpenCLOn12/D3D12 device version");
+        return -1;
+    }
+
+    const int devCVer = parseOpenClVersionCode(devCVerStr);
+    if (devCVer < 102) {
+        snprintf(outReason, outReasonCap, "CL_DEVICE_OPENCL_C_VERSION \"%s\" < 1.2", devCVerStr);
+        return -1;
+    }
+
+    const int devVer = parseOpenClVersionCode(devVerStr);
+    if (devVer < minDevVer) {
+        snprintf(outReason, outReasonCap, "CL_DEVICE_VERSION \"%s\" < %s%s",
+                 devVerStr, allowLegacy12 ? "1.2" : "2.0",
+                 allowLegacy12 ? "" : " (set NBODY_OCL_ALLOW_LEGACY_12=1 to opt in)");
+        return -1;
+    }
+
+    const int isAmdPlatform = containsAsciiCaseInsensitive(platName, "AMD");
+    if (isAmdPlatform && !allowNonLc) {
+        const int hasLc = containsAsciiCaseInsensitive(cand->driverVersion, ",lc)") ||
+                          containsAsciiCaseInsensitive(cand->driverVersion, ", lc)");
+        const int isLegacyAmd = containsAsciiCaseInsensitive(cand->driverVersion, "hsail") ||
+                                containsAsciiCaseInsensitive(cand->driverVersion, "(cal)") ||
+                                containsAsciiCaseInsensitive(cand->driverVersion, ",cal)") ||
+                                containsAsciiCaseInsensitive(cand->driverVersion, "(vm)") ||
+                                containsAsciiCaseInsensitive(cand->driverVersion, ",vm)");
+        if (isLegacyAmd || !hasLc) {
+            snprintf(outReason, outReasonCap,
+                     "AMD non-LC backend (HSAIL/CAL/VM or missing ',LC)'; set NBODY_OCL_ALLOW_NON_LC=1 or NBODY_OCL_ALLOW_LEGACY_12=1 to opt in)");
+            return -1;
+        }
+    }
+
+    const char* fp64FailReason = NULL;
+    cand->fp64Ok = checkDeviceFp64(api, dev, &cand->doubleFpConfig, &fp64FailReason);
+    if (!cand->fp64Ok) {
+        snprintf(outReason, outReasonCap, "%s",
+                 fp64FailReason ? fp64FailReason : "FP64 unsupported");
+        return -1;
+    }
+
+    if (cand->maxWorkGroupSize < NB_OCL_LOCAL_SIZE) {
+        snprintf(outReason, outReasonCap, "max work-group size %" PRIu64 " < %" PRIu64,
+                 (uint64_t)cand->maxWorkGroupSize, (uint64_t)NB_OCL_LOCAL_SIZE);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int findMatchingCudaCandidate(
+    const OclGpuCandidate* gpus,
+    size_t                 nGpus,
+    const OclGpuCandidate* cand)
+{
+    for (size_t k = 0; k < nGpus; ++k) {
+        if (gpus[k].backend != NB_GPU_BACKEND_CUDA) {
+            continue;
+        }
+        /* Ignore zeroed PCI BDF (0000:00:00.0) reported by WSL2/virtualized drivers. */
+        if (gpus[k].hasPciId && cand->hasPciId &&
+            (gpus[k].pciDomain | gpus[k].pciBus | gpus[k].pciDevice) != 0u &&
+            (cand->pciDomain | cand->pciBus | cand->pciDevice) != 0u) {
+            if (gpus[k].pciDomain == cand->pciDomain &&
+                gpus[k].pciBus == cand->pciBus &&
+                gpus[k].pciDevice == cand->pciDevice) {
+                return (int)k;
+            }
+        } else if (!gpus[k].hasOclFallback &&
+                   strcmp(gpus[k].name, cand->name) == 0 &&
+                   gpus[k].globalMemBytes == cand->globalMemBytes) {
+            return (int)k;
+        }
+    }
+    return -1;
+}
+
+static int enumerateGpuDevices(
+    const OclApi*       api,
+    int                 allowIgpuPolicy,
+    int                 backendPref,
+    int                 cudaAvail,
+    int                 oclAvail,
+    int                 verboseSkipLogs,
+    OclGpuCandidate**   outEligible,
+    size_t*             outNEligible,
+    OclGpuCandidate**   outAllRaw,
+    size_t*             outNAllRaw,
+    OclProbeSkipEntry** outSkipped,
+    size_t*             outNSkipped)
 {
     OclGpuCandidate* gpus = NULL;
     size_t nGpus = 0;
     size_t capGpus = 0;
+    OclProbeSkipEntry* skipped = NULL;
+    size_t nSkipped = 0;
+    size_t capSkipped = 0;
+
+    *outEligible = NULL;
+    *outNEligible = 0;
+    if (outAllRaw) { *outAllRaw = NULL; }
+    if (outNAllRaw) { *outNAllRaw = 0; }
+    if (outSkipped) { *outSkipped = NULL; }
+    if (outNSkipped) { *outNSkipped = 0; }
 
     /* Phase 1: Enumerate NVIDIA GPUs via dynamic CUDA Driver API (nvcuda.dll / libcuda.so.1) */
     if (cudaAvail && backendPref != NB_GPU_PREF_OPENCL) {
@@ -1388,8 +1594,26 @@ static int selectGpuDeviceEx(
                 (void)g_cuda.cuDeviceGetAttribute(&integrated, CU_DEVICE_ATTR_INTEGRATED, dev);
                 (void)g_cuda.cuDeviceGetAttribute(&maxThreads, CU_DEVICE_ATTR_MAX_THREADS_PER_BLOCK, dev);
 
-                /* Embedded PTX targets sm_61 (Pascal+) and sm_75 (Turing+). Pre-Pascal (<6.0) falls through to OpenCL. */
+                char devName[256];
+                char drvBuf[128];
+                memset(devName, 0, sizeof(devName));
+                (void)g_cuda.cuDeviceGetName(devName, (int)sizeof(devName) - 1, dev);
+                if (drvVer > 0) {
+                    snprintf(drvBuf, sizeof(drvBuf), "CUDA %d.%d", drvVer / 1000, (drvVer % 1000) / 10);
+                } else {
+                    snprintf(drvBuf, sizeof(drvBuf), "CUDA");
+                }
+
+                /* Embedded PTX targets sm_61 (Pascal+) and sm_75 (Turing+). Pre-Pascal (CC < 6.0) skips straight to OpenCL. */
                 if (ccMaj < 6) {
+                    if (outSkipped && (backendPref == NB_GPU_PREF_CUDA || !oclAvail)) {
+                        char reason[192];
+                        snprintf(reason, sizeof(reason),
+                                 "CC %d.%d < 6.0 (pre-Pascal skips sm_61 PTX; no OpenCL fallback)", ccMaj, ccMin);
+                        (void)appendProbeSkipEntry(&skipped, &nSkipped, &capSkipped, NB_GPU_BACKEND_CUDA,
+                                                   devName, drvBuf,
+                                                   (smCount > 0) ? (cl_uint)smCount : 0u, ccMaj, ccMin, reason);
+                    }
                     continue;
                 }
 
@@ -1398,6 +1622,7 @@ static int selectGpuDeviceEx(
                     OclGpuCandidate* grown = (OclGpuCandidate*)realloc(gpus, newCap * sizeof(*grown));
                     if (!grown) {
                         free(gpus);
+                        free(skipped);
                         return -1;
                     }
                     gpus = grown;
@@ -1421,24 +1646,25 @@ static int selectGpuDeviceEx(
                 if (g_cuda.cuDeviceTotalMem_v2(&totalMem, dev) == CUDA_SUCCESS) {
                     c->globalMemBytes = (cl_ulong)totalMem;
                 }
-                (void)g_cuda.cuDeviceGetName(c->name, (int)sizeof(c->name) - 1, dev);
+                snprintf(c->name, sizeof(c->name), "%s", devName);
                 snprintf(c->vendor, sizeof(c->vendor), "NVIDIA Corporation");
-                if (drvVer > 0) {
-                    snprintf(c->driverVersion, sizeof(c->driverVersion), "CUDA %d.%d",
-                             drvVer / 1000, (drvVer % 1000) / 10);
-                } else {
-                    snprintf(c->driverVersion, sizeof(c->driverVersion), "CUDA");
-                }
+                snprintf(c->driverVersion, sizeof(c->driverVersion), "%s", drvBuf);
 
                 int pciBus = -1, pciDev = -1, pciDom = 0;
                 if (g_cuda.cuDeviceGetAttribute(&pciBus, CU_DEVICE_ATTR_PCI_BUS_ID, dev) == CUDA_SUCCESS &&
                     g_cuda.cuDeviceGetAttribute(&pciDev, CU_DEVICE_ATTR_PCI_DEVICE_ID, dev) == CUDA_SUCCESS &&
                     pciBus >= 0 && pciDev >= 0) {
                     (void)g_cuda.cuDeviceGetAttribute(&pciDom, CU_DEVICE_ATTR_PCI_DOMAIN_ID, dev);
-                    c->hasPciId = 1;
-                    c->pciDomain = (pciDom >= 0) ? (unsigned int)pciDom : 0u;
-                    c->pciBus = (unsigned int)pciBus;
-                    c->pciDevice = (unsigned int)pciDev;
+                    unsigned int uDom = (pciDom >= 0) ? (unsigned int)pciDom : 0u;
+                    unsigned int uBus = (unsigned int)pciBus;
+                    unsigned int uDev = (unsigned int)pciDev;
+                    /* Ignore zeroed PCI BDF (0000:00:00.0) under WSL2/virtualized GPUs. */
+                    if ((uDom | uBus | uDev) != 0u) {
+                        c->hasPciId = 1;
+                        c->pciDomain = uDom;
+                        c->pciBus = uBus;
+                        c->pciDevice = uDev;
+                    }
                 }
             }
         }
@@ -1452,6 +1678,7 @@ static int selectGpuDeviceEx(
             cl_platform_id* platforms = (cl_platform_id*)calloc(nPlatforms, sizeof(*platforms));
             if (!platforms) {
                 free(gpus);
+                free(skipped);
                 return -1;
             }
             if (api->clGetPlatformIDs(nPlatforms, platforms, NULL) == CL_SUCCESS) {
@@ -1466,43 +1693,38 @@ static int selectGpuDeviceEx(
                 for (cl_uint p = 0; p < nPlatforms; ++p) {
                     char platName[128];
                     char platVer[128];
+                    char blockReason[192];
                     queryPlatformString(api, platforms[p], CL_PLATFORM_NAME, platName, sizeof(platName));
                     queryPlatformString(api, platforms[p], CL_PLATFORM_VERSION, platVer, sizeof(platVer));
 
-                    if (containsAsciiCaseInsensitive(platName, "clover") ||
-                        containsAsciiCaseInsensitive(platVer, "clover")) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Mesa Clover blocklisted.\n",
-                                platName, platVer);
-                        continue;
-                    }
-                    if (!allowRusticl && containsAsciiCaseInsensitive(platName, "rusticl")) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Mesa rusticl blocklisted (set NBODY_OCL_ALLOW_RUSTICL=1 to override).\n",
-                                platName, platVer);
-                        continue;
-                    }
-                    if (containsAsciiCaseInsensitive(platName, "openclon12") ||
-                        containsAsciiCaseInsensitive(platName, "d3d12") ||
-                        containsAsciiCaseInsensitive(platVer, "openclon12") ||
-                        containsAsciiCaseInsensitive(platVer, "d3d12")) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): OpenCLOn12/D3D12 blocklisted.\n",
-                                platName, platVer);
-                        continue;
-                    }
-                    if (containsAsciiCaseInsensitive(platVer, "beignet") ||
-                        containsAsciiCaseInsensitive(platName, "beignet") ||
-                        containsAsciiCaseInsensitive(platName, "intel gen ocl")) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Intel Beignet blocklisted.\n",
-                                platName, platVer);
-                        continue;
-                    }
-                    if (containsAsciiCaseInsensitive(platName, "apple")) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): Apple OpenCL blocklisted.\n",
-                                platName, platVer);
+                    if (checkOclPlatformBlocklist(platName, platVer, allowRusticl,
+                                                  blockReason, sizeof(blockReason))) {
+                        if (verboseSkipLogs) {
+                            fprintf(stderr,
+                                    "[nbody_ocl] Skipping OpenCL platform \"%s\" (%s): %s.\n",
+                                    platName, platVer, blockReason);
+                        }
+                        if (outSkipped) {
+                            cl_uint nBlkDevs = 0;
+                            if (api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU, 0, NULL, &nBlkDevs) == CL_SUCCESS &&
+                                nBlkDevs > 0) {
+                                cl_device_id* blkDevs = (cl_device_id*)calloc(nBlkDevs, sizeof(*blkDevs));
+                                if (blkDevs && api->clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_GPU,
+                                                                   nBlkDevs, blkDevs, NULL) == CL_SUCCESS) {
+                                    for (cl_uint bd = 0; bd < nBlkDevs; ++bd) {
+                                        char bName[256], bDrv[128];
+                                        cl_uint bCus = 0;
+                                        queryDeviceString(api, blkDevs[bd], CL_DEVICE_NAME, bName, sizeof(bName));
+                                        queryDeviceString(api, blkDevs[bd], CL_DRIVER_VERSION, bDrv, sizeof(bDrv));
+                                        (void)api->clGetDeviceInfo(blkDevs[bd], CL_DEVICE_MAX_COMPUTE_UNITS,
+                                                                   sizeof(bCus), &bCus, NULL);
+                                        (void)appendProbeSkipEntry(&skipped, &nSkipped, &capSkipped,
+                                                                   NB_GPU_BACKEND_OCL, bName, bDrv, bCus, 0, 0, blockReason);
+                                    }
+                                }
+                                free(blkDevs);
+                            }
+                        }
                         continue;
                     }
 
@@ -1515,6 +1737,7 @@ static int selectGpuDeviceEx(
                     cl_device_id* devs = (cl_device_id*)calloc(nDevs, sizeof(*devs));
                     if (!devs) {
                         free(gpus);
+                        free(skipped);
                         free(platforms);
                         return -1;
                     }
@@ -1547,67 +1770,9 @@ static int selectGpuDeviceEx(
                         queryDeviceString(api, devs[d], CL_DRIVER_VERSION,
                                           cand.driverVersion, sizeof(cand.driverVersion));
 
-                        char devVerStr[128];
-                        char devCVerStr[128];
-                        queryDeviceString(api, devs[d], CL_DEVICE_VERSION, devVerStr, sizeof(devVerStr));
-                        queryDeviceString(api, devs[d], CL_DEVICE_OPENCL_C_VERSION, devCVerStr, sizeof(devCVerStr));
-
-                        if (containsAsciiCaseInsensitive(devVerStr, "d3d12") ||
-                            containsAsciiCaseInsensitive(devVerStr, "openclon12")) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): OpenCLOn12/D3D12 device version.\n",
-                                    cand.name, cand.driverVersion);
-                            continue;
-                        }
-
-                        const int devCVer = parseOpenClVersionCode(devCVerStr);
-                        if (devCVer < 102) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): CL_DEVICE_OPENCL_C_VERSION \"%s\" < 1.2.\n",
-                                    cand.name, cand.driverVersion, devCVerStr);
-                            continue;
-                        }
-
-                        const int devVer = parseOpenClVersionCode(devVerStr);
-                        if (devVer < minDevVer) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): CL_DEVICE_VERSION \"%s\" < %s%s.\n",
-                                    cand.name, cand.driverVersion, devVerStr,
-                                    allowLegacy12 ? "1.2" : "2.0",
-                                    allowLegacy12 ? "" : " (set NBODY_OCL_ALLOW_LEGACY_12=1 to opt in)");
-                            continue;
-                        }
-
                         cand.isAmd = (cand.vendorId == NB_OCL_AMD_VENDOR_ID) ||
                                      containsAsciiCaseInsensitive(cand.vendor, "AMD") ||
                                      containsAsciiCaseInsensitive(cand.vendor, "Advanced Micro Devices");
-
-                        const int isAmdPlatform = containsAsciiCaseInsensitive(platName, "AMD");
-                        if (isAmdPlatform && !allowNonLc) {
-                            const int hasLc = containsAsciiCaseInsensitive(cand.driverVersion, ",lc)") ||
-                                              containsAsciiCaseInsensitive(cand.driverVersion, ", lc)");
-                            const int isLegacyAmd = containsAsciiCaseInsensitive(cand.driverVersion, "hsail") ||
-                                                    containsAsciiCaseInsensitive(cand.driverVersion, "(cal)") ||
-                                                    containsAsciiCaseInsensitive(cand.driverVersion, ",cal)") ||
-                                                    containsAsciiCaseInsensitive(cand.driverVersion, "(vm)") ||
-                                                    containsAsciiCaseInsensitive(cand.driverVersion, ",vm)");
-                            if (isLegacyAmd || !hasLc) {
-                                fprintf(stderr,
-                                        "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): AMD non-LC backend (HSAIL/CAL/VM or missing ',LC)'; set NBODY_OCL_ALLOW_NON_LC=1 or NBODY_OCL_ALLOW_LEGACY_12=1 to opt in).\n",
-                                        cand.name, cand.driverVersion);
-                                continue;
-                            }
-                        }
-
-                        const char* fp64FailReason = NULL;
-                        cand.fp64Ok = checkDeviceFp64(api, devs[d], &cand.doubleFpConfig, &fp64FailReason);
-                        if (!cand.fp64Ok) {
-                            fprintf(stderr,
-                                    "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): %s.\n",
-                                    cand.name, cand.driverVersion,
-                                    fp64FailReason ? fp64FailReason : "FP64 unsupported");
-                            continue;
-                        }
 
                         cl_bool unifiedMem = CL_FALSE;
                         if (api->clGetDeviceInfo(devs[d], CL_DEVICE_HOST_UNIFIED_MEMORY,
@@ -1618,7 +1783,6 @@ static int selectGpuDeviceEx(
                             cand.isDiscrete = 1;
                         }
 
-                        /* Deduplicate NVIDIA GPUs already discovered via CUDA using PCI bus/device ID (or name+VRAM). */
                         if (cand.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
                             cl_uint nvBus = 0, nvSlot = 0, nvDom = 0;
                             if (api->clGetDeviceInfo(devs[d], CL_DEVICE_PCI_BUS_ID_NV,
@@ -1627,31 +1791,38 @@ static int selectGpuDeviceEx(
                                                      sizeof(nvSlot), &nvSlot, NULL) == CL_SUCCESS) {
                                 (void)api->clGetDeviceInfo(devs[d], CL_DEVICE_PCI_DOMAIN_ID_NV,
                                                            sizeof(nvDom), &nvDom, NULL);
-                                cand.hasPciId = 1;
-                                cand.pciDomain = (unsigned int)nvDom;
-                                cand.pciBus = (unsigned int)nvBus;
-                                cand.pciDevice = (unsigned int)nvSlot;
+                                /* Ignore zeroed PCI BDF (0000:00:00.0) under WSL2/virtualized GPUs. */
+                                if (((unsigned int)nvDom | (unsigned int)nvBus | (unsigned int)nvSlot) != 0u) {
+                                    cand.hasPciId = 1;
+                                    cand.pciDomain = (unsigned int)nvDom;
+                                    cand.pciBus = (unsigned int)nvBus;
+                                    cand.pciDevice = (unsigned int)nvSlot;
+                                }
                             }
+                        }
 
-                            int matchedCuda = -1;
-                            for (size_t k = 0; k < nGpus; ++k) {
-                                if (gpus[k].backend != NB_GPU_BACKEND_CUDA) {
-                                    continue;
-                                }
-                                if (gpus[k].hasPciId && cand.hasPciId) {
-                                    if (gpus[k].pciDomain == cand.pciDomain &&
-                                        gpus[k].pciBus == cand.pciBus &&
-                                        gpus[k].pciDevice == cand.pciDevice) {
-                                        matchedCuda = (int)k;
-                                        break;
-                                    }
-                                } else if (!gpus[k].hasOclFallback &&
-                                           strcmp(gpus[k].name, cand.name) == 0 &&
-                                           gpus[k].globalMemBytes == cand.globalMemBytes) {
-                                    matchedCuda = (int)k;
-                                    break;
-                                }
+                        char skipReason[256];
+                        if (checkOclDeviceEligibility(api, devs[d], platName, &cand,
+                                                      minDevVer, allowLegacy12, allowNonLc,
+                                                      skipReason, sizeof(skipReason)) != 0) {
+                            const int dupCuda = (cand.vendorId == NB_OCL_NVIDIA_VENDOR_ID)
+                                                    ? findMatchingCudaCandidate(gpus, nGpus, &cand)
+                                                    : -1;
+                            if (verboseSkipLogs) {
+                                fprintf(stderr, "[nbody_ocl] Skipping OpenCL GPU \"%s\" (%s): %s.\n",
+                                        cand.name, cand.driverVersion, skipReason);
                             }
+                            if (outSkipped && dupCuda < 0) {
+                                (void)appendProbeSkipEntry(&skipped, &nSkipped, &capSkipped,
+                                                           NB_GPU_BACKEND_OCL, cand.name, cand.driverVersion,
+                                                           cand.computeUnits, 0, 0, skipReason);
+                            }
+                            continue;
+                        }
+
+                        /* Deduplicate NVIDIA GPUs already discovered via CUDA using PCI BDF (or name+VRAM). */
+                        if (cand.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
+                            const int matchedCuda = findMatchingCudaCandidate(gpus, nGpus, &cand);
                             if (matchedCuda >= 0) {
                                 if (cand.fp64Ok) {
                                     gpus[matchedCuda].platform = cand.platform;
@@ -1679,6 +1850,7 @@ static int selectGpuDeviceEx(
                             if (!grown) {
                                 free(devs);
                                 free(gpus);
+                                free(skipped);
                                 free(platforms);
                                 return -1;
                             }
@@ -1695,36 +1867,16 @@ static int selectGpuDeviceEx(
         }
     }
 
-    if (nGpus == 0) {
-        fprintf(stderr, "[nbody_ocl] No eligible CUDA or OpenCL GPU devices found.\n");
-        free(gpus);
-        return -1;
-    }
-
-    /* Manual NBODY_OCL_DEVICE=<idx> override bypasses iGPU policy so testers can force any FP64 GPU. */
-    if (explicitDevIdx < 0) {
-        const char* envDev = getenv("NBODY_OCL_DEVICE");
-        if (envDev && envDev[0] != '\0') {
-            int reqIdx = -1;
-            if (parseNonNegInt(envDev, &reqIdx) != 0 || (size_t)reqIdx >= nGpus) {
-                fprintf(stderr,
-                        "[nbody_ocl] Invalid NBODY_OCL_DEVICE=\"%s\" (available GPU count: %" PRIu64 ").\n",
-                        envDev, (uint64_t)nGpus);
-                free(gpus);
-                return -1;
-            }
-            if (!gpus[reqIdx].fp64Ok) {
-                fprintf(stderr,
-                        "[nbody_ocl] GPU #%d (%s) lacks required IEEE-754 FP64 support "
-                        "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN).\n",
-                        reqIdx, gpus[reqIdx].name);
-                free(gpus);
-                return -1;
-            }
-            *outChosen = gpus[reqIdx];
+    if (outAllRaw && outNAllRaw && nGpus > 0) {
+        OclGpuCandidate* rawCopy = (OclGpuCandidate*)malloc(nGpus * sizeof(*rawCopy));
+        if (!rawCopy) {
             free(gpus);
-            return 0;
+            free(skipped);
+            return -1;
         }
+        memcpy(rawCopy, gpus, nGpus * sizeof(*rawCopy));
+        *outAllRaw = rawCopy;
+        *outNAllRaw = nGpus;
     }
 
     /*
@@ -1743,7 +1895,7 @@ static int selectGpuDeviceEx(
     }
 
     static int s_loggedIgpuSkip = 0;
-    const int logSkip = isOclVerboseLogEnabled() && !s_loggedIgpuSkip;
+    const int logSkip = verboseSkipLogs && isOclVerboseLogEnabled() && !s_loggedIgpuSkip;
     int didLogSkip = 0;
 
     size_t nEligible = 0;
@@ -1753,53 +1905,38 @@ static int selectGpuDeviceEx(
         }
         const int isIntegrated = (gpus[i].isDiscrete == 0);
         if (isIntegrated) {
+            const char* igpuReason = NULL;
+            char igpuBuf[128];
             if (allowIgpuPolicy == NB_OCL_IGPU_POLICY_OFF) {
+                igpuReason = "allow_igpu=0";
+            } else if (allowIgpuPolicy == NB_OCL_IGPU_POLICY_AUTO) {
+                if (hasDiscreteFp64) {
+                    igpuReason = "discrete FP64 GPU present (allow_igpu=auto)";
+                } else if (gpus[i].computeUnits < NB_OCL_MIN_AUTO_IGPU_CUS) {
+                    snprintf(igpuBuf, sizeof(igpuBuf), "below min_igpu_cus=%u (allow_igpu=auto)",
+                             (unsigned)NB_OCL_MIN_AUTO_IGPU_CUS);
+                    igpuReason = igpuBuf;
+                }
+            }
+            if (igpuReason) {
                 if (logSkip) {
                     fprintf(stderr,
-                            "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): allow_igpu=0.\n",
-                            gpus[i].name, (unsigned)gpus[i].computeUnits);
+                            "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): %s.\n",
+                            gpus[i].name, (unsigned)gpus[i].computeUnits, igpuReason);
                     didLogSkip = 1;
                 }
+                if (outSkipped) {
+                    (void)appendProbeSkipEntry(&skipped, &nSkipped, &capSkipped,
+                                               gpus[i].backend, gpus[i].name, gpus[i].driverVersion,
+                                               gpus[i].computeUnits, gpus[i].ccMajor, gpus[i].ccMinor, igpuReason);
+                }
                 continue;
-            }
-            if (allowIgpuPolicy == NB_OCL_IGPU_POLICY_AUTO) {
-                if (hasDiscreteFp64) {
-                    if (logSkip) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): "
-                                "discrete FP64 GPU present (allow_igpu=auto).\n",
-                                gpus[i].name, (unsigned)gpus[i].computeUnits);
-                        didLogSkip = 1;
-                    }
-                    continue;
-                }
-                if (gpus[i].computeUnits < NB_OCL_MIN_AUTO_IGPU_CUS) {
-                    if (logSkip) {
-                        fprintf(stderr,
-                                "[nbody_ocl] Skipping integrated FP64 GPU \"%s\" (%u CUs): "
-                                "below min_igpu_cus=%u (allow_igpu=auto).\n",
-                                gpus[i].name, (unsigned)gpus[i].computeUnits,
-                                (unsigned)NB_OCL_MIN_AUTO_IGPU_CUS);
-                        didLogSkip = 1;
-                    }
-                    continue;
-                }
             }
         }
         gpus[nEligible++] = gpus[i];
     }
     if (didLogSkip) {
         s_loggedIgpuSkip = 1;
-    }
-
-    if (nEligible == 0) {
-        if (explicitDevIdx < 0) {
-            fprintf(stderr,
-                    "[nbody_ocl] No eligible OpenCL GPU with IEEE-754 FP64 support "
-                    "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN) found.\n");
-        }
-        free(gpus);
-        return -1;
     }
 
     /* Sort eligible FP64 GPUs: discrete first, then highest CUs, then AMD tie-break, then VRAM. */
@@ -1813,18 +1950,100 @@ static int selectGpuDeviceEx(
         }
     }
 
-    if (explicitDevIdx >= 0) {
-        if ((size_t)explicitDevIdx < nEligible) {
-            *outChosen = gpus[explicitDevIdx];
-            free(gpus);
-            return 0;
-        }
+    if (nEligible > 0) {
+        *outEligible = gpus;
+        *outNEligible = nEligible;
+    } else {
         free(gpus);
+    }
+    if (outSkipped && outNSkipped) {
+        *outSkipped = skipped;
+        *outNSkipped = nSkipped;
+    } else {
+        free(skipped);
+    }
+    return 0;
+}
+
+static int selectGpuDeviceEx(
+    const OclApi*    api,
+    int              explicitDevIdx,
+    int              allowIgpuPolicy,
+    int              backendPref,
+    int              cudaAvail,
+    int              oclAvail,
+    OclGpuCandidate* outChosen)
+{
+    OclGpuCandidate* eligible = NULL;
+    size_t nEligible = 0;
+    OclGpuCandidate* raw = NULL;
+    size_t nRaw = 0;
+
+    if (enumerateGpuDevices(api, allowIgpuPolicy, backendPref, cudaAvail, oclAvail, 1,
+                            &eligible, &nEligible, &raw, &nRaw, NULL, NULL) != 0) {
         return -1;
     }
 
-    *outChosen = gpus[0];
-    free(gpus);
+    if (nRaw == 0) {
+        fprintf(stderr, "[nbody_ocl] No eligible CUDA or OpenCL GPU devices found.\n");
+        free(eligible);
+        free(raw);
+        return -1;
+    }
+
+    /* Manual NBODY_OCL_DEVICE=<idx> override bypasses iGPU policy so testers can force any FP64 GPU. */
+    if (explicitDevIdx < 0) {
+        const char* envDev = getenv("NBODY_OCL_DEVICE");
+        if (envDev && envDev[0] != '\0') {
+            int reqIdx = -1;
+            if (parseNonNegInt(envDev, &reqIdx) != 0 || (size_t)reqIdx >= nRaw) {
+                fprintf(stderr,
+                        "[nbody_ocl] Invalid NBODY_OCL_DEVICE=\"%s\" (available GPU count: %" PRIu64 ").\n",
+                        envDev, (uint64_t)nRaw);
+                free(eligible);
+                free(raw);
+                return -1;
+            }
+            if (!raw[reqIdx].fp64Ok) {
+                fprintf(stderr,
+                        "[nbody_ocl] GPU #%d (%s) lacks required IEEE-754 FP64 support "
+                        "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN).\n",
+                        reqIdx, raw[reqIdx].name);
+                free(eligible);
+                free(raw);
+                return -1;
+            }
+            *outChosen = raw[reqIdx];
+            free(eligible);
+            free(raw);
+            return 0;
+        }
+    }
+
+    free(raw);
+
+    if (nEligible == 0) {
+        if (explicitDevIdx < 0) {
+            fprintf(stderr,
+                    "[nbody_ocl] No eligible OpenCL GPU with IEEE-754 FP64 support "
+                    "(cl_khr_fp64 + ROUND_TO_NEAREST + INF_NAN) found.\n");
+        }
+        free(eligible);
+        return -1;
+    }
+
+    if (explicitDevIdx >= 0) {
+        if ((size_t)explicitDevIdx < nEligible) {
+            *outChosen = eligible[explicitDevIdx];
+            free(eligible);
+            return 0;
+        }
+        free(eligible);
+        return -1;
+    }
+
+    *outChosen = eligible[0];
+    free(eligible);
     return 0;
 }
 
@@ -3846,6 +4065,24 @@ static int hasAnyAvailableConfiguredGpu(const OclSlotConfig* cfg)
     return 0;
 }
 
+static int hasPCoreSmt(void)
+{
+    for (int i = 0; i < g_cpuTopo.nPhysPCores; ++i) {
+        if (g_cpuTopo.pcoreSibling[i] >= 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int effectiveFeederPCores(int feederPCores)
+{
+    if (feederPCores >= 2 && !hasPCoreSmt()) {
+        return 1;
+    }
+    return feederPCores;
+}
+
 #if defined(_WIN32)
 static int lowestBitIndex(DWORD_PTR mask)
 {
@@ -4042,24 +4279,31 @@ static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
     (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
     g_slot.pinnedCpu = -1;
-    if (feederPCores && g_cpuTopo.nPhysPCores > 0) {
+    const int effFeeder = effectiveFeederPCores(feederPCores);
+    if (effFeeder && g_cpuTopo.nPhysPCores > 0) {
         int cpu;
-        if (feederPCores >= 2) {
+        if (effFeeder >= 2) {
             int pIdx = (globalSlotIdx / 2) % g_cpuTopo.nPhysPCores;
             int lane = globalSlotIdx & 1;
-            cpu = (lane == 1 && g_cpuTopo.pcoreSibling[pIdx] >= 0)
-                      ? g_cpuTopo.pcoreSibling[pIdx]
-                      : g_cpuTopo.pcorePrimary[pIdx];
+            if (lane == 1) {
+                cpu = (g_cpuTopo.pcoreSibling[pIdx] >= 0)
+                          ? g_cpuTopo.pcoreSibling[pIdx]
+                          : g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+            } else {
+                cpu = g_cpuTopo.pcorePrimary[pIdx];
+            }
         } else {
             cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
         }
-        DWORD_PTR mask = ((DWORD_PTR)1u) << (unsigned)cpu;
-        DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), mask);
-        if (prev != 0) {
-            if (g_slot.origThreadAffinity == 0) {
-                g_slot.origThreadAffinity = prev;
+        if (cpu >= 0 && cpu < (int)(sizeof(DWORD_PTR) * 8u)) {
+            DWORD_PTR mask = ((DWORD_PTR)1u) << (unsigned)cpu;
+            DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), mask);
+            if (prev != 0) {
+                if (g_slot.origThreadAffinity == 0) {
+                    g_slot.origThreadAffinity = prev;
+                }
+                g_slot.pinnedCpu = cpu;
             }
-            g_slot.pinnedCpu = cpu;
         }
     } else if (g_slot.origThreadAffinity != 0) {
         (void)SetThreadAffinityMask(GetCurrentThread(), g_slot.origThreadAffinity);
@@ -4074,9 +4318,9 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
 
     if (hasAnyAvailableConfiguredGpu(cfg) && cfg->cpuECores && g_cpuTopo.ecoreMask != 0) {
         DWORD_PTR overflowMask = g_cpuTopo.ecoreMask;
-        /* In SMT feeder mode (feeder_pcores=2), release unused P-core primary threads
+        /* In SMT feeder mode (feeder_pcores=2 on SMT-capable CPUs), release unused P-core primary threads
          * to CPU overflow tasks alongside E-cores (avoids SMT thrash on freed P-cores). */
-        if (cfg->feederPCores >= 2 && g_cpuTopo.nPhysPCores > 0) {
+        if (effectiveFeederPCores(cfg->feederPCores) >= 2 && g_cpuTopo.nPhysPCores > 0) {
             int totalGpuSlots = 0;
             for (int d = 0; d < NB_OCL_MAX_MANAGED_GPUS; ++d) {
                 if (cfg->gpuSlots[d] > 0 && !g_slot.devUnavailable[d]) {
@@ -4086,7 +4330,7 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
             int usedPCores = (totalGpuSlots + 1) / 2;
             for (int p = usedPCores; p < g_cpuTopo.nPhysPCores; ++p) {
                 int prim = g_cpuTopo.pcorePrimary[p];
-                if (prim >= 0) {
+                if (prim >= 0 && prim < (int)(sizeof(DWORD_PTR) * 8u)) {
                     overflowMask |= (((DWORD_PTR)1u) << (unsigned)prim);
                 }
             }
@@ -4179,6 +4423,22 @@ static int getPrimarySiblingCpu(int cpu)
     return cpu;
 }
 
+static int getSecondarySiblingCpu(int prim)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", prim);
+    cpu_set_t sibs;
+    int nSibs = 0;
+    if (parseLinuxCpuListFile(path, &sibs, &nSibs) == 0 && nSibs > 1) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (c != prim && CPU_ISSET(c, &sibs)) {
+                return c;
+            }
+        }
+    }
+    return -1;
+}
+
 static void addUniquePCorePrimary(int prim)
 {
     if (prim < 0 || g_cpuTopo.nPhysPCores >= 64) {
@@ -4189,7 +4449,9 @@ static void addUniquePCorePrimary(int prim)
             return;
         }
     }
-    g_cpuTopo.pcorePrimary[g_cpuTopo.nPhysPCores++] = prim;
+    int idx = g_cpuTopo.nPhysPCores++;
+    g_cpuTopo.pcorePrimary[idx] = prim;
+    g_cpuTopo.pcoreSibling[idx] = getSecondarySiblingCpu(prim);
 }
 
 static void detectCpuTopologyOnce(void)
@@ -4200,6 +4462,10 @@ static void detectCpuTopologyOnce(void)
     g_cpuTopo.detected = 1;
     CPU_ZERO(&g_cpuTopo.ecoreMask);
     g_cpuTopo.hasECores = 0;
+    for (int i = 0; i < 64; ++i) {
+        g_cpuTopo.pcorePrimary[i] = -1;
+        g_cpuTopo.pcoreSibling[i] = -1;
+    }
 
     cpu_set_t pcoreSet;
     int nPCoreCpus = 0;
@@ -4237,6 +4503,9 @@ static void detectCpuTopologyOnce(void)
                 int tmp = g_cpuTopo.pcorePrimary[i];
                 g_cpuTopo.pcorePrimary[i] = g_cpuTopo.pcorePrimary[j];
                 g_cpuTopo.pcorePrimary[j] = tmp;
+                tmp = g_cpuTopo.pcoreSibling[i];
+                g_cpuTopo.pcoreSibling[i] = g_cpuTopo.pcoreSibling[j];
+                g_cpuTopo.pcoreSibling[j] = tmp;
             }
         }
     }
@@ -4277,8 +4546,22 @@ static void applyFeederScheduling(int globalSlotIdx, int feederPCores)
     (void)setpriority(PRIO_PROCESS, 0, -5);
 
     g_slot.pinnedCpu = -1;
-    if (feederPCores && g_cpuTopo.nPhysPCores > 0) {
-        int cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+    const int effFeeder = effectiveFeederPCores(feederPCores);
+    if (effFeeder && g_cpuTopo.nPhysPCores > 0) {
+        int cpu;
+        if (effFeeder >= 2) {
+            int pIdx = (globalSlotIdx / 2) % g_cpuTopo.nPhysPCores;
+            int lane = globalSlotIdx & 1;
+            if (lane == 1) {
+                cpu = (g_cpuTopo.pcoreSibling[pIdx] >= 0)
+                          ? g_cpuTopo.pcoreSibling[pIdx]
+                          : g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+            } else {
+                cpu = g_cpuTopo.pcorePrimary[pIdx];
+            }
+        } else {
+            cpu = g_cpuTopo.pcorePrimary[globalSlotIdx % g_cpuTopo.nPhysPCores];
+        }
         if (cpu >= 0 && cpu < CPU_SETSIZE) {
             cpu_set_t set;
             CPU_ZERO(&set);
@@ -4299,9 +4582,27 @@ static void applyECoreQuarantine(const OclSlotConfig* cfg)
     saveOriginalSchedulingOnce();
 
     if (hasAnyAvailableConfiguredGpu(cfg) && cfg->cpuECores && g_cpuTopo.hasECores) {
-        cpu_set_t targetSet = g_cpuTopo.ecoreMask;
+        cpu_set_t overflowSet = g_cpuTopo.ecoreMask;
+        /* In SMT feeder mode (feeder_pcores=2 on SMT-capable CPUs), release unused P-core primary threads
+         * to CPU overflow tasks alongside E-cores (matches Windows behavior). */
+        if (effectiveFeederPCores(cfg->feederPCores) >= 2 && g_cpuTopo.nPhysPCores > 0) {
+            int totalGpuSlots = 0;
+            for (int d = 0; d < NB_OCL_MAX_MANAGED_GPUS; ++d) {
+                if (cfg->gpuSlots[d] > 0 && !g_slot.devUnavailable[d]) {
+                    totalGpuSlots += cfg->gpuSlots[d];
+                }
+            }
+            int usedPCores = (totalGpuSlots + 1) / 2;
+            for (int p = usedPCores; p < g_cpuTopo.nPhysPCores; ++p) {
+                int prim = g_cpuTopo.pcorePrimary[p];
+                if (prim >= 0 && prim < CPU_SETSIZE) {
+                    CPU_SET(prim, &overflowSet);
+                }
+            }
+        }
+        cpu_set_t targetSet = overflowSet;
         if (g_slot.origAffinityValid) {
-            CPU_AND(&targetSet, &g_cpuTopo.ecoreMask, &g_slot.origThreadAffinity);
+            CPU_AND(&targetSet, &overflowSet, &g_slot.origThreadAffinity);
             if (CPU_COUNT(&targetSet) == 0) {
                 restoreScheduling();
                 return;
@@ -4668,9 +4969,37 @@ static int cudaEnsureBuffer(CUdeviceptr* buf, size_t* capBytes, size_t neededByt
     return 0;
 }
 
+static void cudaUnpinAllR4Buffers(void)
+{
+    if (!g_cuda.cuMemHostUnregister) {
+        return;
+    }
+    int anyPinned = 0;
+    for (int pi = 0; pi < NB_CUDA_MAX_PINS; ++pi) {
+        if (g_cuda.pins[pi].ptr) {
+            anyPinned = 1;
+            break;
+        }
+    }
+    if (!anyPinned) {
+        return;
+    }
+    if (g_cuda.stream && g_cuda.cuStreamSynchronize) {
+        (void)g_cuda.cuStreamSynchronize(g_cuda.stream);
+    }
+    for (int pi = 0; pi < NB_CUDA_MAX_PINS; ++pi) {
+        if (g_cuda.pins[pi].ptr) {
+            (void)g_cuda.cuMemHostUnregister(g_cuda.pins[pi].ptr);
+            g_cuda.pins[pi].ptr = NULL;
+            g_cuda.pins[pi].bytes = 0;
+        }
+    }
+}
+
 static void cudaEnsurePinned(int slot, const void* ptr, size_t bytes)
 {
-    if (!g_cuda.pinEnabled || !ptr || bytes == 0 || slot < 0 || slot >= NB_CUDA_MAX_PINS) {
+    /* Never pin legacy r4 multi-MB host staging buffers when GPU Phase 2 is active. */
+    if (g_cuda.p2Active || !g_cuda.pinEnabled || !ptr || bytes == 0 || slot < 0 || slot >= NB_CUDA_MAX_PINS) {
         return;
     }
     CudaPinEntry* e = &g_cuda.pins[slot];
@@ -4696,8 +5025,29 @@ static void cudaEnsurePinned(int slot, const void* ptr, size_t bytes)
     }
 }
 
+static int selectEmbeddedCudaPtx(int ccMajor, int ccMinor, const char** outPtx, const char** outLabel)
+{
+    if (ccMajor < 6) {
+        return -1;
+    }
+    /* Dispatch embedded CUDA 11.5 (.version 7.5) zero-FMA PTX: sm_61 for CC < 7.5, sm_75 for CC >= 7.5. */
+    if (ccMajor < 7 || (ccMajor == 7 && ccMinor < 5)) {
+        *outPtx = g_nbCudaPtxSm61;
+        *outLabel = "embedded:sm_61";
+    } else {
+        *outPtx = g_nbCudaPtxSm75;
+        *outLabel = "embedded:sm_75";
+    }
+    return 0;
+}
+
 static int cudaInitChosen(const OclGpuCandidate* chosen)
 {
+    if (chosen->ccMajor < 6) {
+        fprintf(stderr, "[nbody_cuda] Skipping CC %d.%d (< 6.0); requires Pascal+ sm_61 PTX.\n",
+                chosen->ccMajor, chosen->ccMinor);
+        return -1;
+    }
     CUresult cr = g_cuda.cuDeviceGet(&g_cuda.device, chosen->cudaDevOrd);
     if (cr != CUDA_SUCCESS) {
         fprintf(stderr, "[nbody_cuda] cuDeviceGet(%d) failed (%s, %d).\n",
@@ -4785,13 +5135,8 @@ static int cudaInitChosen(const OclGpuCandidate* chosen)
             }
         }
     } else {
-        /* Dispatch embedded CUDA 11.5 (.version 7.5) zero-FMA PTX: sm_61 for CC < 7.5, sm_75 for CC >= 7.5. */
-        if (chosen->ccMajor < 7 || (chosen->ccMajor == 7 && chosen->ccMinor < 5)) {
-            ptxSrc = g_nbCudaPtxSm61;
-            ptxLabel = "embedded:sm_61";
-        } else {
-            ptxSrc = g_nbCudaPtxSm75;
-            ptxLabel = "embedded:sm_75";
+        if (selectEmbeddedCudaPtx(chosen->ccMajor, chosen->ccMinor, &ptxSrc, &ptxLabel) != 0) {
+            return -1;
         }
     }
 
@@ -5015,6 +5360,71 @@ static int cudaCollectGravity(int nBodies, double* outAcc4)
     return 0;
 }
 
+static void selectOclTuningAndBuildOpts(
+    const OclApi*          api,
+    const OclGpuCandidate* chosen,
+    int                    faultMode,
+    size_t*                outWgSize,
+    int*                   outIlistCap,
+    char*                  outBuildOpts,
+    size_t                 outBuildOptsCap)
+{
+    size_t chosenWgSize = NB_OCL_LOCAL_SIZE;
+    int    chosenIlist  = 32;
+    cl_uint amdWaveWidth = 0;
+    if (chosen->isAmd) {
+        if (api->clGetDeviceInfo(chosen->device, CL_DEVICE_WAVEFRONT_WIDTH_AMD,
+                                 sizeof(amdWaveWidth), &amdWaveWidth, NULL) != CL_SUCCESS) {
+            amdWaveWidth = 0;
+        }
+        /* Hard rule: NEVER use WG=32 on AMD Wave64 (Vega/CDNA/APU). On low/mid-WGP Wave32 (<=20 WGPs, e.g. 9060 XT/6400), WG=32 improves utilization. */
+        if (amdWaveWidth == 32u && chosen->computeUnits <= 20u) {
+            chosenWgSize = 32u;
+            chosenIlist  = 32;
+        } else {
+            chosenWgSize = 64u;
+            chosenIlist  = 32;
+        }
+    } else if (chosen->vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
+        /* NVIDIA OpenCL 1.2 has a 48 KB static SMEM cap: WG=32, ILIST=16 (2 KB/WG) avoids occupancy cliff & 108-188 SM tail waves. */
+        chosenWgSize = 32u;
+        chosenIlist  = 16;
+    }
+
+    {
+        const char* envWg = getenv("NBODY_OCL_WG_SIZE");
+        if (envWg && envWg[0] != '\0') {
+            int v = atoi(envWg);
+            if (v == 32 || v == 64) {
+                chosenWgSize = (size_t)v;
+            }
+        }
+        const char* envIl = getenv("NBODY_OCL_ILIST_CAP");
+        if (envIl && envIl[0] != '\0') {
+            int v = atoi(envIl);
+            if (v == 16 || v == 32) {
+                chosenIlist = v;
+            }
+        }
+    }
+    if (chosen->maxWorkGroupSize > 0 && chosen->maxWorkGroupSize < chosenWgSize) {
+        chosenWgSize = 32u;
+    }
+
+    *outWgSize = chosenWgSize;
+    *outIlistCap = chosenIlist;
+
+    /*
+     * Strict universal OpenCL 1.2 IEEE-754 build flags across AMD, Intel, and NVIDIA fallback.
+     * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math
+     * (except under explicit env-gated fault injector NBODY_OCL_TEST_FAULT=mad).
+     */
+    snprintf(outBuildOpts, outBuildOptsCap, "%s -DNB_OCL_WG_SIZE=%u -DNB_OCL_ILIST_CAP=%d%s",
+             NB_OCL_BUILD_OPTIONS_STD,
+             (unsigned)chosenWgSize, chosenIlist,
+             (faultMode == NB_OCL_FAULT_MAD) ? " -cl-mad-enable -DNB_OCL_TEST_FAULT_MAD" : "");
+}
+
 static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
 {
     if (!kernelSource || kernelSource[0] == '\0') {
@@ -5172,63 +5582,17 @@ static int nbOclInitOnDevice(const char* kernelSource, int explicitDevIdx)
         return -1;
     }
 
-    /* Select vendor/architecture-tuned (WG_SIZE, ILIST_CAP) via zero-header device probing. */
-    size_t chosenWgSize = NB_OCL_LOCAL_SIZE;
-    int    chosenIlist  = 32;
-    cl_uint amdWaveWidth = 0;
-    if (chosen.isAmd) {
-        if (g_ocl.api.clGetDeviceInfo(chosen.device, CL_DEVICE_WAVEFRONT_WIDTH_AMD,
-                                      sizeof(amdWaveWidth), &amdWaveWidth, NULL) != CL_SUCCESS) {
-            amdWaveWidth = 0;
-        }
-        /* Hard rule: NEVER use WG=32 on AMD Wave64 (Vega/CDNA/APU). On low/mid-WGP Wave32 (<=20 WGPs, e.g. 9060 XT/6400), WG=32 improves utilization. */
-        if (amdWaveWidth == 32u && chosen.computeUnits <= 20u) {
-            chosenWgSize = 32u;
-            chosenIlist  = 32;
-        } else {
-            chosenWgSize = 64u;
-            chosenIlist  = 32;
-        }
-    } else if (chosen.vendorId == NB_OCL_NVIDIA_VENDOR_ID) {
-        /* NVIDIA OpenCL 1.2 has a 48 KB static SMEM cap: WG=32, ILIST=16 (2 KB/WG) avoids occupancy cliff & 108-188 SM tail waves. */
-        chosenWgSize = 32u;
-        chosenIlist  = 16;
-    }
-
-    {
-        const char* envWg = getenv("NBODY_OCL_WG_SIZE");
-        if (envWg && envWg[0] != '\0') {
-            int v = atoi(envWg);
-            if (v == 32 || v == 64) {
-                chosenWgSize = (size_t)v;
-            }
-        }
-        const char* envIl = getenv("NBODY_OCL_ILIST_CAP");
-        if (envIl && envIl[0] != '\0') {
-            int v = atoi(envIl);
-            if (v == 16 || v == 32) {
-                chosenIlist = v;
-            }
-        }
-    }
-    if (chosen.maxWorkGroupSize > 0 && chosen.maxWorkGroupSize < chosenWgSize) {
-        chosenWgSize = 32u;
-    }
-    g_ocl.localSize = chosenWgSize;
-    g_ocl.ilistCap  = chosenIlist;
-
-    /*
-     * Strict universal OpenCL 1.2 IEEE-754 build flags across AMD, Intel, and NVIDIA fallback.
-     * No -cl-mad-enable, -cl-unsafe-math-optimizations, or -cl-fast-relaxed-math
-     * (except under explicit env-gated fault injector NBODY_OCL_TEST_FAULT=mad).
-     */
+    /* Select vendor/architecture-tuned (WG_SIZE, ILIST_CAP) and strict universal OpenCL 1.2 build flags. */
     const int faultMode = getOclTestFaultMode();
     const int stageAFaultFlags = (faultMode == NB_OCL_FAULT_STAGE_A_BIT) ? 1 : 0;
+    size_t chosenWgSize = NB_OCL_LOCAL_SIZE;
+    int    chosenIlist  = 32;
     char buildOpts[192];
-    snprintf(buildOpts, sizeof(buildOpts), "%s -DNB_OCL_WG_SIZE=%u -DNB_OCL_ILIST_CAP=%d%s",
-             NB_OCL_BUILD_OPTIONS_STD,
-             (unsigned)chosenWgSize, chosenIlist,
-             (faultMode == NB_OCL_FAULT_MAD) ? " -cl-mad-enable -DNB_OCL_TEST_FAULT_MAD" : "");
+    selectOclTuningAndBuildOpts(&g_ocl.api, &chosen, faultMode,
+                                &chosenWgSize, &chosenIlist,
+                                buildOpts, sizeof(buildOpts));
+    g_ocl.localSize = chosenWgSize;
+    g_ocl.ilistCap  = chosenIlist;
 
     /* Try hardened on-disk binary cache first (NULL build options on HIT); run Stage A on HIT & MISS. */
     char cachePath[NB_OCL_PATH_MAX];
@@ -5457,6 +5821,16 @@ static void nbOclPreinitAsyncJoin(void)
     }
 }
 
+static int g_oclAtexitRegistered = 0;
+
+static void registerOclShutdownOnce(void)
+{
+    if (!g_oclAtexitRegistered) {
+        g_oclAtexitRegistered = 1;
+        atexit(nbOclShutdown);
+    }
+}
+
 void nbOclPreinitAsyncStart(const char* kernelSource)
 {
     if (!kernelSource || kernelSource[0] == '\0' || g_slot.firstCallDone || g_preinit.started) {
@@ -5476,11 +5850,11 @@ void nbOclPreinitAsyncStart(const char* kernelSource)
         if (strcmp(envDev, "-1") == 0) {
             return;
         }
-        atexit(nbOclShutdown);
+        registerOclShutdownOnce();
         g_preinit.claimedDev = -1;
     } else {
         g_slot.manualMode = 0;
-        atexit(nbOclShutdown);
+        registerOclShutdownOnce();
         loadSlotConfig(&g_slot.cachedCfg);
         /* Claim named GPU slot mutex on the MAIN thread (Win32 mutex ownership is thread-bound). */
         if (tryClaimGpuSlot(&g_slot.cachedCfg) != 0) {
@@ -5525,14 +5899,14 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
                 return 0;
             }
             if (nbOclInitOnDevice(kernelSource, -1) == 0) {
-                atexit(nbOclShutdown);
+                registerOclShutdownOnce();
                 return 1;
             }
             return 0;
         }
 
         g_slot.manualMode = 0;
-        atexit(nbOclShutdown);
+        registerOclShutdownOnce();
 
         loadSlotConfig(&g_slot.cachedCfg);
         if (tryClaimGpuSlot(&g_slot.cachedCfg) == 0) {
@@ -6249,6 +6623,10 @@ static int cudaPhase2UploadState(
         g_cuda.cuStreamSynchronize(g_cuda.stream) != CUDA_SUCCESS) {
         return -1;
     }
+
+    /* Ensure no legacy r4 multi-MB host staging buffers remain pinned once GPU Phase 2 is active. */
+    cudaUnpinAllR4Buffers();
+    g_cuda.p2Active = 1;
 
     g_cuda.bodyTypeUploadedBytes = typeBytes;
     g_cuda.eps2UploadedBytes     = eps2Bytes;
@@ -7280,6 +7658,297 @@ void nbOclShutdown(void)
     oclReleaseRuntimeOnly();
     releaseHeldSlotMutex();
     restoreScheduling();
+}
+
+void nbOclSuspendRelease(void)
+{
+    nbOclPreinitAsyncJoin();
+    if (g_ocl.ready || g_ocl.api.dll != NULL || g_cuda.ready || g_cuda.dll != NULL) {
+        oclReleaseRuntimeOnly();
+    }
+    releaseHeldSlotMutex();
+    restoreScheduling();
+    if (!g_slot.noGpuOnHost) {
+        g_slot.firstCallDone = 0;
+        g_slot.stepCalls = 0;
+        g_preinit.started = 0;
+        g_preinit.joined = 0;
+    }
+}
+
+static int probeSingleOclCandidate(
+    const OclApi*          api,
+    const OclGpuCandidate* cand,
+    const char*            kernelSource,
+    int                    faultMode,
+    char*                  failReason,
+    size_t                 failReasonCap)
+{
+    cl_context       ctx = NULL;
+    cl_command_queue queue = NULL;
+    cl_program       prog = NULL;
+    cl_kernel        kGrav = NULL;
+    int              rc = -1;
+
+    cl_context_properties ctxProps[3];
+    ctxProps[0] = (cl_context_properties)CL_CONTEXT_PLATFORM;
+    ctxProps[1] = (cl_context_properties)cand->platform;
+    ctxProps[2] = 0;
+
+    cl_int err = CL_SUCCESS;
+    ctx = api->clCreateContext(ctxProps, 1u, &cand->device, oclContextNotify, NULL, &err);
+    if (!ctx || err != CL_SUCCESS) {
+        snprintf(failReason, failReasonCap, "clCreateContext failed (%s, %d)", oclErrStr(err), (int)err);
+        goto done;
+    }
+
+    queue = api->clCreateCommandQueue(ctx, cand->device, 0, &err);
+    if (!queue || err != CL_SUCCESS) {
+        snprintf(failReason, failReasonCap, "clCreateCommandQueue failed (%s, %d)", oclErrStr(err), (int)err);
+        goto done;
+    }
+
+    size_t wgSize = NB_OCL_LOCAL_SIZE;
+    int    ilistCap = 32;
+    char   buildOpts[192];
+    selectOclTuningAndBuildOpts(api, cand, faultMode, &wgSize, &ilistCap, buildOpts, sizeof(buildOpts));
+
+    const char* srcPtrs[2] = { kernelSource, g_nbOclPhase2KernelSrc };
+    const size_t srcLens[2] = { strlen(kernelSource), strlen(g_nbOclPhase2KernelSrc) };
+    prog = api->clCreateProgramWithSource(ctx, 2u, srcPtrs, srcLens, &err);
+    if (!prog || err != CL_SUCCESS) {
+        snprintf(failReason, failReasonCap, "clCreateProgramWithSource failed (%s, %d)", oclErrStr(err), (int)err);
+        goto done;
+    }
+
+    err = api->clBuildProgram(prog, 1u, &cand->device, buildOpts, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        snprintf(failReason, failReasonCap, "clBuildProgram failed (%s, %d)", oclErrStr(err), (int)err);
+        goto done;
+    }
+
+    const int stageAFaultFlags = (faultMode == NB_OCL_FAULT_STAGE_A_BIT) ? 1 : 0;
+    if (runOclStageACanary(api, ctx, queue, prog, stageAFaultFlags, "probe") != 0) {
+        snprintf(failReason, failReasonCap, "Stage A arithmetic canary failed");
+        goto done;
+    }
+
+    kGrav = api->clCreateKernel(prog, NB_OCL_KERNEL_NAME, &err);
+    if (!kGrav || err != CL_SUCCESS) {
+        snprintf(failReason, failReasonCap, "clCreateKernel(%s) failed (%s, %d)",
+                 NB_OCL_KERNEL_NAME, oclErrStr(err), (int)err);
+        goto done;
+    }
+
+    rc = 0;
+
+done:
+    if (kGrav) (void)api->clReleaseKernel(kGrav);
+    if (prog)  (void)api->clReleaseProgram(prog);
+    if (queue) (void)api->clReleaseCommandQueue(queue);
+    if (ctx)   (void)api->clReleaseContext(ctx);
+    return rc;
+}
+
+static int probeSingleCudaCandidate(
+    const OclGpuCandidate* cand,
+    const char**           outPtxLabel,
+    char*                  failReason,
+    size_t                 failReasonCap)
+{
+    const char* ptxSrc = NULL;
+    const char* ptxLabel = NULL;
+    if (selectEmbeddedCudaPtx(cand->ccMajor, cand->ccMinor, &ptxSrc, &ptxLabel) != 0) {
+        snprintf(failReason, failReasonCap, "CC %d.%d < 6.0 (requires Pascal+ sm_61)", cand->ccMajor, cand->ccMinor);
+        return -1;
+    }
+    if (outPtxLabel) {
+        *outPtxLabel = ptxLabel;
+    }
+
+    const char* envForceFail = getenv("NBODY_CUDA_FORCE_FAIL_PTX");
+    if (envForceFail && envForceFail[0] != '\0' && strcmp(envForceFail, "0") != 0) {
+        snprintf(failReason, failReasonCap, "simulated PTX failure (NBODY_CUDA_FORCE_FAIL_PTX=1)");
+        return -1;
+    }
+
+    CUdevice   dev = 0;
+    CUcontext  ctx = NULL;
+    CUmodule   mod = NULL;
+    CUfunction fn  = NULL;
+    int        rc  = -1;
+
+    CUresult cr = g_cuda.cuDeviceGet(&dev, cand->cudaDevOrd);
+    if (cr != CUDA_SUCCESS) {
+        snprintf(failReason, failReasonCap, "cuDeviceGet failed (%s, %d)", cudaErrName(cr), (int)cr);
+        goto done;
+    }
+    cr = g_cuda.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_BLOCKING_SYNC, dev);
+    if (cr != CUDA_SUCCESS) {
+        snprintf(failReason, failReasonCap, "cuCtxCreate_v2 failed (%s, %d)", cudaErrName(cr), (int)cr);
+        goto done;
+    }
+    cr = g_cuda.cuModuleLoadData(&mod, ptxSrc);
+    if (cr != CUDA_SUCCESS) {
+        snprintf(failReason, failReasonCap, "cuModuleLoadData(%s) failed (%s, %d)", ptxLabel, cudaErrName(cr), (int)cr);
+        goto done;
+    }
+    if ((cr = g_cuda.cuModuleGetFunction(&fn, mod, NB_OCL_KERNEL_NAME)) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&fn, mod, "nbLeapfrogPosVel")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&fn, mod, "nbExtAndLmcAdd")) != CUDA_SUCCESS ||
+        (cr = g_cuda.cuModuleGetFunction(&fn, mod, "nbTreeTailFinish")) != CUDA_SUCCESS) {
+        snprintf(failReason, failReasonCap, "cuModuleGetFunction failed (%s, %d)", cudaErrName(cr), (int)cr);
+        goto done;
+    }
+
+    rc = 0;
+
+done:
+    if (mod && g_cuda.cuModuleUnload) {
+        (void)g_cuda.cuModuleUnload(mod);
+    }
+    if (ctx && g_cuda.cuCtxDestroy_v2) {
+        (void)g_cuda.cuCtxDestroy_v2(ctx);
+    }
+    return rc;
+}
+
+int nbOclProbe(const char* kernelSource)
+{
+    if (!kernelSource || kernelSource[0] == '\0') {
+        printf("[nbody_probe] Internal error: empty OpenCL kernel source.\n");
+        printf("[nbody_probe] Summary: PASS=0 GPU(s)\n");
+        return 0;
+    }
+
+    /* Read-only config lookup (for allow_igpu policy); never creates cache dirs or lockfiles. */
+    OclSlotConfig cfg;
+    loadSlotConfig(&cfg);
+    const int allowIgpuPolicy = cfg.allowIgpu;
+    const int backendPref = getGpuBackendPreference();
+    const int faultMode = getOclTestFaultMode();
+
+    int cudaAvail = 0;
+    int oclAvail = 0;
+    OclApi probeApi;
+    memset(&probeApi, 0, sizeof(probeApi));
+
+    if (backendPref != NB_GPU_PREF_OPENCL) {
+        if (loadCudaDll(&g_cuda, 0) == 0) {
+            if (g_cuda.cuInit(0) == CUDA_SUCCESS) {
+                cudaAvail = 1;
+            } else {
+                cudaReleaseRuntimeOnly();
+            }
+        }
+    }
+    if (backendPref != NB_GPU_PREF_CUDA) {
+        if (loadOpenClDll(&probeApi, 0) == 0) {
+            oclAvail = 1;
+        }
+    }
+
+    if (!cudaAvail && !oclAvail) {
+        printf("[nbody_probe] No CUDA or OpenCL runtime library detected (CPU-only fallback).\n");
+        printf("[nbody_probe] Summary: PASS=0 GPU(s)\n");
+        return 0;
+    }
+
+    OclGpuCandidate*   eligible = NULL;
+    size_t             nEligible = 0;
+    OclProbeSkipEntry* skipped = NULL;
+    size_t             nSkipped = 0;
+
+    if (enumerateGpuDevices(&probeApi, allowIgpuPolicy, backendPref, cudaAvail, oclAvail, 0,
+                            &eligible, &nEligible, NULL, NULL, &skipped, &nSkipped) != 0) {
+        printf("[nbody_probe] Device enumeration failed.\n");
+        printf("[nbody_probe] Summary: PASS=0 GPU(s)\n");
+        cudaReleaseRuntimeOnly();
+        if (probeApi.dll) {
+#if defined(_WIN32)
+            (void)FreeLibrary(probeApi.dll);
+#else
+            (void)dlclose(probeApi.dll);
+#endif
+        }
+        return 0;
+    }
+
+    int passCount = 0;
+    for (size_t i = 0; i < nEligible; ++i) {
+        OclGpuCandidate c = eligible[i];
+        char failReason[192];
+        failReason[0] = '\0';
+
+        if (c.backend == NB_GPU_BACKEND_CUDA) {
+            const char* ptxLabel = "embedded";
+            if (probeSingleCudaCandidate(&c, &ptxLabel, failReason, sizeof(failReason)) == 0) {
+                printf("[nbody_probe] gpu%u | CUDA | %s (%u SMs, CC %d.%d, Driver: %s, PTX: %s) | [PASS]\n",
+                       (unsigned)i, c.name, (unsigned)c.computeUnits,
+                       c.ccMajor, c.ccMinor, c.driverVersion, ptxLabel);
+                passCount++;
+            } else if (c.hasOclFallback && oclAvail && backendPref != NB_GPU_PREF_CUDA) {
+                char oclReason[192];
+                oclReason[0] = '\0';
+                c.backend = NB_GPU_BACKEND_OCL;
+                c.doubleFpConfig = c.oclDoubleFpConfig;
+                if (c.oclDriverVersion[0] != '\0') {
+                    snprintf(c.driverVersion, sizeof(c.driverVersion), "%s", c.oclDriverVersion);
+                }
+                if (probeSingleOclCandidate(&probeApi, &c, kernelSource, faultMode,
+                                            oclReason, sizeof(oclReason)) == 0) {
+                    printf("[nbody_probe] gpu%u | OpenCL | %s (%u CUs, Driver: %s, CL1.2 StageA; CUDA fallback: %s) | [PASS]\n",
+                           (unsigned)i, c.name, (unsigned)c.computeUnits, c.driverVersion, failReason);
+                    passCount++;
+                } else {
+                    printf("[nbody_probe] gpu%u | OpenCL | %s (%u CUs, Driver: %s) | [SKIP -> CPU: CUDA failed (%s); OpenCL failed (%s)]\n",
+                           (unsigned)i, c.name, (unsigned)c.computeUnits, c.driverVersion, failReason, oclReason);
+                }
+            } else {
+                printf("[nbody_probe] gpu%u | CUDA | %s (%u SMs, CC %d.%d, Driver: %s) | [SKIP -> CPU: %s]\n",
+                       (unsigned)i, c.name, (unsigned)c.computeUnits,
+                       c.ccMajor, c.ccMinor, c.driverVersion, failReason);
+            }
+        } else {
+            if (probeSingleOclCandidate(&probeApi, &c, kernelSource, faultMode,
+                                        failReason, sizeof(failReason)) == 0) {
+                printf("[nbody_probe] gpu%u | OpenCL | %s (%u CUs, Driver: %s, CL1.2 StageA) | [PASS]\n",
+                       (unsigned)i, c.name, (unsigned)c.computeUnits, c.driverVersion);
+                passCount++;
+            } else {
+                printf("[nbody_probe] gpu%u | OpenCL | %s (%u CUs, Driver: %s) | [SKIP -> CPU: %s]\n",
+                       (unsigned)i, c.name, (unsigned)c.computeUnits, c.driverVersion, failReason);
+            }
+        }
+    }
+
+    for (size_t j = 0; j < nSkipped; ++j) {
+        const OclProbeSkipEntry* s = &skipped[j];
+        if (s->backend == NB_GPU_BACKEND_CUDA) {
+            printf("[nbody_probe] gpu- | CUDA | %s (%u SMs, CC %d.%d, Driver: %s) | [SKIP -> CPU: %s]\n",
+                   s->name, (unsigned)s->computeUnits, s->ccMajor, s->ccMinor, s->driverVersion, s->reason);
+        } else {
+            printf("[nbody_probe] gpu- | OpenCL | %s (%u CUs, Driver: %s) | [SKIP -> CPU: %s]\n",
+                   s->name, (unsigned)s->computeUnits, s->driverVersion, s->reason);
+        }
+    }
+
+    if (nEligible == 0 && nSkipped == 0) {
+        printf("[nbody_probe] No CUDA or OpenCL GPU devices detected.\n");
+    }
+    printf("[nbody_probe] Summary: PASS=%d GPU(s)\n", passCount);
+
+    free(eligible);
+    free(skipped);
+    cudaReleaseRuntimeOnly();
+    if (probeApi.dll) {
+#if defined(_WIN32)
+        (void)FreeLibrary(probeApi.dll);
+#else
+        (void)dlclose(probeApi.dll);
+#endif
+    }
+    return 0;
 }
 
 void nbOclUnpinHostPtr(const void* ptr)

@@ -206,6 +206,7 @@ static mwbool nbReadParameters(const int argc, const char* argv[], NBodyFlags* n
     const char** rest = NULL;   /* Leftover arguments */
     static int version = FALSE;
     static int copyright = FALSE;
+    static int gpuProbeDummy = FALSE;
     static NBodyFlags nbf = EMPTY_NBODY_FLAGS;
     static unsigned int numParams = 0, params = 0;
 
@@ -400,6 +401,12 @@ static mwbool nbReadParameters(const int argc, const char* argv[], NBodyFlags* n
             "disable-opencl", '\0',
             POPT_ARG_NONE, &nbf.noCL,
             0, "Use normal CPU path instead of OpenCL. No effect if not built with OpenCL", NULL
+        },
+
+        {
+            "gpu-probe", '\0',
+            POPT_ARG_NONE, &gpuProbeDummy,
+            0, "Probe detected CUDA/OpenCL GPUs (with Stage A canary) and exit", NULL
         },
 
         {
@@ -612,6 +619,47 @@ int main(int argc, const char* argv[])
     int rc = 0;
     const char** argvCopy = mwFixArgv(argc, argv);
     nbSpecialSetup();
+
+    /* Standalone --gpu-probe (or NBODY_GPU_PROBE=1) diagnostic mode: no WU files, no BOINC init, no cache/lockfile writes. */
+    {
+        int doGpuProbe = 0;
+        const char* envProbe = getenv("NBODY_GPU_PROBE");
+        if (envProbe && envProbe[0] != '\0' && strcmp(envProbe, "0") != 0)
+        {
+            doGpuProbe = 1;
+        }
+        for (int i = 1; i < argc; ++i)
+        {
+            const char* arg = argvCopy ? argvCopy[i] : argv[i];
+            if (arg && strcmp(arg, "--gpu-probe") == 0)
+            {
+                doGpuProbe = 1;
+                break;
+            }
+        }
+        if (doGpuProbe)
+        {
+#ifdef NBODY_CPU_ONLY
+            printf("[nbody_probe] r5 (v%u.%02u cpu-simd, commit %.8s)\n",
+                   NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
+#else
+            printf("[nbody_probe] r5 (v%u.%02u gpu-phase2, commit %.8s)\n",
+                   NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
+#endif
+            fflush(stdout);
+#if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
+            rc = nbGpuProbe();
+#else
+            printf("[nbody_probe] GPU offload unsupported on this build target.\n");
+            printf("[nbody_probe] Summary: PASS=0 GPU(s)\n");
+            rc = 0;
+#endif
+            fflush(stdout);
+            fflush(stderr);
+            free(argvCopy);
+            return rc;
+        }
+    }
 
     if (nbReadParameters(argc, argvCopy ? argvCopy : argv, &nbf))
     {
