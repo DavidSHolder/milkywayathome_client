@@ -43,7 +43,7 @@ int nbGpuProbe(void);
 int nbGpuPhase2TryBegin(const NBodyCtx* ctx, NBodyState* st);
 int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st);
 int nbGpuPhase2IsActive(void);
-NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate);
+NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate, int syncAcc);
 NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
                                 int doLeapfrogVel, mwvector acc_i1, int* outVelDone);
 int nbGpuPhase2LeapfrogPosVel(const NBodyCtx* ctx, NBodyState* st, mwvector acc_i);
