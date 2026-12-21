@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" style="font-family: Segoe UI, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;">
+<rect x="0" y="0" width="1280" height="620" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+<text x="38" y="46" font-size="22.5" font-weight="800" fill="#0F172A">MilkyWay@home N-Body v1.97 (Orbit Fitting): Stock -&gt; r1 -&gt; r2 -&gt; r3 -&gt; r5</text>
+<text x="38" y="70" font-size="12.5" fill="#64748B">Full end-to-end 3.2988 Gyr WU (34241) on i5-13600KF + RX 7900 XTX + RX 9060 XT  |  Strictly bit-identical (0.0 drift, 0 FMA, FP64)</text>
+<text x="349.5" y="110.0" text-anchor="middle" font-size="15" font-weight="700" fill="#0F172A">Multi-Instance Throughput (WUs / hour)</text>
+<text transform="translate(38.0,294.5) rotate(-90)" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">Throughput (WUs / hr)</text>
+<text x="82.0" y="461.0" text-anchor="end" font-size="11.5" fill="#64748B">0</text>
+<line x1="92.0" y1="386.7" x2="607.0" y2="386.7" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="82.0" y="390.7" text-anchor="end" font-size="11.5" fill="#64748B">400</text>
+<line x1="92.0" y1="316.5" x2="607.0" y2="316.5" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="82.0" y="320.5" text-anchor="end" font-size="11.5" fill="#64748B">800</text>
+<line x1="92.0" y1="246.2" x2="607.0" y2="246.2" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="82.0" y="250.2" text-anchor="end" font-size="11.5" fill="#64748B">1,200</text>
+<line x1="92.0" y1="175.9" x2="607.0" y2="175.9" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="82.0" y="179.9" text-anchor="end" font-size="11.5" fill="#64748B">1,600</text>
+<line x1="92.0" y1="132.0" x2="92.0" y2="457.0" stroke="#94A3B8" stroke-width="1.2" />
+<line x1="92.0" y1="457.0" x2="607.0" y2="457.0" stroke="#94A3B8" stroke-width="1.2" />
+<path d="M 106.0 457.0 L 106.0 447.4 Q 106.0 442.9 110.5 442.9 L 154.6 442.9 Q 159.1 442.9 159.1 447.4 L 159.1 457.0 Z" fill="#8E9AAF" />
+<text x="132.6" y="436.9" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">80.5</text>
+<text transform="translate(135.6,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">Stock CPU (16x)</text>
+<path d="M 168.1 457.0 L 168.1 392.9 Q 168.1 388.4 172.6 388.4 L 216.8 388.4 Q 221.2 388.4 221.2 392.9 L 221.2 457.0 Z" fill="#00A3E0" />
+<text x="194.7" y="382.4" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">390.3</text>
+<text transform="translate(197.7,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">r3 CPU (16x)</text>
+<path d="M 230.2 457.0 L 230.2 375.0 Q 230.2 370.5 234.8 370.5 L 278.9 370.5 Q 283.4 370.5 283.4 375.0 L 283.4 457.0 Z" fill="#0284C7" />
+<text x="256.8" y="364.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">492.5</text>
+<text x="256.8" y="350.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">6.1x Stock</text>
+<text transform="translate(259.8,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">r5 CPU (16x)</text>
+<path d="M 292.4 457.0 L 292.4 337.1 Q 292.4 332.6 296.9 332.6 L 341.0 332.6 Q 345.5 332.6 345.5 337.1 L 345.5 457.0 Z" fill="#60A5FA" />
+<text x="318.9" y="326.6" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">708.0</text>
+<text transform="translate(321.9,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">r1 Dual-GPU</text>
+<path d="M 354.5 457.0 L 354.5 331.0 Q 354.5 326.5 359.0 326.5 L 403.1 326.5 Q 407.6 326.5 407.6 331.0 L 407.6 457.0 Z" fill="#3B82F6" />
+<text x="381.1" y="320.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">743.0</text>
+<text transform="translate(384.1,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">r2 Dual-GPU</text>
+<path d="M 416.6 457.0 L 416.6 325.9 Q 416.6 321.4 421.1 321.4 L 465.2 321.4 Q 469.8 321.4 469.8 325.9 L 469.8 457.0 Z" fill="#1D4ED8" />
+<text x="443.2" y="315.4" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0F172A">771.8</text>
+<text transform="translate(446.2,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="500" fill="#334155">r3 Dual-GPU</text>
+<path d="M 478.8 457.0 L 478.8 234.5 Q 478.8 230.0 483.2 230.0 L 527.4 230.0 Q 531.9 230.0 531.9 234.5 L 531.9 457.0 Z" fill="#F97316" />
+<text x="505.3" y="224.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#F97316">1,292</text>
+<text x="505.3" y="210.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#F97316">+67% vs r3</text>
+<text transform="translate(508.3,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="700" fill="#F97316">r5 Dual-GPU (6x)</text>
+<path d="M 540.9 457.0 L 540.9 185.6 Q 540.9 181.1 545.4 181.1 L 589.5 181.1 Q 594.0 181.1 594.0 185.6 L 594.0 457.0 Z" fill="#EA580C" />
+<text x="567.4" y="175.1" text-anchor="middle" font-size="10.5" font-weight="700" fill="#EA580C">1,571</text>
+<text x="567.4" y="161.1" text-anchor="middle" font-size="9.5" font-weight="700" fill="#EA580C">19.5x Stock</text>
+<text x="567.4" y="148.1" text-anchor="middle" font-size="9.5" font-weight="700" fill="#EA580C">+103.5% vs r3</text>
+<text transform="translate(570.4,471.0) rotate(-35)" text-anchor="end" font-size="10.2" font-weight="700" fill="#EA580C">r5 Whole-Rig (15x)</text>
+<rect x="253.9" y="559.0" width="191.2" height="24.0" rx="8" fill="#F1F5F9" />
+<text x="349.5" y="575.0" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">v1.97 34241 (3.2988 Gyr)</text>
+<text x="975.5" y="110.0" text-anchor="middle" font-size="15" font-weight="700" fill="#0F172A">Solo Speedup vs. Stock CPU 1T</text>
+<text transform="translate(664.0,294.5) rotate(-90)" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">Speedup vs. Stock CPU 1T (x)</text>
+<text x="708.0" y="461.0" text-anchor="end" font-size="11.5" fill="#64748B">0x</text>
+<line x1="718.0" y1="384.8" x2="1233.0" y2="384.8" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="708.0" y="388.8" text-anchor="end" font-size="11.5" fill="#64748B">5x</text>
+<line x1="718.0" y1="312.6" x2="1233.0" y2="312.6" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="708.0" y="316.6" text-anchor="end" font-size="11.5" fill="#64748B">10x</text>
+<line x1="718.0" y1="240.3" x2="1233.0" y2="240.3" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="708.0" y="244.3" text-anchor="end" font-size="11.5" fill="#64748B">15x</text>
+<line x1="718.0" y1="168.1" x2="1233.0" y2="168.1" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3,3" />
+<text x="708.0" y="172.1" text-anchor="end" font-size="11.5" fill="#64748B">20x</text>
+<line x1="718.0" y1="132.0" x2="718.0" y2="457.0" stroke="#94A3B8" stroke-width="1.2" />
+<line x1="718.0" y1="457.0" x2="1233.0" y2="457.0" stroke="#94A3B8" stroke-width="1.2" />
+<path d="M 734.0 457.0 L 734.0 447.1 Q 734.0 442.6 738.5 442.6 L 788.4 442.6 Q 792.9 442.6 792.9 447.1 L 792.9 457.0 Z" fill="#8E9AAF" />
+<text x="763.4" y="436.6" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">1.0x</text>
+<text x="763.4" y="422.6" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">215.3s</text>
+<text transform="translate(766.4,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">Stock CPU (1T)</text>
+<path d="M 804.9 457.0 L 804.9 418.5 Q 804.9 414.0 809.4 414.0 L 859.2 414.0 Q 863.7 414.0 863.7 418.5 L 863.7 457.0 Z" fill="#00A3E0" />
+<text x="834.3" y="408.0" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">3.0x</text>
+<text x="834.3" y="394.0" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">72.3s</text>
+<text transform="translate(837.3,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">r3 CPU (1T)</text>
+<path d="M 875.7 457.0 L 875.7 404.9 Q 875.7 400.4 880.2 400.4 L 930.1 400.4 Q 934.6 400.4 934.6 404.9 L 934.6 457.0 Z" fill="#0284C7" />
+<text x="905.1" y="394.4" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">3.9x</text>
+<text x="905.1" y="380.4" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">55.0s</text>
+<text transform="translate(908.1,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">r5 CPU (1T)</text>
+<path d="M 946.6 457.0 L 946.6 338.1 Q 946.6 333.6 951.1 333.6 L 1000.9 333.6 Q 1005.4 333.6 1005.4 338.1 L 1005.4 457.0 Z" fill="#60A5FA" />
+<text x="976.0" y="327.6" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">8.5x</text>
+<text x="976.0" y="313.6" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">25.2s</text>
+<text transform="translate(979.0,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">r1 Solo XTX</text>
+<path d="M 1017.4 457.0 L 1017.4 332.1 Q 1017.4 327.6 1021.9 327.6 L 1071.8 327.6 Q 1076.3 327.6 1076.3 332.1 L 1076.3 457.0 Z" fill="#3B82F6" />
+<text x="1046.9" y="321.6" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">9.0x</text>
+<text x="1046.9" y="307.6" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">24.0s</text>
+<text transform="translate(1049.9,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">r2 Solo XTX</text>
+<path d="M 1088.3 457.0 L 1088.3 323.0 Q 1088.3 318.5 1092.8 318.5 L 1142.6 318.5 Q 1147.1 318.5 1147.1 323.0 L 1147.1 457.0 Z" fill="#1D4ED8" />
+<text x="1117.7" y="312.5" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0F172A">9.6x</text>
+<text x="1117.7" y="298.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748B">22.5s</text>
+<text transform="translate(1120.7,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="500" fill="#334155">r3 Solo XTX</text>
+<path d="M 1159.1 457.0 L 1159.1 181.9 Q 1159.1 177.4 1163.6 177.4 L 1213.5 177.4 Q 1218.0 177.4 1218.0 181.9 L 1218.0 457.0 Z" fill="#EA580C" />
+<text x="1188.6" y="171.4" text-anchor="middle" font-size="11.0" font-weight="700" fill="#EA580C">19.4x</text>
+<text x="1188.6" y="157.4" text-anchor="middle" font-size="9.5" font-weight="700" fill="#EA580C">11.12s</text>
+<text x="1188.6" y="144.4" text-anchor="middle" font-size="9.5" font-weight="700" fill="#EA580C">2.0x vs r3</text>
+<text transform="translate(1191.6,471.0) rotate(-35)" text-anchor="end" font-size="10.5" font-weight="700" fill="#EA580C">r5 Solo XTX</text>
+<rect x="879.9" y="559.0" width="191.2" height="24.0" rx="8" fill="#F1F5F9" />
+<text x="975.5" y="575.0" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">v1.97 34241 (3.2988 Gyr)</text>
+<text x="38" y="602" font-size="11" fill="#64748B">Dual-GPU (6x): 4x RX 7900 XTX + 2x RX 9060 XT. Whole-Rig (15x): Dual-GPU + 3x freed P-cores + 6x E-cores (exact likelihood -10694.737458127630816).</text>
+</svg>
