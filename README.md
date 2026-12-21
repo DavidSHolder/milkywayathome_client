@@ -18,7 +18,7 @@
 
 > **Important (`v1.97` Checkpoints):** Our `v1.97` `ctx->eps2` checkpoint-segfault fix uses a fork-specific checkpoint binary layout that is not binary-compatible with Stock `v1.97` or upstream PR #253. Always drain queued tasks before installing `app_info.xml` or switching between `v1.97` builds.
 >
-> **Mixed-Vendor (`NVIDIA + AMD`) `r3 -> r5` Upgrade Note:** Because `r5` enumerates native CUDA GPUs before OpenCL GPUs, an NVIDIA card becomes `gpu0` and an AMD card becomes `gpu1`. Run `--gpu-probe` and review any preserved `gpu_slots.cfg` after upgrading.
+> **Mixed-Vendor (`NVIDIA + AMD`) `r3 -> r5` Upgrade Note:** Because `r5` enumerates native CUDA and OpenCL devices dynamically (ordering discrete GPUs by FP64 capability/compute units rather than hardcoding vendor order), device indices (`gpu0`, `gpu1`) can change on upgrade. Run `--gpu-probe` and verify any preserved `gpu_slots.cfg` after upgrading.
 
 ### Quick Install (Windows x64 BOINC)
 

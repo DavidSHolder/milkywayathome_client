@@ -23,21 +23,21 @@ Prebuilt Windows x64 and Linux x86_64 BOINC anonymous-platform kits (Unified CUD
 
 ## Driver Requirements & Operator Notes (`r5`)
 
-- **NVIDIA CUDA Driver Floor:** Requires NVIDIA driver **`>= 495.29.05` (Linux)** or **`>= 496.04` (Windows)** (`>= 496.13` for CUDA 11.5 Update 1/2) for embedded `.version 7.5` `sm_61`/`sm_75` PTX. Note that NVIDIA R580+ drivers end Pascal/Volta support on mixed-generation rigs; older `cc < 60` (Kepler/Maxwell) cards automatically fall through to OpenCL/CPU.
-- **Mixed-Vendor (`NVIDIA + AMD`) `r3 -> r5` Upgrade Callout:** Native CUDA devices are enumerated before OpenCL devices, so on mixed NVIDIA + AMD hosts **NVIDIA becomes `gpu0` and AMD becomes `gpu1`**. Run `milkyway_nbody --gpu-probe` after upgrading and verify any preserved `gpu_slots.cfg`.
+- **NVIDIA CUDA Driver Floor:** Requires NVIDIA driver **`>= 495.29.05` (Linux)** or **`>= 496.04` (Windows)** (`>= 496.13` for CUDA 11.5 Update 1/2) for embedded `.version 7.5` `sm_61`/`sm_75` PTX. Note that NVIDIA R580 is the **last supporting** driver branch for Maxwell/Pascal/Volta GPUs (newer R590+ branches drop them); older `cc < 60` (Kepler/Maxwell) cards automatically fall through to OpenCL/CPU.
+- **Mixed-Vendor (`NVIDIA + AMD`) `r3 -> r5` Upgrade Callout:** Native CUDA and OpenCL devices are enumerated dynamically and ranked by FP64 capability/compute units, so slot indices (`gpu0`, `gpu1`) may change on upgrade (do not assume NVIDIA is always `gpu0`). Run `milkyway_nbody --gpu-probe` after upgrading and verify your slot IDs against any preserved `gpu_slots.cfg`.
 - **CUDA Sync Mode & VRAM:** Default `CU_CTX_SCHED_BLOCKING_SYNC` minimizes host CPU usage (optional `NBODY_CUDA_SYNC=spin` on Windows WDDM trades higher host CPU for ~3.5% solo latency). Budget ~300–400 MB VRAM per active Windows WDDM NVIDIA slot. On Blackwell (`sm_120`), expect a one-time ~1–2 s first-run PTX JIT (`CUDA_FORCE_PTX_JIT=1` supported).
 - **Linux NVIDIA MPS & SMT Feeder:** On multi-slot Linux NVIDIA hosts, enabling NVIDIA MPS lifts concurrency (`A100 8× MPS` = `1,505 WUs/hr`; ensure `CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps` is readable by user `boinc` and note the shared MPS daemon context). Setting `feeder_pcores=2` in `gpu_slots.cfg` shares P-core SMT siblings across GPU feeders (automatically degrades to `1` on non-SMT CPUs).
 
 ## Branches & Tags (GPL-3.0 Source Reproduction)
 
-| Target Binary | Build Flag | Frozen `r5` Commit |
+| Target Binary | Build Flag | `r5` Source Tag |
 |---|---|---|
-| `v1.96` Unified CUDA/OpenCL + Runtime SIMD (+ Win Graphics) | `-DNBODY_DYNAMIC_OCL=ON` | `52069f0e` (`v1.96-ocl-simd-r5`) |
-| `v1.96` Pure CPU Runtime SIMD (+ Win Graphics) | `-DNBODY_DYNAMIC_OCL=OFF` | `52069f0e` (`v1.96-cpu-simd-r5`) |
-| `v1.97` Unified CUDA/OpenCL + Runtime SIMD | `-DNBODY_DYNAMIC_OCL=ON` | `bdced698` (`v1.97-ocl-simd-r5`) |
-| `v1.97` Pure CPU Runtime SIMD | `-DNBODY_DYNAMIC_OCL=OFF` | `bdced698` (`v1.97-cpu-simd-r5`) |
+| `v1.96` Unified CUDA/OpenCL + Runtime SIMD (+ Win Graphics) | `-DNBODY_DYNAMIC_OCL=ON` | `v1.96-ocl-simd-r5` |
+| `v1.96` Pure CPU Runtime SIMD (+ Win Graphics) | `-DNBODY_DYNAMIC_OCL=OFF` | `v1.96-cpu-simd-r5` |
+| `v1.97` Unified CUDA/OpenCL + Runtime SIMD | `-DNBODY_DYNAMIC_OCL=ON` | `v1.97-ocl-simd-r5` |
+| `v1.97` Pure CPU Runtime SIMD | `-DNBODY_DYNAMIC_OCL=OFF` | `v1.97-cpu-simd-r5` |
 
-*(Exact SHA-256 digests for all Windows and Linux binaries are recorded in `SHA256SUMS.txt` on the release page.)*
+*(The embedded CUDA 11.5 `.version 7.5` PTX header `nbody/src/nbody_grav_cuda_ptx.h` can be reproduced verbatim from `nbody/src/nbody_phase2_cuda.cu` using `python3 nbody/src/build_cuda_ptx.py --variant v197` or `--variant v196`. Exact SHA-256 digests and commit SHAs for all Windows and Linux binaries are recorded in `SHA256SUMS.txt` and `RELEASE_NOTES.md` on the release page.)*
 
 ## Reproducing All Windows x64 Binaries from Source
 
