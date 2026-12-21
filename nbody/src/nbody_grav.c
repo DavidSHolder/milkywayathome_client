@@ -1477,6 +1477,10 @@ static inline mwvector nbGravity(const NBodyCtx* ctx, NBodyState* st, const Body
     while (idx < nNodes)
     {
         const FlatNode* q = &nodes[idx];
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+        _mm_prefetch((const char*) &nodes[q->nextIdx], _MM_HINT_T0);
+        _mm_prefetch((const char*) &quads[q->quadIdx], _MM_HINT_T0);
+#endif
         const real dx = q->x - px;
         const real dy = q->y - py;
         const real dz = q->z - pz;
@@ -1642,6 +1646,8 @@ static void nbGravity2(const NBodyCtx* ctx,
         }
 
         const FlatNode* q = &nodes[idx];
+        _mm_prefetch((const char*) &nodes[q->nextIdx], _MM_HINT_T0);
+        _mm_prefetch((const char*) &quads[q->quadIdx], _MM_HINT_T0);
         const __m128d vdx = _mm_sub_pd(_mm_set1_pd(q->x), vpx);
         const __m128d vdy = _mm_sub_pd(_mm_set1_pd(q->y), vpy);
         const __m128d vdz = _mm_sub_pd(_mm_set1_pd(q->z), vpz);
@@ -1921,6 +1927,8 @@ NB_AVX2_FUNC void nbGravity4(const NBodyCtx* ctx,
         }
 
         const FlatNode* q = &nodes[idx];
+        _mm_prefetch((const char*) &nodes[q->nextIdx], _MM_HINT_T0);
+        _mm_prefetch((const char*) &quads[q->quadIdx], _MM_HINT_T0);
         const __m256d vdx = _mm256_sub_pd(_mm256_broadcast_sd(&q->x), vpx);
         const __m256d vdy = _mm256_sub_pd(_mm256_broadcast_sd(&q->y), vpy);
         const __m256d vdz = _mm256_sub_pd(_mm256_broadcast_sd(&q->z), vpz);
@@ -2189,6 +2197,8 @@ NB_AVX512_FUNC void nbGravity8(const NBodyCtx* ctx,
         }
 
         const FlatNode* q = &nodes[idx];
+        _mm_prefetch((const char*) &nodes[q->nextIdx], _MM_HINT_T0);
+        _mm_prefetch((const char*) &quads[q->quadIdx], _MM_HINT_T0);
         const __m512d vdx = _mm512_sub_pd(_mm512_set1_pd(q->x), vpx);
         const __m512d vdy = _mm512_sub_pd(_mm512_set1_pd(q->y), vpy);
         const __m512d vdz = _mm512_sub_pd(_mm512_set1_pd(q->z), vpz);
