@@ -71,7 +71,7 @@ static NBodyStatus nbCheckpoint(const NBodyCtx* ctx, NBodyState* st)
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
         if (nbGpuPhase2IsActive())
         {
-            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 0);
+            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 0, 1);
             if (nbStatusIsFatal(syncRc))
             {
                 mw_end_critical_section();
@@ -129,7 +129,7 @@ static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowRea
         if (nbGpuPhase2IsActive())
         {
             hadGpu = 1;
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
         }
         else if (nbOclIsReady())
         {
@@ -174,7 +174,32 @@ static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowRea
 }
 #endif /* BOINC_APPLICATION */
 
-static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBodyFlags* nbf)
+typedef struct
+{
+    int                   infoLoaded; /* 0 = unloaded, 1 = ok, -1 = error/invalid */
+    HistogramParams       hp;
+    NBodyLikelihoodMethod method;
+    int                   dataLoaded; /* 0 = unloaded, 1 = ok, -1 = error/missing */
+    MainStruct*           data;
+    HistogramParams       savedDataParams0;
+} NBodyBestLikeCache;
+
+static void nbBestLikeCacheFree(NBodyBestLikeCache* cache)
+{
+    if (cache->data != NULL)
+    {
+        for (int i = 0; i < 8; i++)
+        {
+            free(cache->data->histograms[i]);
+        }
+        free(cache->data);
+        cache->data = NULL;
+    }
+    cache->dataLoaded = 0;
+    cache->infoLoaded = 0;
+}
+
+static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBodyFlags* nbf, NBodyBestLikeCache* cache)
 {
     MainStruct* data = NULL;
     MainStruct* histogram = NULL;
@@ -192,14 +217,25 @@ static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBod
 
     real *likelihoodArray;
 
-    NBodyLikelihoodMethod method;
+    NBodyLikelihoodMethod method = NBODY_INVALID_METHOD;
     HistogramParams hp;
     
     mwbool calculateLikelihood = (nbf->histogramFileName != NULL);
     
     if (calculateLikelihood || nbf->histoutFileName || nbf->printHistogram)
     {
-        if (nbGetLikelihoodInfo(nbf, &hp, &method) || method == NBODY_INVALID_METHOD)
+        if (cache->infoLoaded == 0)
+        {
+            if (nbGetLikelihoodInfo(nbf, &cache->hp, &cache->method) || cache->method == NBODY_INVALID_METHOD)
+            {
+                cache->infoLoaded = -1;
+            }
+            else
+            {
+                cache->infoLoaded = 1;
+            }
+        }
+        if (cache->infoLoaded < 0)
         {
             /* this would normally return a print statement 
              * but I do not want to overload the output since 
@@ -207,11 +243,36 @@ static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBod
              */
             return 0;
         }
+        hp = cache->hp;
+        method = cache->method;
     }
     
     if (calculateLikelihood)
     {
-        
+        if (cache->dataLoaded == 0)
+        {
+            cache->data = nbReadHistogram(nbf->histogramFileName);
+            if (!cache->data)
+            {
+                cache->dataLoaded = -1;
+            }
+            else
+            {
+                cache->savedDataParams0 = cache->data->histograms[0]->params;
+                cache->dataLoaded = 1;
+            }
+        }
+        if (cache->dataLoaded < 0)
+        {
+            /* if the input histogram does not exist, I do not want the 
+             * simulation to terminate as you can still get the output file
+             * from it. Therefore, this function will end here but with 0
+             */
+            return 0;
+        }
+        data = cache->data;
+        data->histograms[0]->params = cache->savedDataParams0;
+
         histogram = nbCreateHistogram(ctx, st, &hp);
  
         if (!histogram)
@@ -219,18 +280,6 @@ static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBod
             /* this would normally return a print statement 
              * but I do not want to overload the output since 
              * this would run every time step.
-             */
-            return 0;
-        }
-        
-        data = nbReadHistogram(nbf->histogramFileName);
-        
-        if (!data)
-        {
-            free(histogram);
-            /* if the input histogram does not exist, I do not want the 
-             * simulation to terminate as you can still get the output file
-             * from it. Therefore, this function will end here but with 0
              */
             return 0;
         }
@@ -355,16 +404,14 @@ static inline int get_likelihood(const NBodyCtx* ctx, NBodyState* st, const NBod
         }
     }
     
-    if(data != NULL)
+    if (histogram != NULL)
     {
-        for(int i = 0; i < 8; i++)
+        for (int i = 0; i < 8; i++)
         {
             free(histogram->histograms[i]);
-            free(data->histograms[i]);
         }
+        free(histogram);
     }
-    free(histogram);
-    free(data);
 
     return NBODY_SUCCESS;
     
@@ -535,7 +582,7 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     {
         if (nbGpuPhase2LeapfrogPosVel(ctx, st, acc_i) != 0)
         {
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
             advancePosVel(st, st->nbody, dt, acc_i);
         }
     }
@@ -576,7 +623,7 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     {
         if (nbGpuPhase2LeapfrogVel(ctx, st, acc_i1) != 0)
         {
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
             advanceVelocities(st, st->nbody, dt, acc_i1);
         }
     }
@@ -615,9 +662,8 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
 
 NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFlags* nbf)
 {
-    NBodyLikelihoodMethod method;
-    HistogramParams hp;
-    nbGetLikelihoodInfo(nbf, &hp, &method);
+    NBodyBestLikeCache blCache;
+    memset(&blCache, 0, sizeof(blCache));
    
     if (ctx->LMC){
         //These values are set in nbody_orbit_integrator.c. In the event of a checkpoint, these values are already stored, so running this code would reset them to NULL pointers.
@@ -709,23 +755,27 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
         {
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
             if (nbGpuPhase2IsActive())
-                rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
+                rc |= nbGpuPhase2SyncToHost(ctx, st, 0, 0);
 #endif
-            get_likelihood(ctx, st, nbf);
+            get_likelihood(ctx, st, nbf, &blCache);
         }
     
         if (nbStatusIsFatal(rc))   /* advance N-body system */
         {
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
             if (nbGpuPhase2IsActive())
-                (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+                (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
 #endif
+            nbBestLikeCacheFree(&blCache);
             return rc;
         }
 
         rc |= nbCheckpoint(ctx, st);
         if (nbStatusIsFatal(rc))
+        {
+            nbBestLikeCacheFree(&blCache);
             return rc;
+        }
         /* We report the progress at step + 1. 0 is the original
            center of mass. */
         nbReportProgress(ctx, st);
@@ -734,7 +784,7 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
         {
             if (nbSceneHasAttachedViewer(st))
             {
-                rc |= nbGpuPhase2SyncToHost(ctx, st, 0);
+                rc |= nbGpuPhase2SyncToHost(ctx, st, 0, 0);
                 nbUpdateDisplayedBodies(ctx, st);
             }
         }
@@ -750,12 +800,17 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (nbGpuPhase2IsActive())
     {
-        rc |= nbGpuPhase2SyncToHost(ctx, st, 1);
+        rc |= nbGpuPhase2SyncToHost(ctx, st, 1, 1);
         if (nbStatusIsFatal(rc))
+        {
+            nbBestLikeCacheFree(&blCache);
             return rc;
+        }
     }
 #endif
     
+    nbBestLikeCacheFree(&blCache);
+
     #ifdef NBODY_BLENDER_OUTPUT
         blenderPrintMisc(st, ctx, startCmPos, perpendicularCmPos);
     #endif

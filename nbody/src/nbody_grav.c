@@ -3404,7 +3404,7 @@ int nbGpuPhase2TryPromote(const NBodyCtx* ctx, NBodyState* st)
     return nbGpuPhase2TryBegin(ctx, st);
 }
 
-NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate)
+NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deactivate, int syncAcc)
 {
     if (!g_nbGpuPhase2Active)
         return NBODY_SUCCESS;
@@ -3417,8 +3417,8 @@ NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deact
     }
 
     double* pos4 = g_oclHostStage.bodyPos4;
-    double* acc4 = g_oclHostStage.outAcc4;
-    double* vel4 = (double*) g_oclHostStage.extAccBuf;
+    double* acc4 = syncAcc ? g_oclHostStage.outAcc4 : NULL;
+    double* vel4 = (double*) g_oclHostStage.extAccBuf; /* mwvector is 4 doubles */
     double  rsizeOut = (double) st->tree.rsize;
     int     incest = 0;
     int     crFallback = 0;
@@ -3430,19 +3430,34 @@ NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deact
     }
 
     Body* bodies = st->bodytab;
-    mwvector* accels = st->acctab;
-    for (int i = 0; i < nbody; ++i)
+    if (syncAcc)
     {
-        X(Pos(&bodies[i])) = pos4[4 * i + 0];
-        Y(Pos(&bodies[i])) = pos4[4 * i + 1];
-        Z(Pos(&bodies[i])) = pos4[4 * i + 2];
-        X(Vel(&bodies[i])) = vel4[4 * i + 0];
-        Y(Vel(&bodies[i])) = vel4[4 * i + 1];
-        Z(Vel(&bodies[i])) = vel4[4 * i + 2];
-        X(accels[i])       = acc4[4 * i + 0];
-        Y(accels[i])       = acc4[4 * i + 1];
-        Z(accels[i])       = acc4[4 * i + 2];
-        W(accels[i])       = 0.0;
+        mwvector* accels = st->acctab;
+        for (int i = 0; i < nbody; ++i)
+        {
+            X(Pos(&bodies[i])) = pos4[4 * i + 0];
+            Y(Pos(&bodies[i])) = pos4[4 * i + 1];
+            Z(Pos(&bodies[i])) = pos4[4 * i + 2];
+            X(Vel(&bodies[i])) = vel4[4 * i + 0];
+            Y(Vel(&bodies[i])) = vel4[4 * i + 1];
+            Z(Vel(&bodies[i])) = vel4[4 * i + 2];
+            X(accels[i])       = acc4[4 * i + 0];
+            Y(accels[i])       = acc4[4 * i + 1];
+            Z(accels[i])       = acc4[4 * i + 2];
+            W(accels[i])       = 0.0;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < nbody; ++i)
+        {
+            X(Pos(&bodies[i])) = pos4[4 * i + 0];
+            Y(Pos(&bodies[i])) = pos4[4 * i + 1];
+            Z(Pos(&bodies[i])) = pos4[4 * i + 2];
+            X(Vel(&bodies[i])) = vel4[4 * i + 0];
+            Y(Vel(&bodies[i])) = vel4[4 * i + 1];
+            Z(Vel(&bodies[i])) = vel4[4 * i + 2];
+        }
     }
     st->tree.rsize = (real) rsizeOut;
 
@@ -3761,7 +3776,7 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
 
     if (nbOclCheckPendingRelease(st->step))
     {
-        NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1);
+        NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1, 1);
         if (nbStatusIsFatal(syncRc))
             return syncRc;
         (void) nbOclEnsureStepReady(g_nbOclKernelSrc, st->step);
@@ -3817,7 +3832,7 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
 
     if (rc == 3 || structErr)
     {
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
         st->tree.structureError = TRUE;
         return NBODY_TREE_STRUCTURE_ERROR;
     }
@@ -3827,7 +3842,7 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
         {
             fprintf(stderr, "[nbody_ocl] Phase 2 depth cap or crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
         }
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
         return nbGravMap(ctx, st);
     }
     if (doLeapfrogVel && outVelDone)
@@ -3840,14 +3855,14 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
         NBodyStatus incRc = nbIncestStatusCheck(ctx, st);
         if (nbStatusIsFatal(incRc))
         {
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
             return incRc;
         }
     }
     if (crFallback)
     {
         fprintf(stderr, "[nbody_ocl] Phase 2 crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1);
+        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
     }
 
     return nbIncestStatusCheck(ctx, st);
