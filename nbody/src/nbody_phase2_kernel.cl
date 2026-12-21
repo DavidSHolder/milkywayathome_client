@@ -726,8 +726,10 @@ void nbTreeBBoxInit(
         state->nTotalCells = 1;
         state->nActiveRoot = 0;
         state->maxDepth = 0;
-        /* status[0] (incest) and status[1] (crlibmFallback) are sticky until host clears them */
-        state->status[2] = (lbad[0] != 0 || !isfinite(limit) || !(rs > 0.0) || rs < limit) ? 1 : 0;
+        /* status[0] (incest), status[1] (crlibmFallback), and status[2] (structErr) are sticky until host clears them */
+        if (lbad[0] != 0 || !isfinite(limit) || !(rs > 0.0) || rs < limit) {
+            state->status[2] |= 1;
+        }
         state->status[3] = 0;
         for (int d = 0; d < NB_GPU_MAX_LEVELS; ++d) {
             state->levelStart[d] = 0;
