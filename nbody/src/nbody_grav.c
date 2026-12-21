@@ -2735,19 +2735,7 @@ static int nbTryMapForceBodyOcl(
                 st->step, mismatches, nbody);
         if (firstMismatchIdx >= 0)
         {
-            g_cpuSimdCaps.ecoreSimdOverride = -1;
-          const char* envEcore = getenv("NBODY_ECORE_SIMD");
-          if (envEcore && envEcore[0] != '\0')
-          {
-              if (strcmp(envEcore, "scalar") == 0)
-                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SCALAR;
-              else if (strcmp(envEcore, "sse2") == 0)
-                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_SSE2;
-              else if (strcmp(envEcore, "avx2") == 0 && g_cpuSimdCaps.hasAvx2)
-                  g_cpuSimdCaps.ecoreSimdOverride = (int) NB_SIMD_AVX2;
-          }
-
-          fprintf(stderr,
+            fprintf(stderr,
                     "[nbody_ocl] First mismatch at bodyIdx=%d:\n"
                     "  CPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n"
                     "  GPU: x=0x%016" PRIx64 " y=0x%016" PRIx64 " z=0x%016" PRIx64 "\n",
