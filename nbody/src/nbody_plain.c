@@ -104,11 +104,11 @@ static void nbSleep250Ms(void)
 #endif
 }
 
-static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowReacquire)
+static NBodyStatus nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowReacquire)
 {
     BOINC_STATUS bs;
     if (mw_is_standalone())
-        return;
+        return NBODY_SUCCESS;
 
     boinc_get_status(&bs);
 
@@ -129,7 +129,16 @@ static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowRea
         if (nbGpuPhase2IsActive())
         {
             hadGpu = 1;
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            if (nbStatusIsFatal(syncRc))
+            {
+                fprintf(stderr,
+                        "[nbody_boinc] FATAL: GPU Phase 2 host sync failed during suspend at step %u (rc=%d); aborting without stale continuation.\n",
+                        st ? st->step : 0u, (int) syncRc);
+                fflush(stderr);
+                nbOclShutdown();
+                return syncRc;
+            }
         }
         else if (nbOclIsReady())
         {
@@ -171,6 +180,8 @@ static void nbCheckBoincStatus(const NBodyCtx* ctx, NBodyState* st, int allowRea
         (void) hadGpu;
 #endif
     }
+
+    return NBODY_SUCCESS;
 }
 #endif /* BOINC_APPLICATION */
 
@@ -506,7 +517,9 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     real barTime = st->step * dt - st->previousForwardTime;
 
 #if BOINC_APPLICATION
-    nbCheckBoincStatus(ctx, st, 1);
+    rc = nbCheckBoincStatus(ctx, st, 1);
+    if (nbStatusIsFatal(rc))
+        return rc;
 #endif
 
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
@@ -582,7 +595,9 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     {
         if (nbGpuPhase2LeapfrogPosVel(ctx, st, acc_i) != 0)
         {
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            if (nbStatusIsFatal(syncRc))
+                return syncRc;
             advancePosVel(st, st->nbody, dt, acc_i);
         }
     }
@@ -623,7 +638,9 @@ NBodyStatus nbStepSystemPlain(const NBodyCtx* ctx, NBodyState* st, const mwvecto
     {
         if (nbGpuPhase2LeapfrogVel(ctx, st, acc_i1) != 0)
         {
-            (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+            if (nbStatusIsFatal(syncRc))
+                return syncRc;
             advanceVelocities(st, st->nbody, dt, acc_i1);
         }
     }
@@ -682,7 +699,9 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
 
     NBodyStatus rc = NBODY_SUCCESS;
 #if BOINC_APPLICATION
-    nbCheckBoincStatus(ctx, st, 0);
+    rc |= nbCheckBoincStatus(ctx, st, 0);
+    if (nbStatusIsFatal(rc))
+        return rc;
 #endif
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
     if (nbGpuPhase2TryBegin(ctx, st))
@@ -755,7 +774,14 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
         {
 #if (defined(_WIN32) || defined(__linux__)) && DOUBLEPREC
             if (nbGpuPhase2IsActive())
+            {
                 rc |= nbGpuPhase2SyncToHost(ctx, st, 0, 0);
+                if (nbStatusIsFatal(rc))
+                {
+                    nbBestLikeCacheFree(&blCache);
+                    return rc;
+                }
+            }
 #endif
             get_likelihood(ctx, st, nbf, &blCache);
         }
@@ -785,6 +811,11 @@ NBodyStatus nbRunSystemPlain(const NBodyCtx* ctx, NBodyState* st, const NBodyFla
             if (nbSceneHasAttachedViewer(st))
             {
                 rc |= nbGpuPhase2SyncToHost(ctx, st, 0, 0);
+                if (nbStatusIsFatal(rc))
+                {
+                    nbBestLikeCacheFree(&blCache);
+                    return rc;
+                }
                 nbUpdateDisplayedBodies(ctx, st);
             }
         }

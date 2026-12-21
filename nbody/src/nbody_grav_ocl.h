@@ -163,7 +163,8 @@ int  nbOclPhase2DownloadState(
     double* outAcc4,
     double* outRsize,
     int*    outIncest,
-    int*    outCrlibmFallback);
+    int*    outCrlibmFallback,
+    int*    outStructErr);
 int  nbOclPhase2LeapfrogPosVel(
     int    nBodies,
     double dt,

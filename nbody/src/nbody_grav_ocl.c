@@ -48,8 +48,8 @@ int  nbOclPhase2IsReady(void) { return 0; }
 int  nbOclPhase2UploadState(const double* a, const double* b, const double* c0, const int* c, int d,
                             const NbGpuPotParams* g, double h)
 { (void)a;(void)b;(void)c0;(void)c;(void)d;(void)g;(void)h; return -1; }
-int  nbOclPhase2DownloadState(int a, double* b, double* c, double* d, double* e, int* f, int* g)
-{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return -1; }
+int  nbOclPhase2DownloadState(int a, double* b, double* c, double* d, double* e, int* f, int* g, int* h)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return -1; }
 int  nbOclPhase2LeapfrogPosVel(int a, double b, double c, double d, double e)
 { (void)a;(void)b;(void)c;(void)d;(void)e; return -1; }
 int  nbOclPhase2LeapfrogVel(int a, double b, double c, double d, double e)
@@ -377,6 +377,9 @@ typedef cl_int (CL_API_CALL *PFN_clReleaseEvent)(cl_event event);
 #define NB_OCL_FAULT_STAGE_A_BIT       2
 #define NB_OCL_FAULT_STAGE_B_BIT       3
 #define NB_OCL_FAULT_STAGE_C_STEP2_BIT 4
+#define NB_OCL_FAULT_P2_SYNC_FAIL      5
+#define NB_OCL_FAULT_P2_LATE_STATUS1   6
+#define NB_OCL_FAULT_P2_LATE_STATUS2   7
 
 typedef struct OclApi {
     NbDynLibHandle                         dll;
@@ -2520,6 +2523,15 @@ static int getOclTestFaultMode(void)
     if (equalsAsciiCaseInsensitive(env, "stage_c_step2_bit")) {
         return NB_OCL_FAULT_STAGE_C_STEP2_BIT;
     }
+    if (equalsAsciiCaseInsensitive(env, "p2_sync_fail")) {
+        return NB_OCL_FAULT_P2_SYNC_FAIL;
+    }
+    if (equalsAsciiCaseInsensitive(env, "p2_late_status1")) {
+        return NB_OCL_FAULT_P2_LATE_STATUS1;
+    }
+    if (equalsAsciiCaseInsensitive(env, "p2_late_status2")) {
+        return NB_OCL_FAULT_P2_LATE_STATUS2;
+    }
     return NB_OCL_FAULT_NONE;
 }
 
@@ -4028,13 +4040,16 @@ typedef struct OclSlotState {
     int              pinnedCpu;
     int              noGpuOnHost;    /* 1 if no configured FP64 GPU is available: keep full P+E scheduling */
     int              devUnavailable[NB_OCL_MAX_MANAGED_GPUS];
+    int              pollSnapValid;  /* 1 if pollSnapCfg holds the snapshot for pollSnapCallIdx */
+    unsigned int     pollSnapCallIdx;
+    OclSlotConfig    pollSnapCfg;
 } OclSlotState;
 
 static OclCpuTopology g_cpuTopo;
 #if defined(_WIN32)
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0, {0, 0} };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, 0, 0, -1, 0, {0, 0}, 0, 0u, {{0, 0}, 0, 0, 0, ""} };
 #else
-static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, 0, {{0}}, 0, 0, -1, 0, {0, 0} };
+static OclSlotState   g_slot = { 0, 0, 0, -1, -1, -1, NB_SLOT_LOCK_INVALID, {{2, 0}, 1, 1, NB_OCL_IGPU_POLICY_AUTO, ""}, 0, 0, {{0}}, 0, 0, -1, 0, {0, 0}, 0, 0u, {{0, 0}, 0, 0, 0, ""} };
 #endif
 
 static int hasAnyAvailableConfiguredGpu(const OclSlotConfig* cfg)
@@ -5846,6 +5861,7 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
     if (!g_slot.firstCallDone) {
         g_slot.firstCallDone = 1;
         g_slot.stepCalls = 1u;
+        g_slot.pollSnapValid = 0;
 
         const char* envDev = getenv("NBODY_OCL_DEVICE");
         if (envDev && envDev[0] != '\0') {
@@ -5906,7 +5922,13 @@ int nbOclEnsureStepReady(const char* kernelSource, unsigned int step)
 
     const int isConfigPoll = ((callIdx & (NB_OCL_POLL_INTERVAL - 1u)) == 0u);
     if (isConfigPoll) {
-        loadSlotConfig(&g_slot.cachedCfg);
+        if (g_slot.pollSnapValid && g_slot.pollSnapCallIdx == callIdx) {
+            g_slot.cachedCfg = g_slot.pollSnapCfg;
+            g_slot.pollSnapValid = 0;
+        } else {
+            loadSlotConfig(&g_slot.cachedCfg);
+            g_slot.pollSnapValid = 0;
+        }
     }
 
     if (g_slot.heldDev >= 0) {
@@ -6568,7 +6590,8 @@ static int cudaPhase2DownloadState(
     double* outAcc4,
     double* outRsize,
     int*    outIncest,
-    int*    outCrlibmFallback)
+    int*    outCrlibmFallback,
+    int*    outStructErr)
 {
     const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
     GpuTreeStateHost stLocal;
@@ -6585,6 +6608,7 @@ static int cudaPhase2DownloadState(
     if (outRsize)          *outRsize          = stPtr->rsize;
     if (outIncest)         *outIncest         = stPtr->status[0];
     if (outCrlibmFallback) *outCrlibmFallback = stPtr->status[1];
+    if (outStructErr)      *outStructErr      = stPtr->status[2];
     return 0;
 }
 
@@ -6968,14 +6992,31 @@ int nbOclPhase2DownloadState(
     double* outAcc4,
     double* outRsize,
     int*    outIncest,
-    int*    outCrlibmFallback)
+    int*    outCrlibmFallback,
+    int*    outStructErr)
 {
     if (!nbOclPhase2IsReady() || nBodies <= 0) {
         return -1;
     }
+    const int dlFault = nbOclStageCPending() ? NB_OCL_FAULT_NONE : getOclTestFaultMode();
+    if (dlFault == NB_OCL_FAULT_P2_SYNC_FAIL) {
+        fprintf(stderr, "[nbody_ocl] Test fault injection (p2_sync_fail): simulating Phase 2 host download failure.\n");
+        return -1;
+    }
     if (g_cuda.ready) {
-        return cudaPhase2DownloadState(nBodies, bodyPos4, bodyVel4, outAcc4,
-                                       outRsize, outIncest, outCrlibmFallback);
+        int crc = cudaPhase2DownloadState(nBodies, bodyPos4, bodyVel4, outAcc4,
+                                          outRsize, outIncest, outCrlibmFallback, outStructErr);
+        if (crc != 0) {
+            return crc;
+        }
+        if (dlFault == NB_OCL_FAULT_P2_LATE_STATUS1 && outCrlibmFallback) {
+            fprintf(stderr, "[nbody_ocl] Test fault injection (p2_late_status1): injecting late status[1]=1.\n");
+            *outCrlibmFallback |= 1;
+        } else if (dlFault == NB_OCL_FAULT_P2_LATE_STATUS2 && outStructErr) {
+            fprintf(stderr, "[nbody_ocl] Test fault injection (p2_late_status2): injecting late status[2]=1.\n");
+            *outStructErr |= 1;
+        }
+        return 0;
     }
     const size_t pos4Bytes = (size_t)nBodies * 4u * sizeof(double);
     GpuTreeStateHost st;
@@ -7004,6 +7045,15 @@ int nbOclPhase2DownloadState(
     if (outRsize)          *outRsize          = st.rsize;
     if (outIncest)         *outIncest         = st.status[0];
     if (outCrlibmFallback) *outCrlibmFallback = st.status[1];
+    if (outStructErr)      *outStructErr      = st.status[2];
+
+    if (dlFault == NB_OCL_FAULT_P2_LATE_STATUS1 && outCrlibmFallback) {
+        fprintf(stderr, "[nbody_ocl] Test fault injection (p2_late_status1): injecting late status[1]=1.\n");
+        *outCrlibmFallback |= 1;
+    } else if (dlFault == NB_OCL_FAULT_P2_LATE_STATUS2 && outStructErr) {
+        fprintf(stderr, "[nbody_ocl] Test fault injection (p2_late_status2): injecting late status[2]=1.\n");
+        *outStructErr |= 1;
+    }
     return 0;
 
 download_fail:
@@ -7453,13 +7503,19 @@ int nbOclCheckPendingRelease(unsigned int step)
     if (g_slot.manualMode || g_slot.noGpuOnHost || g_slot.heldDev < 0) {
         return 0;
     }
+    /* Capture a single gpu_slots.cfg snapshot per 64-step poll decision so
+     * nbOclEnsureStepReady consumes the exact same config and cannot race-release
+     * an active Phase 2 GPU before nbGpuPhase2SyncToHost succeeds. */
     const unsigned int nextIdx = g_slot.stepCalls;
     if ((nextIdx & (NB_OCL_POLL_INTERVAL - 1u)) != 0u) {
         return 0;
     }
-    OclSlotConfig tmpCfg;
-    loadSlotConfig(&tmpCfg);
-    int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? tmpCfg.gpuSlots[g_slot.heldDev] : 0;
+    if (!g_slot.pollSnapValid || g_slot.pollSnapCallIdx != nextIdx) {
+        loadSlotConfig(&g_slot.pollSnapCfg);
+        g_slot.pollSnapCallIdx = nextIdx;
+        g_slot.pollSnapValid = 1;
+    }
+    int limit = (g_slot.heldDev < NB_OCL_MAX_MANAGED_GPUS) ? g_slot.pollSnapCfg.gpuSlots[g_slot.heldDev] : 0;
     return (g_slot.heldSlot >= limit) ? 1 : 0;
 }
 
@@ -7532,6 +7588,7 @@ void nbOclStageCFailClose(const char* reason)
     g_ocl.stageCPending = 0;
     g_ocl.stageCStepsPassed = 0;
     g_ocl.pendingCachePath[0] = '\0';
+    g_slot.pollSnapValid = 0;
 
     const int heldDev = g_slot.heldDev;
     const int manualMode = g_slot.manualMode;
@@ -7554,6 +7611,7 @@ void nbOclStageCFailClose(const char* reason)
 void nbOclShutdown(void)
 {
     nbOclPreinitAsyncJoin();
+    g_slot.pollSnapValid = 0;
     oclReleaseRuntimeOnly();
     releaseHeldSlotMutex();
     restoreScheduling();
@@ -7562,6 +7620,7 @@ void nbOclShutdown(void)
 void nbOclSuspendRelease(void)
 {
     nbOclPreinitAsyncJoin();
+    g_slot.pollSnapValid = 0;
     if (g_ocl.ready || g_ocl.api.dll != NULL || g_cuda.ready || g_cuda.dll != NULL) {
         oclReleaseRuntimeOnly();
     }

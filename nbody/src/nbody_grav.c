@@ -3412,7 +3412,7 @@ NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deact
     const int nbody = st->nbody;
     if (nbEnsureOclHostStage(nbody) != 0)
     {
-        if (deactivate) g_nbGpuPhase2Active = 0;
+        g_nbGpuPhase2Active = 0;
         return NBODY_ERROR;
     }
 
@@ -3422,10 +3422,34 @@ NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deact
     double  rsizeOut = (double) st->tree.rsize;
     int     incest = 0;
     int     crFallback = 0;
+    int     structErr = 0;
 
-    if (nbOclPhase2DownloadState(nbody, pos4, vel4, acc4, &rsizeOut, &incest, &crFallback) != 0)
+    if (nbOclPhase2DownloadState(nbody, pos4, vel4, acc4, &rsizeOut,
+                                 &incest, &crFallback, &structErr) != 0)
     {
-        if (deactivate) g_nbGpuPhase2Active = 0;
+        fprintf(stderr,
+                "[nbody_ocl] FATAL: Phase 2 GPU->host sync failed at step %u; refusing to continue on stale host state.\n",
+                st ? st->step : 0u);
+        g_nbGpuPhase2Active = 0;
+        return NBODY_ERROR;
+    }
+
+    if (structErr != 0)
+    {
+        fprintf(stderr,
+                "[nbody_ocl] FATAL: Phase 2 late tree structure error (status[2]=%d) at step %u; failing closed.\n",
+                structErr, st ? st->step : 0u);
+        st->tree.structureError = TRUE;
+        g_nbGpuPhase2Active = 0;
+        return NBODY_TREE_STRUCTURE_ERROR;
+    }
+
+    if (crFallback != 0)
+    {
+        fprintf(stderr,
+                "[nbody_ocl] FATAL: Phase 2 late crlibm fallback flag (status[1]=%d) at step %u; failing closed.\n",
+                crFallback, st ? st->step : 0u);
+        g_nbGpuPhase2Active = 0;
         return NBODY_ERROR;
     }
 
@@ -3464,10 +3488,6 @@ NBodyStatus nbGpuPhase2SyncToHost(const NBodyCtx* ctx, NBodyState* st, int deact
     if (incest)
     {
         nbReportTreeIncest(ctx, st);
-    }
-    if (crFallback)
-    {
-        fprintf(stderr, "[nbody_ocl] Phase 2 crlibm halfway fallback flagged.\n");
     }
 
     if (deactivate)
@@ -3574,13 +3594,18 @@ int nbGpuPhase2RunStepForStageC(const NBodyCtx* ctx, NBodyState* st, mwvector ac
         return -1;
 
     double rsizeOut = 0.0;
-    int dlIncest = 0, dlCrFallback = 0;
+    int dlIncest = 0, dlCrFallback = 0, dlStructErr = 0;
     if (nbOclPhase2DownloadState(st->nbody,
                                  g_oclHostStage.bodyPos4,
                                  (double*) g_oclHostStage.extAccBuf,
                                  g_oclHostStage.outAcc4,
-                                 &rsizeOut, &dlIncest, &dlCrFallback) != 0)
+                                 &rsizeOut, &dlIncest, &dlCrFallback, &dlStructErr) != 0)
     {
+        return -1;
+    }
+    if (dlStructErr)
+    {
+        if (outGpuStructErr) *outGpuStructErr = 1;
         return -1;
     }
 
@@ -3749,13 +3774,14 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
             &incest, &crFallback, &structErr);
 
         double gpuRsize = 0.0;
-        int dlIncest = 0, dlCrFallback = 0;
+        int dlIncest = 0, dlCrFallback = 0, dlStructErr = 0;
         int gpuOk = (rc == 0 && !structErr && nbEnsureOclHostStage(st->nbody) == 0 &&
                      nbOclPhase2DownloadState(st->nbody,
                                               g_oclHostStage.bodyPos4,
                                               (double*) g_oclHostStage.extAccBuf,
                                               g_oclHostStage.outAcc4,
-                                              &gpuRsize, &dlIncest, &dlCrFallback) == 0);
+                                              &gpuRsize, &dlIncest, &dlCrFallback, &dlStructErr) == 0 &&
+                     !dlStructErr);
 
         st->tree.rsize = savedRsize;
         st->treeIncest = savedIncest;
@@ -3783,10 +3809,16 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
         return nbGravMap(ctx, st);
     }
 
+    /* Keep slot-polling counter ticking on non-release steps.
+     * Single-snapshot polling ensures nbOclEnsureStepReady cannot release an active Phase 2 GPU here;
+     * fail closed if GPU unexpectedly vanished so we never continue on stale host bodytab. */
     if (!nbOclEnsureStepReady(g_nbOclKernelSrc, st->step))
     {
+        fprintf(stderr,
+                "[nbody_ocl] FATAL: GPU runtime unavailable while Phase 2 active at step %u without host sync.\n",
+                st->step);
         g_nbGpuPhase2Active = 0;
-        return nbGravMap(ctx, st);
+        return NBODY_ERROR;
     }
 
     const int doProf = nbOclProfileEnabled();
@@ -3832,7 +3864,7 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
 
     if (rc == 3 || structErr)
     {
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+        g_nbGpuPhase2Active = 0;
         st->tree.structureError = TRUE;
         return NBODY_TREE_STRUCTURE_ERROR;
     }
@@ -3840,9 +3872,15 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
     {
         if (crFallback)
         {
-            fprintf(stderr, "[nbody_ocl] Phase 2 depth cap or crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
+            fprintf(stderr,
+                    "[nbody_ocl] FATAL: Phase 2 depth cap or crlibm halfway fallback (status[1]=%d) at step %u; failing closed.\n",
+                    crFallback, st->step);
+            g_nbGpuPhase2Active = 0;
+            return NBODY_ERROR;
         }
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+        NBodyStatus syncRc = nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+        if (nbStatusIsFatal(syncRc))
+            return syncRc;
         return nbGravMap(ctx, st);
     }
     if (doLeapfrogVel && outVelDone)
@@ -3861,8 +3899,11 @@ NBodyStatus nbGpuPhase2GravStep(const NBodyCtx* ctx, NBodyState* st,
     }
     if (crFallback)
     {
-        fprintf(stderr, "[nbody_ocl] Phase 2 crlibm halfway fallback at step %u; syncing to CPU/r4.\n", st->step);
-        (void) nbGpuPhase2SyncToHost(ctx, st, 1, 1);
+        fprintf(stderr,
+                "[nbody_ocl] FATAL: Phase 2 crlibm halfway fallback (status[1]=%d) at step %u; failing closed.\n",
+                crFallback, st->step);
+        g_nbGpuPhase2Active = 0;
+        return NBODY_ERROR;
     }
 
     return nbIncestStatusCheck(ctx, st);
