@@ -243,7 +243,7 @@ __constant double kGpuCrLogLo[129] = {
     0x1.abc9e3b39803fp-56
 };
 
-inline double2 nb_gpu_two_sqr(double x)
+static inline double2 nb_gpu_two_sqr(double x)
 {
     const double p  = x * x;
     const double xh = as_double(as_ulong(x) & 0xFFFFFFFFF8000000UL);
@@ -252,7 +252,7 @@ inline double2 nb_gpu_two_sqr(double x)
     return (double2)(p, e);
 }
 
-inline double2 nb_gpu_two_prod(double x, double y)
+static inline double2 nb_gpu_two_prod(double x, double y)
 {
     const double p  = x * y;
     const double xh = as_double(as_ulong(x) & 0xFFFFFFFFF8000000UL);
@@ -263,7 +263,7 @@ inline double2 nb_gpu_two_prod(double x, double y)
     return (double2)(p, e);
 }
 
-inline double2 nb_gpu_two_sum(double a, double b)
+static inline double2 nb_gpu_two_sum(double a, double b)
 {
     const double s = a + b;
     const double v = s - a;
@@ -271,14 +271,14 @@ inline double2 nb_gpu_two_sum(double a, double b)
     return (double2)(s, e);
 }
 
-inline double2 nb_gpu_fast_two_sum(double a, double b)
+static inline double2 nb_gpu_fast_two_sum(double a, double b)
 {
     const double s = a + b;
     const double e = b - (s - a);
     return (double2)(s, e);
 }
 
-inline double nb_gpu_cr_pow3(double x, __global int* status)
+static inline double nb_gpu_cr_pow3(double x, __global int* status)
 {
     const double2 p2 = nb_gpu_two_sqr(x);
     const double2 p3 = nb_gpu_two_prod(p2.x, x);
@@ -297,7 +297,7 @@ inline double nb_gpu_cr_pow3(double x, __global int* status)
     return hi;
 }
 
-inline double nb_gpu_cr_pow1p5(double x, __global int* status)
+static inline double nb_gpu_cr_pow1p5(double x, __global int* status)
 {
     const double  s  = sqrt(x);
     const double2 s2 = nb_gpu_two_sqr(s);
@@ -324,7 +324,7 @@ inline double nb_gpu_cr_pow1p5(double x, __global int* status)
  * Evaluates deg-14 Taylor series + e*ln(2) + (-ln(rk)) in ~105-bit double-double
  * (max rel error < 2^-100.5), reducing halfway fallback rate to < 1 in 8.8 trillion.
  */
-inline double2 nb_gpu_dd_add(double ah, double al, double bh, double bl)
+static inline double2 nb_gpu_dd_add(double ah, double al, double bh, double bl)
 {
     const double2 s = nb_gpu_two_sum(ah, bh);
     const double2 t = nb_gpu_two_sum(al, bl);
@@ -332,7 +332,7 @@ inline double2 nb_gpu_dd_add(double ah, double al, double bh, double bl)
     return nb_gpu_fast_two_sum(v.x, t.y + v.y);
 }
 
-inline double2 nb_gpu_dd_mul(double ah, double al, double bh, double bl)
+static inline double2 nb_gpu_dd_mul(double ah, double al, double bh, double bl)
 {
     const double2 p = nb_gpu_two_prod(ah, bh);
     return nb_gpu_fast_two_sum(p.x, p.y + ((ah * bl) + (al * bh)));
@@ -353,7 +353,7 @@ __constant double kGpuCrLogS2Lo[14] = {
     -0x1.3b13b13b13b14p-58,-0x1.2492492492492p-58
 };
 
-inline double nb_gpu_cr_log_stage2(double x, double de, double lh, double ll,
+static inline double nb_gpu_cr_log_stage2(double x, double de, double lh, double ll,
                                    double uh, double ul, __global int* status)
 {
     if (!(x >= 0x1.0p-900 && x <= 0x1.0p+900)) {
@@ -386,7 +386,7 @@ inline double nb_gpu_cr_log_stage2(double x, double de, double lh, double ll,
  * Stage 1 (< 2^-85) resolves 99.999999%+ of calls; Stage 2 full double-double
  * (< 2^-100.5) resolves near-halfway inputs without CPU sync (< 1 in 8.8T fallback).
  */
-inline double nb_gpu_cr_log(double x, __global int* status)
+static inline double nb_gpu_cr_log(double x, __global int* status)
 {
     const ulong b = as_ulong(x);
     int e = (int)((b >> 52) & 0x7FFUL) - 1023;
@@ -1042,7 +1042,7 @@ void nbTreeTailFinish(
     }
 }
 
-inline double nb_gpu_bmax2_inc(double cmPos, double pPos, double psize)
+static inline double nb_gpu_bmax2_inc(double cmPos, double pPos, double psize)
 {
     const double dmin = cmPos - (pPos - (0.5 * psize));
     const double m = fmax(dmin, psize - dmin);
@@ -1319,7 +1319,7 @@ __kernel void nbTreeTopDownFlatten(
  * Helper & Single-WG range kernels for shallow (d=0..2) and deep-tail (levelCount<=256)
  * BottomUp CofMQuad and TopDown Flatten passes — zero grid-wide barriers.
  */
-inline void nb_gpu_bottomup_cell(
+static inline void nb_gpu_bottomup_cell(
     __global const double4* restrict bodyPos4,
     __global GpuTreeCell*   restrict cells,
     __global GpuTreeState*  restrict state,
