@@ -643,7 +643,7 @@ int main(int argc, const char* argv[])
             printf("[nbody_probe] r5 (v%u.%02u cpu-simd, commit %.8s)\n",
                    NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #else
-            printf("[nbody_probe] r5 (v%u.%02u gpu-phase2, commit %.8s)\n",
+            printf("[nbody_probe] r5.1 (v%u.%02u gpu-phase2, commit %.8s)\n",
                    NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #endif
             fflush(stdout);
@@ -687,7 +687,7 @@ int main(int argc, const char* argv[])
     fprintf(stderr, "[nbody_build] r5 (v%u.%02u cpu-simd, commit %.8s)\n",
             NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #else
-    fprintf(stderr, "[nbody_build] r5 (v%u.%02u gpu-phase2, commit %.8s)\n",
+    fprintf(stderr, "[nbody_build] r5.1 (v%u.%02u gpu-phase2, commit %.8s)\n",
             NBODY_VERSION_MAJOR, NBODY_VERSION_MINOR, MILKYWAY_GIT_COMMIT_ID);
 #endif
 
