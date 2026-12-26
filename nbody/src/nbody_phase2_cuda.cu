@@ -433,6 +433,180 @@ __device__ __forceinline__ void nb_gpu_fast_two_sum(double a, double b, double* 
     *e_out = e;
 }
 
+struct NbGpuU192 {
+    unsigned long long w0;
+    unsigned long long w1;
+    unsigned long long w2;
+};
+
+__device__ __forceinline__ NbGpuU192 nb_gpu_cube53_u192(unsigned long long m)
+{
+    const unsigned long long p0 = m * m;
+    const unsigned long long p1 = __umul64hi(m, m);
+
+    const unsigned long long q0 = p0 * m;
+    const unsigned long long q1 = __umul64hi(p0, m);
+
+    const unsigned long long r0 = p1 * m;
+    const unsigned long long r1 = __umul64hi(p1, m);
+
+    NbGpuU192 out;
+    out.w0 = q0;
+    out.w1 = q1 + r0;
+    out.w2 = r1 + ((out.w1 < q1) ? 1ULL : 0ULL);
+    return out;
+}
+
+__device__ __forceinline__ int nb_gpu_cmp_u192_vs_k2_shl(
+    NbGpuU192 m3, int expX3, unsigned long long k, int p, int* validOut)
+{
+    const int delta = (2 * p) - expX3;
+    if (delta < 40 || delta > 60) {
+        *validOut = 0;
+        return 0;
+    }
+
+    const unsigned long long k2_0 = k * k;
+    const unsigned long long k2_1 = __umul64hi(k, k);
+
+    const unsigned long long s0 = k2_0 << delta;
+    const unsigned long long s1 = (k2_1 << delta) | (k2_0 >> (64 - delta));
+    const unsigned long long s2 = k2_1 >> (64 - delta);
+
+    *validOut = 1;
+    if (m3.w2 != s2) return (m3.w2 > s2) ? 1 : -1;
+    if (m3.w1 != s1) return (m3.w1 > s1) ? 1 : -1;
+    if (m3.w0 != s0) return (m3.w0 > s0) ? 1 : -1;
+    return 0;
+}
+
+__device__ __forceinline__ double nb_gpu_cr_pow3_stage2(
+    double x, double candHi, int* status)
+{
+    if (!(x >= 1.0e-90 && x <= 1.0e+90)) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+    const unsigned long long bx = nb_as_u64(x);
+    if ((bx >> 63) != 0ULL) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+    const int e = (int)((bx >> 52) & 0x7FFULL) - 1023;
+    if (e < -300 || e > 300) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+
+    const unsigned long long m  = (1ULL << 52) | (bx & 0x000FFFFFFFFFFFFFULL);
+    const NbGpuU192          m3 = nb_gpu_cube53_u192(m);
+
+    const int b = (m3.w2 >= (1ULL << 30)) ? 158 : ((m3.w2 >= (1ULL << 29)) ? 157 : 156);
+    const int k = (b - 52) - 64; /* in {40, 41, 42} */
+
+    unsigned long long       q       = (m3.w2 << (64 - k)) | (m3.w1 >> k);
+    const unsigned long long guard   = (m3.w1 >> (k - 1)) & 1ULL;
+    const unsigned long long lowMask = (1ULL << (k - 1)) - 1ULL;
+    const int                sticky  = ((m3.w1 & lowMask) != 0ULL) || (m3.w0 != 0ULL);
+
+    if (guard && (sticky || ((q & 1ULL) != 0ULL))) {
+        q += 1ULL;
+    }
+
+    int eOut = (3 * e) + (b - 156);
+    if (q == (1ULL << 53)) {
+        q >>= 1;
+        eOut += 1;
+    }
+
+    const unsigned long long outBits = ((unsigned long long)(eOut + 1023) << 52) | (q & 0x000FFFFFFFFFFFFFULL);
+    return nb_as_f64(outBits);
+}
+
+__device__ __forceinline__ double nb_gpu_cr_pow1p5_stage2(
+    double x, double candHi, int* status)
+{
+    if (!(x >= 1.0e-180 && x <= 1.0e+180)) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+    const unsigned long long bx = nb_as_u64(x);
+    if ((bx >> 63) != 0ULL) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+    const int e = (int)((bx >> 52) & 0x7FFULL) - 1023;
+    if (e < -600 || e > 600) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+
+    unsigned long long by = nb_as_u64(candHi);
+    if ((by >> 63) != 0ULL) {
+        atomicOr(&status[1], 1);
+        return candHi;
+    }
+
+    const unsigned long long m     = (1ULL << 52) | (bx & 0x000FFFFFFFFFFFFFULL);
+    const NbGpuU192          m3    = nb_gpu_cube53_u192(m);
+    const int                expX3 = (3 * e) - 156;
+
+    for (int iter = 0; iter < 3; ++iter) {
+        if ((by >> 63) != 0ULL) {
+            break;
+        }
+        const int ey = (int)((by >> 52) & 0x7FFULL);
+        if (ey < 100 || ey > 1946) {
+            break;
+        }
+
+        const int                f      = ey - 1023;
+        const unsigned long long n      = (1ULL << 52) | (by & 0x000FFFFFFFFFFFFFULL);
+        const int                isEven = ((n & 1ULL) == 0ULL);
+
+        unsigned long long kL;
+        int                pL;
+        if (n == (1ULL << 52)) {
+            kL = (1ULL << 54) - 1ULL;
+            pL = f - 54;
+        } else {
+            kL = (n << 1) - 1ULL;
+            pL = f - 53;
+        }
+        const unsigned long long kU = (n << 1) + 1ULL;
+        const int                pU = f - 53;
+
+        int       validL = 0;
+        int       validU = 0;
+        const int cmpL   = nb_gpu_cmp_u192_vs_k2_shl(m3, expX3, kL, pL, &validL);
+        const int cmpU   = nb_gpu_cmp_u192_vs_k2_shl(m3, expX3, kU, pU, &validU);
+        if (!validL || !validU) {
+            break;
+        }
+        if (cmpL < 0 && cmpU > 0) {
+            break;
+        }
+
+        if (cmpL > 0 && cmpU < 0) {
+            return nb_as_f64(by);
+        }
+        if (cmpL == 0) {
+            return nb_as_f64(isEven ? by : (by - 1ULL));
+        }
+        if (cmpU == 0) {
+            return nb_as_f64(isEven ? by : (by + 1ULL));
+        }
+        if (cmpL < 0) {
+            by -= 1ULL;
+        } else {
+            by += 1ULL;
+        }
+    }
+
+    atomicOr(&status[1], 1);
+    return candHi;
+}
+
 __device__ __forceinline__ double nb_gpu_cr_pow3(double x, int* status)
 {
     double p2h, p2l, p3h, e, hi, r;
@@ -445,10 +619,10 @@ __device__ __forceinline__ double nb_gpu_cr_pow3(double x, int* status)
     const double up  = hi + (r + eps);
     const double dn  = hi + (r - eps);
     const double ax  = fabs(x);
-    if (!(ax >= 1.0e-90 && ax <= 1.0e+90 && up == dn)) {
-        atomicOr(&status[1], 1);
+    if (ax >= 1.0e-90 && ax <= 1.0e+90 && up == dn) {
+        return hi;
     }
-    return hi;
+    return nb_gpu_cr_pow3_stage2(x, hi, status);
 }
 
 __device__ __forceinline__ double nb_gpu_cr_pow1p5(double x, int* status)
@@ -465,10 +639,10 @@ __device__ __forceinline__ double nb_gpu_cr_pow1p5(double x, int* status)
     const double eps = fabs(hi) * 0x1.0p-90;
     const double up  = hi + (r + eps);
     const double dn  = hi + (r - eps);
-    if (!(x >= 1.0e-180 && x <= 1.0e+180 && up == dn)) {
-        atomicOr(&status[1], 1);
+    if (x >= 1.0e-180 && x <= 1.0e+180 && up == dn) {
+        return hi;
     }
-    return hi;
+    return nb_gpu_cr_pow1p5_stage2(x, hi, status);
 }
 
 __device__ __forceinline__ void nb_gpu_dd_add(double ah, double al, double bh, double bl,

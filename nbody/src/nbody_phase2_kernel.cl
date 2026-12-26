@@ -278,6 +278,181 @@ static inline double2 nb_gpu_fast_two_sum(double a, double b)
     return (double2)(s, e);
 }
 
+typedef struct
+{
+    ulong w0;
+    ulong w1;
+    ulong w2;
+} NbGpuU192;
+
+static inline NbGpuU192 nb_gpu_cube53_u192(ulong m)
+{
+    const ulong p0 = m * m;
+    const ulong p1 = mul_hi(m, m);
+
+    const ulong q0 = p0 * m;
+    const ulong q1 = mul_hi(p0, m);
+
+    const ulong r0 = p1 * m;
+    const ulong r1 = mul_hi(p1, m);
+
+    NbGpuU192 out;
+    out.w0 = q0;
+    out.w1 = q1 + r0;
+    out.w2 = r1 + ((out.w1 < q1) ? 1UL : 0UL);
+    return out;
+}
+
+static inline int nb_gpu_cmp_u192_vs_k2_shl(
+    NbGpuU192 m3, int expX3, ulong k, int p, int* validOut)
+{
+    const int delta = (2 * p) - expX3;
+    if (delta < 40 || delta > 60) {
+        *validOut = 0;
+        return 0;
+    }
+
+    const ulong k2_0 = k * k;
+    const ulong k2_1 = mul_hi(k, k);
+
+    const ulong s0 = k2_0 << delta;
+    const ulong s1 = (k2_1 << delta) | (k2_0 >> (64 - delta));
+    const ulong s2 = k2_1 >> (64 - delta);
+
+    *validOut = 1;
+    if (m3.w2 != s2) return (m3.w2 > s2) ? 1 : -1;
+    if (m3.w1 != s1) return (m3.w1 > s1) ? 1 : -1;
+    if (m3.w0 != s0) return (m3.w0 > s0) ? 1 : -1;
+    return 0;
+}
+
+static inline double nb_gpu_cr_pow3_stage2(
+    double x, double candHi, __global int* status)
+{
+    if (!(x >= 1.0e-90 && x <= 1.0e+90)) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+    const ulong bx = as_ulong(x);
+    if ((bx >> 63) != 0UL) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+    const int e = (int)((bx >> 52) & 0x7FFUL) - 1023;
+    if (e < -300 || e > 300) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+
+    const ulong     m  = (1UL << 52) | (bx & 0x000FFFFFFFFFFFFFUL);
+    const NbGpuU192 m3 = nb_gpu_cube53_u192(m);
+
+    const int b = (m3.w2 >= (1UL << 30)) ? 158 : ((m3.w2 >= (1UL << 29)) ? 157 : 156);
+    const int k = (b - 52) - 64; /* in {40, 41, 42} */
+
+    ulong       q       = (m3.w2 << (64 - k)) | (m3.w1 >> k);
+    const ulong guard   = (m3.w1 >> (k - 1)) & 1UL;
+    const ulong lowMask = (1UL << (k - 1)) - 1UL;
+    const int   sticky  = ((m3.w1 & lowMask) != 0UL) || (m3.w0 != 0UL);
+
+    if (guard && (sticky || ((q & 1UL) != 0UL))) {
+        q += 1UL;
+    }
+
+    int eOut = (3 * e) + (b - 156);
+    if (q == (1UL << 53)) {
+        q >>= 1;
+        eOut += 1;
+    }
+
+    const ulong outBits = ((ulong)(eOut + 1023) << 52) | (q & 0x000FFFFFFFFFFFFFUL);
+    return as_double(outBits);
+}
+
+static inline double nb_gpu_cr_pow1p5_stage2(
+    double x, double candHi, __global int* status)
+{
+    if (!(x >= 1.0e-180 && x <= 1.0e+180)) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+    const ulong bx = as_ulong(x);
+    if ((bx >> 63) != 0UL) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+    const int e = (int)((bx >> 52) & 0x7FFUL) - 1023;
+    if (e < -600 || e > 600) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+
+    ulong by = as_ulong(candHi);
+    if ((by >> 63) != 0UL) {
+        atomic_or(&status[1], 1);
+        return candHi;
+    }
+
+    const ulong     m     = (1UL << 52) | (bx & 0x000FFFFFFFFFFFFFUL);
+    const NbGpuU192 m3    = nb_gpu_cube53_u192(m);
+    const int       expX3 = (3 * e) - 156;
+
+    for (int iter = 0; iter < 3; ++iter) {
+        if ((by >> 63) != 0UL) {
+            break;
+        }
+        const int ey = (int)((by >> 52) & 0x7FFUL);
+        if (ey < 100 || ey > 1946) {
+            break;
+        }
+
+        const int   f      = ey - 1023;
+        const ulong n      = (1UL << 52) | (by & 0x000FFFFFFFFFFFFFUL);
+        const int   isEven = ((n & 1UL) == 0UL);
+
+        ulong kL;
+        int   pL;
+        if (n == (1UL << 52)) {
+            kL = (1UL << 54) - 1UL;
+            pL = f - 54;
+        } else {
+            kL = (n << 1) - 1UL;
+            pL = f - 53;
+        }
+        const ulong kU = (n << 1) + 1UL;
+        const int   pU = f - 53;
+
+        int       validL = 0;
+        int       validU = 0;
+        const int cmpL   = nb_gpu_cmp_u192_vs_k2_shl(m3, expX3, kL, pL, &validL);
+        const int cmpU   = nb_gpu_cmp_u192_vs_k2_shl(m3, expX3, kU, pU, &validU);
+        if (!validL || !validU) {
+            break;
+        }
+        if (cmpL < 0 && cmpU > 0) {
+            break;
+        }
+
+        if (cmpL > 0 && cmpU < 0) {
+            return as_double(by);
+        }
+        if (cmpL == 0) {
+            return as_double(isEven ? by : (by - 1UL));
+        }
+        if (cmpU == 0) {
+            return as_double(isEven ? by : (by + 1UL));
+        }
+        if (cmpL < 0) {
+            by -= 1UL;
+        } else {
+            by += 1UL;
+        }
+    }
+
+    atomic_or(&status[1], 1);
+    return candHi;
+}
+
 static inline double nb_gpu_cr_pow3(double x, __global int* status)
 {
     const double2 p2 = nb_gpu_two_sqr(x);
@@ -291,10 +466,10 @@ static inline double nb_gpu_cr_pow3(double x, __global int* status)
     const double up  = hi + (r + eps);
     const double dn  = hi + (r - eps);
     const double ax  = fabs(x);
-    if (!(ax >= 1.0e-90 && ax <= 1.0e+90 && up == dn)) {
-        atomic_or(&status[1], 1);
+    if (ax >= 1.0e-90 && ax <= 1.0e+90 && up == dn) {
+        return hi;
     }
-    return hi;
+    return nb_gpu_cr_pow3_stage2(x, hi, status);
 }
 
 static inline double nb_gpu_cr_pow1p5(double x, __global int* status)
@@ -312,10 +487,10 @@ static inline double nb_gpu_cr_pow1p5(double x, __global int* status)
     const double eps = fabs(hi) * 0x1.0p-90;
     const double up  = hi + (r + eps);
     const double dn  = hi + (r - eps);
-    if (!(x >= 1.0e-180 && x <= 1.0e+180 && up == dn)) {
-        atomic_or(&status[1], 1);
+    if (x >= 1.0e-180 && x <= 1.0e+180 && up == dn) {
+        return hi;
     }
-    return hi;
+    return nb_gpu_cr_pow1p5_stage2(x, hi, status);
 }
 
 /*
